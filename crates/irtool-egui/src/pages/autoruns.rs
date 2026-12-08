@@ -1718,33 +1718,35 @@ impl AutorunsPageState {
         let items = self.items.clone();
         let count = items.len();
         let dir = ctx.app_dirs.root().to_path_buf();
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let path = dir.join(format!("autoruns_export_{}.csv", secs));
+        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let default_name = format!("autoruns_export_{}.csv", ts);
         let tx = self.async_tx.clone();
-        rt.spawn_blocking(move || match write_csv(&path, &items) {
-            Ok(()) => {
-                let p_str = path.display().to_string();
-                tracing::info!("exported {} autoruns to {}", count, p_str);
-                let _ = tx.send(AsyncMsg::Feedback(FeedbackBanner {
-                    is_success: true,
-                    message: t!(
-                        "autoruns.banner.export-success",
-                        count = count.to_string().as_str(),
-                        path = p_str.as_str()
-                    )
-                    .to_string(),
-                }));
-            }
-            Err(e) => {
-                tracing::error!("autoruns csv export failed: {}", e);
-                let err_s = e.to_string();
-                let _ = tx.send(AsyncMsg::Feedback(FeedbackBanner {
-                    is_success: false,
-                    message: t!("autoruns.banner.export-failed", err = err_s.as_str()).to_string(),
-                }));
+        rt.spawn_blocking(move || {
+            let Some(path) = crate::file_dialog::pick_save_csv(&dir, &default_name) else {
+                return;
+            };
+            match write_csv(&path, &items) {
+                Ok(()) => {
+                    let p_str = path.display().to_string();
+                    tracing::info!("exported {} autoruns to {}", count, p_str);
+                    let _ = tx.send(AsyncMsg::Feedback(FeedbackBanner {
+                        is_success: true,
+                        message: t!(
+                            "autoruns.banner.export-success",
+                            count = count.to_string().as_str(),
+                            path = p_str.as_str()
+                        )
+                        .to_string(),
+                    }));
+                }
+                Err(e) => {
+                    tracing::error!("autoruns csv export failed: {}", e);
+                    let err_s = e.to_string();
+                    let _ = tx.send(AsyncMsg::Feedback(FeedbackBanner {
+                        is_success: false,
+                        message: t!("autoruns.banner.export-failed", err = err_s.as_str()).to_string(),
+                    }));
+                }
             }
         });
     }

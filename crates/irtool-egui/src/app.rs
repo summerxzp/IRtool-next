@@ -69,6 +69,9 @@ pub struct IrtoolApp {
     pub workspace: WorkspacePageState,
     pub settings: SettingsPageState,
 
+    // P7 独立告警弹窗（多视口）
+    alert_popup: crate::alert_popup::AlertPopupManager,
+
     // Async data refresh channels
     autoruns_refresh_tx: std::sync::mpsc::Sender<Vec<AutorunItem>>,
     autoruns_refresh_rx: std::sync::mpsc::Receiver<Vec<AutorunItem>>,
@@ -212,6 +215,7 @@ impl IrtoolApp {
             database,
             workspace,
             settings,
+            alert_popup: crate::alert_popup::AlertPopupManager::default(),
             autoruns_refresh_tx,
             autoruns_refresh_rx,
             sysmon_refresh_rx,
@@ -254,6 +258,8 @@ impl IrtoolApp {
                     alert.key_field
                 );
                 self.monitor.push_alert(&alert);
+                let dur = self.monitor.config.notify_config.popup_duration_secs;
+                self.alert_popup.on_alert(&alert, dur);
             }
             AppEvent::BrowserMaliciousConnection(payload) => {
                 tracing::info!(
@@ -1162,6 +1168,22 @@ impl IrtoolApp {
                     }
                 });
         });
+
+        // 6. P7 独立告警弹窗（eframe viewport 多窗口 + 点击跳页与恢复主窗）
+        self.alert_popup.show(ui.ctx());
+        if let Some(jump) = self.alert_popup.take_jump() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.current_page = jump.page;
+            if !jump.key_field.is_empty() {
+                match jump.page {
+                    Page::Network => self.network.set_search(jump.key_field),
+                    Page::Sysmon => self.sysmon.set_search(jump.key_field),
+                    _ => {}
+                }
+            }
+        }
 
         // 5b. 消费进程页跨页跳转请求（右键菜单 / 详情 Tab 均可能触发）
         if let Some(target) = self.process.take_nav_request() {

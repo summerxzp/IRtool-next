@@ -139,6 +139,7 @@ pub fn semantic_success() -> Color32 {
     rt::palette().success.fg
 }
 
+#[allow(dead_code)]
 pub fn semantic_info() -> Color32 {
     rt::palette().info.fg
 }
@@ -151,6 +152,7 @@ pub fn semantic_danger() -> Color32 {
     rt::palette().danger.fg
 }
 
+#[allow(dead_code)]
 pub fn semantic_default() -> Color32 {
     rt::palette().neutral.fg
 }
@@ -180,6 +182,7 @@ pub const DETAIL_PANEL_HEIGHT: f32 = 220.0;
 /// 旧壳内边距（P3 壳改造后闲置，保留数值常量）。
 #[allow(dead_code)]
 pub const PANEL_PADDING: f32 = 12.0;
+#[allow(dead_code)]
 pub const ELEMENT_GAP: f32 = 8.0;
 #[allow(dead_code)]
 pub const TABLE_ROW_HEIGHT: f32 = 22.0;

@@ -1360,42 +1360,44 @@ impl DatabasePageState {
         let events = self.events.clone();
         let count = events.len();
         let dir = ctx.app_dirs.root().to_path_buf();
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let path = dir.join(format!("database_export_{}.csv", secs));
+        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let default_name = format!("database_export_{}.csv", ts);
         let tx = self.refresh_tx.clone();
-        rt.spawn_blocking(move || match write_csv(&path, &events) {
-            Ok(()) => {
-                let p_str = path.display().to_string();
-                tracing::info!("exported {} db events to {}", count, p_str);
-                if let Some(tx) = tx {
-                    let _ = tx.send(DbRefresh {
-                        feedback: Some((
-                            true,
-                            t!(
-                                "database-search.banner.export-success",
-                                count = count.to_string().as_str(),
-                                path = p_str.as_str()
-                            )
-                            .to_string(),
-                        )),
-                        ..Default::default()
-                    });
+        rt.spawn_blocking(move || {
+            let Some(path) = crate::file_dialog::pick_save_csv(&dir, &default_name) else {
+                return;
+            };
+            match write_csv(&path, &events) {
+                Ok(()) => {
+                    let p_str = path.display().to_string();
+                    tracing::info!("exported {} db events to {}", count, p_str);
+                    if let Some(tx) = tx {
+                        let _ = tx.send(DbRefresh {
+                            feedback: Some((
+                                true,
+                                t!(
+                                    "database-search.banner.export-success",
+                                    count = count.to_string().as_str(),
+                                    path = p_str.as_str()
+                                )
+                                .to_string(),
+                            )),
+                            ..Default::default()
+                        });
+                    }
                 }
-            }
-            Err(e) => {
-                tracing::error!("db csv export failed: {}", e);
-                if let Some(tx) = tx {
-                    let err_s = e.to_string();
-                    let _ = tx.send(DbRefresh {
-                        feedback: Some((
-                            false,
-                            t!("database-search.banner.export-failed", err = err_s.as_str()).to_string(),
-                        )),
-                        ..Default::default()
-                    });
+                Err(e) => {
+                    tracing::error!("db csv export failed: {}", e);
+                    if let Some(tx) = tx {
+                        let err_s = e.to_string();
+                        let _ = tx.send(DbRefresh {
+                            feedback: Some((
+                                false,
+                                t!("database-search.banner.export-failed", err = err_s.as_str()).to_string(),
+                            )),
+                            ..Default::default()
+                        });
+                    }
                 }
             }
         });

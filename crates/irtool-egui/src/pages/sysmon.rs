@@ -2065,14 +2065,16 @@ impl SysmonPageState {
             return;
         }
         let dir = ctx.app_dirs.root().to_path_buf();
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let path = dir.join(format!("sysmon_export_{}.csv", secs));
-        rt.spawn_blocking(move || match write_csv(&path, &events) {
-            Ok(()) => tracing::info!("exported {} events to {}", events.len(), path.display()),
-            Err(e) => tracing::error!("csv export failed: {}", e),
+        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let default_name = format!("sysmon_export_{}.csv", ts);
+        rt.spawn_blocking(move || {
+            let Some(path) = crate::file_dialog::pick_save_csv(&dir, &default_name) else {
+                return;
+            };
+            match write_csv(&path, &events) {
+                Ok(()) => tracing::info!("exported {} events to {}", events.len(), path.display()),
+                Err(e) => tracing::error!("csv export failed: {}", e),
+            }
         });
     }
 }

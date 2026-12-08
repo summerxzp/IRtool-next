@@ -2,14 +2,17 @@
 // en 缺键回退 zh-CN。键名与 React ui/src/locales 一致（scripts/i18n-egui-sync.mjs 同步）。
 rust_i18n::i18n!("locales", fallback = "zh-CN");
 
+pub mod alert_popup;
 pub mod cpu_backend;
 pub mod design;
+pub mod uac;
 
 mod app;
 mod event_bridge;
+mod file_dialog;
 mod icon_cache;
 mod layout;
-mod nav;
+pub mod nav;
 // pub：供集成测试（tests/p5_network_table.rs kittest 交互验证）访问页面状态类型
 pub mod pages;
 mod single_instance;

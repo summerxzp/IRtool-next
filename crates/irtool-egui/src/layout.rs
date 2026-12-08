@@ -155,7 +155,13 @@ impl IrtoolApp {
             // Fallback mode badge
             if self.is_fallback {
                 let fallback_badge = rust_i18n::t!("shell.topbar.fallback-badge");
-                crate::widgets::badge::badge(ui, &fallback_badge, crate::widgets::badge::BadgeVariant::Warning);
+                crate::design::widgets::badge(
+                    ui,
+                    &fallback_badge,
+                    pal.warning.fg,
+                    pal.warning.bg,
+                    pal.warning.border,
+                );
             }
 
             // ── 窗口控制（右到左：关闭/最大化/最小化/主题）──

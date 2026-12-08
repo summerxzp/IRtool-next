@@ -2726,29 +2726,34 @@ impl WorkspacePageState {
             WorkspaceTab::Autoruns => {
                 let items = self.autorun_items.clone();
                 let count = items.len();
-                let path = dir.join(format!("workspace_autoruns_{}.csv", timestamp));
-                rt.spawn_blocking(move || match write_autoruns_csv(&path, &items) {
-                    Ok(()) => {
-                        if let Some(tx) = tx {
-                            let _ = tx.send(WorkspaceRefresh {
-                                feedback: Some(
-                                    t!(
-                                        "workspace.rules.csv-exported",
-                                        count = count,
-                                        path = path.display().to_string()
-                                    )
-                                    .to_string(),
-                                ),
-                                ..Default::default()
-                            });
+                let default_name = format!("workspace_autoruns_{}.csv", timestamp);
+                rt.spawn_blocking(move || {
+                    let Some(path) = crate::file_dialog::pick_save_csv(&dir, &default_name) else {
+                        return;
+                    };
+                    match write_autoruns_csv(&path, &items) {
+                        Ok(()) => {
+                            if let Some(tx) = tx {
+                                let _ = tx.send(WorkspaceRefresh {
+                                    feedback: Some(
+                                        t!(
+                                            "workspace.rules.csv-exported",
+                                            count = count,
+                                            path = path.display().to_string()
+                                        )
+                                        .to_string(),
+                                    ),
+                                    ..Default::default()
+                                });
+                            }
                         }
-                    }
-                    Err(e) => {
-                        if let Some(tx) = tx {
-                            let _ = tx.send(WorkspaceRefresh {
-                                error: Some(e.to_string()),
-                                ..Default::default()
-                            });
+                        Err(e) => {
+                            if let Some(tx) = tx {
+                                let _ = tx.send(WorkspaceRefresh {
+                                    error: Some(e.to_string()),
+                                    ..Default::default()
+                                });
+                            }
                         }
                     }
                 });
@@ -2756,29 +2761,34 @@ impl WorkspacePageState {
             WorkspaceTab::Network => {
                 let items = self.network_items.clone();
                 let count = items.len();
-                let path = dir.join(format!("workspace_network_{}.csv", timestamp));
-                rt.spawn_blocking(move || match write_network_csv(&path, &items) {
-                    Ok(()) => {
-                        if let Some(tx) = tx {
-                            let _ = tx.send(WorkspaceRefresh {
-                                feedback: Some(
-                                    t!(
-                                        "workspace.rules.csv-exported",
-                                        count = count,
-                                        path = path.display().to_string()
-                                    )
-                                    .to_string(),
-                                ),
-                                ..Default::default()
-                            });
+                let default_name = format!("workspace_network_{}.csv", timestamp);
+                rt.spawn_blocking(move || {
+                    let Some(path) = crate::file_dialog::pick_save_csv(&dir, &default_name) else {
+                        return;
+                    };
+                    match write_network_csv(&path, &items) {
+                        Ok(()) => {
+                            if let Some(tx) = tx {
+                                let _ = tx.send(WorkspaceRefresh {
+                                    feedback: Some(
+                                        t!(
+                                            "workspace.rules.csv-exported",
+                                            count = count,
+                                            path = path.display().to_string()
+                                        )
+                                        .to_string(),
+                                    ),
+                                    ..Default::default()
+                                });
+                            }
                         }
-                    }
-                    Err(e) => {
-                        if let Some(tx) = tx {
-                            let _ = tx.send(WorkspaceRefresh {
-                                error: Some(e.to_string()),
-                                ..Default::default()
-                            });
+                        Err(e) => {
+                            if let Some(tx) = tx {
+                                let _ = tx.send(WorkspaceRefresh {
+                                    error: Some(e.to_string()),
+                                    ..Default::default()
+                                });
+                            }
                         }
                     }
                 });
@@ -2786,29 +2796,34 @@ impl WorkspacePageState {
             WorkspaceTab::Events => {
                 let items = self.event_items.clone();
                 let count = items.len();
-                let path = dir.join(format!("workspace_events_{}.csv", timestamp));
-                rt.spawn_blocking(move || match write_events_csv(&path, &items) {
-                    Ok(()) => {
-                        if let Some(tx) = tx {
-                            let _ = tx.send(WorkspaceRefresh {
-                                feedback: Some(
-                                    t!(
-                                        "workspace.rules.csv-exported",
-                                        count = count,
-                                        path = path.display().to_string()
-                                    )
-                                    .to_string(),
-                                ),
-                                ..Default::default()
-                            });
+                let default_name = format!("workspace_events_{}.csv", timestamp);
+                rt.spawn_blocking(move || {
+                    let Some(path) = crate::file_dialog::pick_save_csv(&dir, &default_name) else {
+                        return;
+                    };
+                    match write_events_csv(&path, &items) {
+                        Ok(()) => {
+                            if let Some(tx) = tx {
+                                let _ = tx.send(WorkspaceRefresh {
+                                    feedback: Some(
+                                        t!(
+                                            "workspace.rules.csv-exported",
+                                            count = count,
+                                            path = path.display().to_string()
+                                        )
+                                        .to_string(),
+                                    ),
+                                    ..Default::default()
+                                });
+                            }
                         }
-                    }
-                    Err(e) => {
-                        if let Some(tx) = tx {
-                            let _ = tx.send(WorkspaceRefresh {
-                                error: Some(e.to_string()),
-                                ..Default::default()
-                            });
+                        Err(e) => {
+                            if let Some(tx) = tx {
+                                let _ = tx.send(WorkspaceRefresh {
+                                    error: Some(e.to_string()),
+                                    ..Default::default()
+                                });
+                            }
                         }
                     }
                 });
@@ -2824,10 +2839,13 @@ impl WorkspacePageState {
                 return;
             }
         };
-        let path = ctx.app_dirs.config_dir().join(format!(
+        let default_name = format!(
             "irtool-workspace-rules-{}.json",
             chrono::Local::now().format("%Y%m%d_%H%M%S")
-        ));
+        );
+        let Some(path) = crate::file_dialog::pick_save_json(&ctx.app_dirs.config_dir(), &default_name) else {
+            return;
+        };
         match std::fs::write(&path, json) {
             Ok(()) => {
                 self.last_feedback =
@@ -2839,7 +2857,9 @@ impl WorkspacePageState {
 
     fn import_rules_json(&mut self, ctx: &AppContext) {
         let dir = ctx.app_dirs.config_dir();
-        let path = dir.join("irtool-workspace-rules.json");
+        let Some(path) = crate::file_dialog::pick_open_json(&dir) else {
+            return;
+        };
         match std::fs::read_to_string(&path) {
             Ok(text) => match workspace_rules::import_rules_from_str(&text) {
                 Ok(imported) => {

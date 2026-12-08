@@ -1177,10 +1177,10 @@ impl SettingsPageState {
             "exported_at": chrono::Utc::now().to_rfc3339(),
         });
         let json = serde_json::to_string_pretty(&payload).unwrap_or_default();
-        let path = ctx
-            .app_dirs
-            .config_dir()
-            .join(format!("irtool-config-{}.json", chrono::Utc::now().format("%Y%m%d")));
+        let default_name = format!("irtool-config-{}.json", chrono::Utc::now().format("%Y%m%d"));
+        let Some(path) = crate::file_dialog::pick_save_json(&ctx.app_dirs.config_dir(), &default_name) else {
+            return;
+        };
         match std::fs::write(&path, &json) {
             Ok(()) => self.report_success(
                 t!("settings.import-export.config-exported", path = path.display().to_string()).to_string(),
@@ -1192,7 +1192,9 @@ impl SettingsPageState {
     }
 
     fn import_config(&mut self, ctx: &AppContext) {
-        let path = ctx.app_dirs.config_dir().join("irtool-config.json");
+        let Some(path) = crate::file_dialog::pick_open_json(&ctx.app_dirs.config_dir()) else {
+            return;
+        };
         match std::fs::read_to_string(&path) {
             Ok(text) => {
                 // 兼容 React 包装结构 `{ monitor_config: ... }` 与裸 `MonitorConfig`
@@ -1230,10 +1232,13 @@ impl SettingsPageState {
 
     fn export_rules(&mut self, ctx: &AppContext) {
         let json = serde_json::to_string_pretty(&self.config.rules).unwrap_or_default();
-        let path = ctx.app_dirs.config_dir().join(format!(
+        let default_name = format!(
             "irtool-alert-rules-{}.json",
             chrono::Utc::now().format("%Y%m%d")
-        ));
+        );
+        let Some(path) = crate::file_dialog::pick_save_json(&ctx.app_dirs.config_dir(), &default_name) else {
+            return;
+        };
         match std::fs::write(&path, &json) {
             Ok(()) => self.report_success(
                 t!("settings.alert-rules.export-success", path = path.display().to_string()).to_string(),
@@ -1245,7 +1250,9 @@ impl SettingsPageState {
     }
 
     fn import_rules(&mut self, ctx: &AppContext) {
-        let path = ctx.app_dirs.config_dir().join("irtool-alert-rules.json");
+        let Some(path) = crate::file_dialog::pick_open_json(&ctx.app_dirs.config_dir()) else {
+            return;
+        };
         match std::fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<Vec<irtool_service::types::MonitorRule>>(&text) {
                 Ok(imported) => {

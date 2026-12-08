@@ -1305,5 +1305,9 @@
       "density-compact": "Compact",
       "density-standard": "Standard"
     }
+  },
+  "alert-popup": {
+    "title": "Security Alert",
+    "click-to-view": "Click to view"
   }
 }

@@ -1305,5 +1305,9 @@
       "density-compact": "紧凑",
       "density-standard": "标准"
     }
+  },
+  "alert-popup": {
+    "title": "安全告警",
+    "click-to-view": "点击查看"
   }
 }

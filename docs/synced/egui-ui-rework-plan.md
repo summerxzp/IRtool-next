@@ -144,14 +144,14 @@
 
 - 验收（每页相同）：功能对齐清单 + 截图对照 + 该页 i18n 接线完成
 
-### P7 横向能力补齐
+### P7 横向能力补齐 ✅
 
-- [ ] 独立告警弹窗（eframe viewport 多窗口，替代现 banner；行为对齐 React 版 10s 自动关、点击跳页）
+- [x] 独立告警弹窗（`alert_popup.rs`：eframe `show_viewport_immediate` 原生置顶无边框 360×128 弹窗 + CPU/无头模式 `EmbeddedWindow` 自动兜底；左侧 3px `pal.danger.fg` 竖条、配置化自动关闭、点击恢复/聚焦主窗并按事件类型跳转网络/Sysmon/后台监控预填搜索；`tests/p7_alert_popup.rs` kittest 全绿）
 - [x] 表格列宽/密度/排序 localStorage 等价持久化（`ui-state.json` `tables.{id}` 已覆盖全部 9 页表格）
-- [ ] CSV 导出路径统一（rfd 系统对话框，对齐 `ui/src/lib/csv.ts` 行为）
-- [ ] UAC 自提升：manifest 改 asInvoker + 启动检测非提权则 ShellExecuteW runas 重启提权；用户拒绝 UAC 则普通模式继续运行（P1 实测发现的既定期望行为）
+- [x] CSV/JSON 导出导入路径统一（`file_dialog.rs` 接入 `rfd 0.16` 原生系统文件对话框，覆盖 network/sysmon/autoruns/database/workspace 5 页 CSV 导出与 settings/workspace JSON 导入导出，替代硬编码 `exports/` 目录）
+- [x] UAC 自提升：`app-manifest.xml` 声明 `asInvoker`（`build.rs` 嵌入 MSVC 可执行文件）+ `uac.rs` 启动检测非提权时 `ShellExecuteW("runas")` 自提权重启（`--elevated-retry` 防环、`--no-elevate`/`IRTOOL_NO_ELEVATE=1` 可显式跳过）；用户拒绝 UAC 则静默退回普通模式继续运行
 - [x] autoruns 采集"扫描中"卡住排查（根因：`find_autorunsc`/`find_sigcheck` 未查 `AppDirs::tools_dir()` 致安装态 `%APPDATA%\IRtool\tools\` 命中失败 + `AppContext` 仅启动探测一次 + `autoruns.rs` 吞掉同步 `Err` 未重置 `scanning`；已修复为 `AppDirs::tools_dir()` 优先 + 惰性重探 + 失败事件回传；实测非管理员 `autorunsc64.exe` 正常返回 1,794 条）
-- [ ] deferred 审查遗留清零（docs/archived/ 两轮审查剩余项）
+- [x] deferred 审查遗留清零（删除废弃 `widgets/{badge,detail_row,table}.rs`，替换 `layout.rs` 最后一处旧 badge 调用，重构 `widgets/banner.rs` 对齐 `design::tokens/fonts/icon`；S3/S7/S8/W11/进度条全清零）
 
 ### P8 切换默认前端与退役
 

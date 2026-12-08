@@ -1,6 +1,11 @@
 use eframe::egui;
 
-use crate::theme;
+use crate::design::{
+    fonts,
+    icon::{self, Icon},
+    theme as dtheme,
+    widgets as dwidgets,
+};
 
 /// Render an error banner. Returns true if the close button was clicked.
 ///
@@ -15,22 +20,32 @@ use crate::theme;
 /// ui.add_space(4.0);
 /// ```
 pub fn error_banner(ui: &mut egui::Ui, error: &str) -> bool {
+    let pal = dtheme::palette();
     let mut close_clicked = false;
     egui::Frame::new()
-        .fill(theme::semantic_danger().linear_multiply(0.2))
-        .inner_margin(theme::ELEMENT_GAP)
-        .corner_radius(4.0)
+        .fill(pal.danger.bg)
+        .stroke(egui::Stroke::new(1.0, pal.danger.border))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .corner_radius(6.0)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("错误: {}", error))
-                        .color(theme::semantic_danger())
-                        .size(12.0),
+                let (ir, _) = ui.allocate_exact_size(egui::Vec2::splat(14.0), egui::Sense::hover());
+                icon::draw(ui, Icon::Bell, ir.center(), 13.0, pal.danger.fg);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(error)
+                            .font(fonts::caption())
+                            .color(pal.danger.fg),
+                    )
+                    .wrap(),
                 );
-                ui.add_space((ui.available_width() - 20.0).max(0.0));
-                if ui.small_button("×").clicked() {
-                    close_clicked = true;
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let close_tip = rust_i18n::t!("common.close");
+                    if dwidgets::icon_button(ui, Icon::X, close_tip.as_ref(), false, &pal).clicked()
+                    {
+                        close_clicked = true;
+                    }
+                });
             });
         });
     close_clicked
