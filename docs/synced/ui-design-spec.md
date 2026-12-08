@@ -176,19 +176,17 @@ mono 使用清单：表格中时间戳、端点、PID、路径、哈希、命令
 - 根因 2（纵向不均）：行推进 `cursor.y = max.y + item_spacing.y`（默认 3pt）+ 官方 gapless 公式 `expand2(0.5 * item_spacing).round_ui()` 在**非整数 DPI（1.25/1.5）**下上下取整方向不一致 → 上缝≠下缝。手动 `expand 1px` 补偿会因行绘制顺序（上行侵入被下行覆盖）加剧不对称。
 - **修复**：表格容器 `item_spacing = Vec2::ZERO`（x/y 全归零，行紧贴、列紧贴，列间视觉间距由 CELL_PAD_X 提供）+ 行背景**物理像素对齐**（`(v * ppp).round() / ppp`——相邻行共享坐标则共享取整边界，数学无缝）。源码：`design/table.rs` `paint_row_bg`。
 
-**② 窗口拖拽（StartDrag）无效**
+**② 无边框顶栏拖拽（StartDrag）与 8 向边缘缩放（BeginResize）**
 
-- 官方文档原文（egui `src/viewport.rs` `ViewportCommand::StartDrag`）：
-  > "Moves the window with the left mouse button until the button is released. **There's no guarantee that this will work unless the left mouse button was pressed immediately before this function is called.**"
-- egui 的 `Response::dragged()` 带移动阈值（decidedly dragging），按住不动/微动时为 false → StartDrag 从未发出。
-- egui_winit 侧还有 `window.has_focus()` 前提（`egui-winit-0.36.1/src/lib.rs` process_viewport_command）。
-- **修复**：不用 drag 状态——`resp.contains_pointer() && pointer.primary_down()` 即发（每帧重发无害）。源码：`layout.rs` 顶栏拖拽区。
+- 历史提交 `1153fdc` 删掉了旧拖拽补丁但遗漏提交新实现，导致顶栏完全无法拖拽。
+- **规范修法（对齐官方 `custom_window_frame` 并规避 `hit_test` 双轨穿透）**：
+  - `Panel::top("topbar").exact_size(TOPBAR_HEIGHT + 12.0)` 固定首帧外高；拖拽热区 `title_bar_rect` 几何隔离右侧交互按钮区（`max.x = controls_left`）与非最大化时的边缘缩放区（避让 `RESIZE_TOP_EDGE=4pt` / `RESIZE_EDGE=6pt`）——因为 `egui::hit_test` 对 `Sense::click` 与 `Sense::drag` 分轨返回，若拖拽热区垫在 `Sense::click` 按钮下方，按下按钮并微移鼠标会穿透触发窗口拖动；
+  - `ui.interact(title_bar_rect, Id::new("irtool_title_bar"), Sense::click_and_drag())`：`double_clicked()` 发 `Maximized(!maximized)`，`drag_started_by(Primary)` 发 `StartDrag`（Windows 走原生 `WM_NCLBUTTONDOWN`/`HTCAPTION` 移动并支持 Aero Snap，与双击互不冲突）；左侧 `dot_chip` 文本加 `.selectable(false)` 防止拦截拖拽；
+  - 边缘缩放统一归口 `layout.rs::handle_window_edge_resize`（非最大化时检测 8 方向，上缘 4pt / 下左右 6pt）：悬停即切对应方向光标，仅在 `primary_pressed()` 发一次 `BeginResize(d)`；非 `primary_pressed()` 帧才用 `ctx.egui_is_using_pointer()` 避让内部拖拽（`primary_pressed()` 当帧不可判 `egui_is_using_pointer()`，否则 egui 的 fuzzy `hit_test` 会把距边缘 2~4pt 的顶栏吸入 `click_id` 导致边缘缩放失效）。源码：`layout.rs`、`app.rs`。
 
 **③ decorations(false) 后失去系统边缘 resize**
 
-- winit 在 Windows 上 decorations(false) 不提供隐形 resize 边框。
-- **修复**：egui 0.36 有 `ViewportCommand::BeginResize(ResizeDirection)`（8 方向，走 winit 系统 resize 循环，Windows 可靠）。指针按下且处于边缘带（6pt）时发送；顶栏区排除（避开窗口控制钮）。源码：`app.rs` 边缘 resize 段；winit 映射见 `egui-winit-0.36.1/src/lib.rs`（`use winit::window::ResizeDirection`）。
-- 注意：BeginResize 与 StartDrag 同语义（左键按下立即调用）。
+- 见 ②（`app.rs` 8 向 `BeginResize` 规范实现）。
 
 **④ 自绘控件在 kittest/读屏中不可见**
 
