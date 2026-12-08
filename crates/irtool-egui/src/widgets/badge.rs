@@ -3,6 +3,7 @@ use eframe::egui::{self, Color32, Vec2};
 use crate::theme;
 
 /// Semantic badge variant.
+#[allow(dead_code)]
 pub enum BadgeVariant {
     Success,
     Info,

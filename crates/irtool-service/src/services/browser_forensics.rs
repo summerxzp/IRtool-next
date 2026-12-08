@@ -1,11 +1,21 @@
 use std::path::PathBuf;
 
 use irtool_browser_forensics::*;
+use irtool_cdp::discovery::{discover_targets, is_port_listening};
 use irtool_core::IrError;
 
 use crate::context::AppContext;
 use crate::dto::browser_forensics::*;
-use crate::services::extension_connection::ExtensionConnectionState;
+use crate::services::cdp_capture::CdpCaptureService;
+use crate::services::extension_connection::{ExtensionConnectionState, ExtensionConnectionStatus};
+
+/// CDP 抓包服务状态（transport-agnostic，供 egui/tauri 共用）
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct CdpCaptureStatus {
+    pub running: bool,
+    pub browser_kind: Option<String>,
+    pub port: Option<u16>,
+}
 
 pub struct BrowserForensicsService<'a> {
     pub ctx: &'a AppContext,
@@ -163,6 +173,254 @@ impl<'a> BrowserForensicsService<'a> {
         })
         .await
         .map_err(|e| IrError::Internal(format!("join error: {}", e)))?
+    }
+
+    /// 基于域名/IP 的跨源浏览器归因
+    pub async fn attribute_by_domain(
+        &self,
+        target: String,
+        browser: BrowserKind,
+    ) -> Result<Vec<DomainAttribution>, IrError> {
+        tokio::task::spawn_blocking(move || Ok(irtool_browser_forensics::attribute_by_domain(&target, browser)))
+            .await
+            .map_err(|e| IrError::Internal(format!("join error: {}", e)))?
+    }
+
+    /// 查询 Helper Extension 连接状态
+    pub fn extension_status(&self) -> ExtensionConnectionStatus {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        self.ctx.extension_connection.status(now_ms)
+    }
+
+    /// 探测浏览器 CDP 调试端口（9222/9223/9229）
+    pub async fn cdp_probe() -> Result<Option<CdpCaptureStatus>, IrError> {
+        let targets = discover_targets().await;
+        Ok(targets.into_iter().next().map(|t| CdpCaptureStatus {
+            running: false,
+            browser_kind: Some(format!("{:?}", t.browser).to_lowercase()),
+            port: Some(t.port),
+        }))
+    }
+
+    /// 启动 CDP 抓包服务
+    pub async fn cdp_capture_start(&self) -> Result<CdpCaptureStatus, IrError> {
+        let targets = discover_targets().await;
+        let cdp_target = targets.into_iter().next().ok_or_else(|| {
+            IrError::Internal(
+                "no CDP target discovered (browser not running with --remote-debugging-port?)".to_string(),
+            )
+        })?;
+
+        let mut guard = self.ctx.cdp_capture.lock().await;
+        if let Some(old) = guard.take() {
+            let _ = old.stop().await;
+        }
+        let service = CdpCaptureService::start(self.ctx.event_bus.clone()).await?;
+        *guard = Some(service);
+        drop(guard);
+
+        Ok(CdpCaptureStatus {
+            running: true,
+            browser_kind: Some(format!("{:?}", cdp_target.browser).to_lowercase()),
+            port: Some(cdp_target.port),
+        })
+    }
+
+    /// 停止 CDP 抓包服务
+    pub async fn cdp_capture_stop(&self) -> Result<(), IrError> {
+        let mut guard = self.ctx.cdp_capture.lock().await;
+        if let Some(service) = guard.take() {
+            service.stop().await?;
+        }
+        Ok(())
+    }
+
+    /// 查询 CDP 抓包服务状态
+    pub async fn cdp_capture_status(&self) -> Result<CdpCaptureStatus, IrError> {
+        let guard = self.ctx.cdp_capture.lock().await;
+        let running = guard.is_some();
+        let port_browser = if running {
+            let targets = discover_targets().await;
+            targets
+                .into_iter()
+                .next()
+                .map(|t| (t.port, format!("{:?}", t.browser).to_lowercase()))
+        } else {
+            None
+        };
+        Ok(CdpCaptureStatus {
+            running,
+            browser_kind: port_browser.as_ref().map(|(_, b)| b.clone()),
+            port: port_browser.map(|(p, _)| p),
+        })
+    }
+
+    /// 启动带 `--remote-debugging-port=9222` 的独立调试浏览器实例
+    pub async fn launch_browser_with_debug_port(browser: BrowserKind) -> Result<(), IrError> {
+        let local_chrome = std::env::var("LOCALAPPDATA")
+            .map(|d| format!(r"{}\Google\Chrome\Application\chrome.exe", d))
+            .unwrap_or_default();
+        let (exe_candidates, browser_name) = match browser {
+            BrowserKind::Chrome => (
+                vec![
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
+                    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe".to_string(),
+                    local_chrome,
+                ],
+                "Chrome",
+            ),
+            BrowserKind::Edge => (
+                vec![
+                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string(),
+                    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe".to_string(),
+                ],
+                "Edge",
+            ),
+        };
+        let exe = exe_candidates
+            .into_iter()
+            .find(|p| !p.is_empty() && std::path::Path::new(p).exists())
+            .ok_or_else(|| IrError::Internal(format!("{} executable not found", browser_name)))?;
+
+        if is_port_listening(9222).await {
+            return Ok(());
+        }
+
+        let temp_dir = std::env::var("TEMP").unwrap_or_else(|_| r"C:\Temp".to_string());
+        let debug_profile = format!(r"{}\irtool\debug-profile", temp_dir);
+        std::fs::create_dir_all(&debug_profile)
+            .map_err(|e| IrError::Internal(format!("failed to create debug profile dir: {}", e)))?;
+        let _ = std::fs::remove_file(std::path::Path::new(&debug_profile).join("SingletonLock"));
+
+        std::process::Command::new(&exe)
+            .args([
+                "--remote-debugging-port=9222",
+                &format!("--user-data-dir={}", debug_profile),
+                "--no-first-run",
+                "--no-default-browser-check",
+            ])
+            .spawn()
+            .map_err(|e| IrError::Internal(format!("failed to launch {}: {}", exe, e)))?;
+
+        for _ in 0..16 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if is_port_listening(9222).await {
+                return Ok(());
+            }
+        }
+        Err(IrError::Internal(
+            "浏览器已启动，但调试端口 9222 在 8 秒内未就绪（请先完全关闭同浏览器已有进程后重试）".to_string(),
+        ))
+    }
+
+    /// 安装 Native Messaging Host 注册表项与配置清单
+    pub async fn install_native_messaging_host(
+        browser: BrowserKind,
+        extension_id_override: Option<String>,
+    ) -> Result<String, IrError> {
+        tokio::task::spawn_blocking(move || {
+            irtool_browser_forensics::install_helper::install_native_messaging_host(
+                browser,
+                extension_id_override.as_deref(),
+            )
+            .map_err(|e| IrError::Internal(format!("failed to install native messaging host: {}", e)))
+        })
+        .await
+        .map_err(|e| IrError::Internal(format!("join error: {}", e)))?
+    }
+
+    /// 打开浏览器扩展管理页（chrome://extensions 或 edge://extensions）
+    pub async fn open_extensions_page(browser: BrowserKind) -> Result<(), IrError> {
+        tokio::task::spawn_blocking(move || {
+            let local_chrome = std::env::var("LOCALAPPDATA")
+                .map(|d| format!(r"{}\Google\Chrome\Application\chrome.exe", d))
+                .unwrap_or_default();
+            let (exe_candidates, url) = match browser {
+                BrowserKind::Chrome => (
+                    vec![
+                        r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
+                        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe".to_string(),
+                        local_chrome,
+                    ],
+                    "chrome://extensions",
+                ),
+                BrowserKind::Edge => (
+                    vec![
+                        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string(),
+                        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe".to_string(),
+                    ],
+                    "edge://extensions",
+                ),
+            };
+            for exe in &exe_candidates {
+                if !exe.is_empty() && std::path::Path::new(exe).exists() {
+                    std::process::Command::new(exe)
+                        .arg(url)
+                        .spawn()
+                        .map_err(|e| IrError::Internal(format!("failed to launch {}: {}", exe, e)))?;
+                    return Ok(());
+                }
+            }
+            Err(IrError::Internal(format!(
+                "{} executable not found in standard locations",
+                browser.display_name()
+            )))
+        })
+        .await
+        .map_err(|e| IrError::Internal(format!("join error: {}", e)))?
+    }
+
+    /// 清理卡死的 NMH 进程并下发重连信号
+    pub async fn reconnect_extension(&self) -> Result<(usize, ExtensionConnectionStatus), IrError> {
+        let killed = tokio::task::spawn_blocking(|| {
+            let output = std::process::Command::new("taskkill")
+                .args(["/F", "/IM", "irtool-native-messaging-host.exe"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .output();
+            match output {
+                Ok(o) if o.status.success() => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    stdout.lines().filter(|l| l.contains("PID")).count().max(1)
+                }
+                _ => 0,
+            }
+        })
+        .await
+        .unwrap_or(0);
+
+        send_reconnect_signal();
+        Ok((killed, self.extension_status()))
+    }
+
+    /// 定位 `helper-extension/` 目录路径（供用户加载未打包扩展）
+    pub fn helper_extension_path(&self) -> String {
+        let candidates = [
+            self.ctx.app_dirs.root().join("helper-extension"),
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("helper-extension")))
+                .unwrap_or_default(),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("helper-extension"),
+        ];
+        for c in candidates {
+            if c.exists() {
+                let s = c.canonicalize().unwrap_or(c).to_string_lossy().to_string();
+                return s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+            }
+        }
+        self.ctx
+            .app_dirs
+            .root()
+            .join("helper-extension")
+            .to_string_lossy()
+            .to_string()
     }
 }
 

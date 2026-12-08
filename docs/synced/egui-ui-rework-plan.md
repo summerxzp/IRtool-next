@@ -140,14 +140,14 @@
 | 6 | monitor | 1365 | P6-6 完成 ✅（7 卡片仪表盘 + 4×2 遥测格 + `AppEvent::MonitorAlert` 实时告警 200 环形缓冲 + 持久化草稿输入 + 事件胶囊开关 + 居中 DNS/SNI 弹窗与进入后台确认框 + 规则直跳设置 + 3 列快速预设 + 全量 i18n + `tests/p6_monitor_page.rs` kittest 全绿） |
 | 7 | settings | 730 | P6-7 完成 ✅（左侧 176px Lucide 导航栏 + 底部 `widgets::dropdown` 语言切换 + 4 Tab 卡片表单重构 + 唯一规则 ID 防碰撞 + React/egui 双格式 JSON 兼容导入 + 持久草稿输入与飞书 Webhook 显隐聚焦编辑 + 全量 i18n + `tests/p6_settings_page.rs` kittest 全绿） |
 | 8 | workspace | 1245 + 485 | P6-8 完成 ✅（清零 S7 恶意 IP 硬编码 → `malicious-ips.txt` 外置配置 + 规则管理器内置 IOC 编辑；清零 S8 规则不持久化 → `workspace-rules.json` 自动落盘 + 兼容 React/旧 IOC 双格式导入；三源全迁 `TableShell` 零分配行闭包 + 右/底详情停靠 + 跨源关联分析联动切 Tab + 全量 i18n + `workspace_rules` 单测 & `tests/p6_workspace_page.rs` kittest 全绿） |
-| 9 | browser_forensics | 1672 | React 侧 3963 行差距最大，最后攻坚（CDP 捕获控制、扩展归因等） |
+| 9 | browser_forensics | 1120 | P6-9 完成 ✅（补齐 React 核心差距：CDP 远程调试抓包控制/探测/启动调试浏览器、Helper Extension 心跳徽章与 6 步安装/清理向导、上下文归因主视图 + Watch Targets + 实时扩展事件流 + 接通 `BrowserMaliciousConnection`/`ExtensionAttribution`、时间锚点历史归因；5 张表全迁 `TableShell` 零分配行闭包 + 右/底详情停靠 + 全量 i18n + `tests/p6_browser_forensics_page.rs` kittest 全绿） |
 
 - 验收（每页相同）：功能对齐清单 + 截图对照 + 该页 i18n 接线完成
 
 ### P7 横向能力补齐
 
 - [ ] 独立告警弹窗（eframe viewport 多窗口，替代现 banner；行为对齐 React 版 10s 自动关、点击跳页）
-- [ ] 表格列宽/列序 localStorage 等价持久化（exe 目录 JSON）
+- [x] 表格列宽/密度/排序 localStorage 等价持久化（`ui-state.json` `tables.{id}` 已覆盖全部 9 页表格）
 - [ ] CSV 导出路径统一（rfd 系统对话框，对齐 `ui/src/lib/csv.ts` 行为）
 - [ ] UAC 自提升：manifest 改 asInvoker + 启动检测非提权则 ShellExecuteW runas 重启提权；用户拒绝 UAC 则普通模式继续运行（P1 实测发现的既定期望行为）
 - [x] autoruns 采集"扫描中"卡住排查（根因：`find_autorunsc`/`find_sigcheck` 未查 `AppDirs::tools_dir()` 致安装态 `%APPDATA%\IRtool\tools\` 命中失败 + `AppContext` 仅启动探测一次 + `autoruns.rs` 吞掉同步 `Err` 未重置 `scanning`；已修复为 `AppDirs::tools_dir()` 优先 + 惰性重探 + 失败事件回传；实测非管理员 `autorunsc64.exe` 正常返回 1,794 条）
@@ -262,4 +262,4 @@ Button / IconButton / Badge(severity 五级，对齐主项目 severity 规范) /
 - egui 侧：`crates/irtool-egui/` 24 文件 14,240 行；theme.rs 204 行（硬编码浅色）；widgets ~160 行；DESIGN.md 功能矩阵全 ✅
 - React 侧（基准）：`ui/src` 19,250 行；tokens.css 72 行；DataTable.tsx 379 行（能力基准）；locales 817 键 ×2；浏览器取证 3,963 行为最大差距页
 - 桥接：`event_bus.rs`（broadcast 1024）、`event_bridge.rs`（mpsc + request_repaint）
-- 已知遗留（迁移时清零）：S3 每帧 format!（前 8 页已清零，余 browser_forensics）、~~S7 恶意 IP 硬编码~~ ✅、~~S8 规则不持久化~~ ✅、~~W11 raw_json 重复解析~~ ✅、~~签名/哈希扫描进度条未实现~~ ✅
+- 已知遗留（迁移时清零）：~~S3 每帧 format!~~ ✅（全部 9 页已清零）、~~S7 恶意 IP 硬编码~~ ✅、~~S8 规则不持久化~~ ✅、~~W11 raw_json 重复解析~~ ✅、~~签名/哈希扫描进度条未实现~~ ✅

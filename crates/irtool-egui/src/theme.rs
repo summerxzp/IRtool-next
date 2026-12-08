@@ -123,6 +123,7 @@ pub fn fg_tertiary() -> Color32 {
 }
 
 /// 品牌色（旧 ACCENT → --accent）。
+#[allow(dead_code)]
 pub fn accent() -> Color32 {
     rt::palette().accent
 }
@@ -180,7 +181,9 @@ pub const DETAIL_PANEL_HEIGHT: f32 = 220.0;
 #[allow(dead_code)]
 pub const PANEL_PADDING: f32 = 12.0;
 pub const ELEMENT_GAP: f32 = 8.0;
+#[allow(dead_code)]
 pub const TABLE_ROW_HEIGHT: f32 = 22.0;
+#[allow(dead_code)]
 pub const TABLE_HEADER_HEIGHT: f32 = 24.0;
 
 /// 全局面板统一 frame：面板底填充、无边框、无阴影、无外边距。

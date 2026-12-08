@@ -163,9 +163,12 @@ impl IrtoolApp {
         let mut settings = SettingsPageState::default();
         settings.refresh_tx = Some(settings_refresh_tx);
 
-        // network 页（P5 范式页）：启动时恢复表格持久化状态（列宽/密度/排序）
+        // network / browser_forensics 页：启动时恢复表格持久化状态
         let mut network = NetworkPageState::default();
         network.load_table_state(&ctx.app_dirs.config_dir());
+
+        let mut browser_forensics = BrowserForensicsPageState::default();
+        browser_forensics.load_table_state(&ctx.app_dirs.config_dir());
 
         // 启动时检测外部工具是否缺失（参考主 UI AppShell 的逻辑）
         let (tools_refresh_tx, tools_refresh_rx) = std::sync::mpsc::channel::<Vec<ToolStatus>>();
@@ -203,7 +206,7 @@ impl IrtoolApp {
             network,
             process,
             autoruns,
-            browser_forensics: BrowserForensicsPageState::default(),
+            browser_forensics,
             sysmon,
             monitor,
             database,
@@ -260,6 +263,8 @@ impl IrtoolApp {
                     payload.domain,
                     payload.ip,
                 );
+                self.browser_forensics
+                    .on_malicious_connection(payload, &self.ctx, self.rt.handle());
             }
             AppEvent::ExtensionAttribution(payload) => {
                 tracing::info!(
@@ -269,6 +274,7 @@ impl IrtoolApp {
                     payload.attribution_status,
                     payload.extension_name,
                 );
+                self.browser_forensics.push_extension_event(payload);
             }
             AppEvent::AutorunsProgress(p) => {
                 self.autoruns.handle_scan_progress(p);
@@ -890,7 +896,13 @@ impl IrtoolApp {
         // 4. Stats bar (bottom, always at the very bottom；壳：elev-1 底 + 顶缘分隔线)
         if matches!(
             self.current_page,
-            Page::Network | Page::Process | Page::Autoruns | Page::Sysmon | Page::Database | Page::Workspace
+            Page::Network
+                | Page::Process
+                | Page::Autoruns
+                | Page::BrowserForensics
+                | Page::Sysmon
+                | Page::Database
+                | Page::Workspace
         ) {
             egui::Panel::bottom("stats_bar")
                 .frame(dtheme::shell_panel_frame(egui::Margin::symmetric(16, 6)))
@@ -916,6 +928,7 @@ impl IrtoolApp {
                     }
                     Page::Process => self.process.render_stats_bar(ui),
                     Page::Autoruns => self.autoruns.render_stats_bar(ui),
+                    Page::BrowserForensics => self.browser_forensics.render_stats_bar(ui),
                     Page::Sysmon => self.sysmon.render_stats_bar(ui),
                     Page::Database => self.database.render_stats_bar(ui),
                     Page::Workspace => self.workspace.render_stats_bar(ui),
@@ -1083,6 +1096,30 @@ impl IrtoolApp {
                         });
                 }
             }
+        } else if self.current_page == Page::BrowserForensics && self.browser_forensics.detail_visible {
+            let frame = theme::panel_frame(egui::Margin::symmetric(8, 4));
+            match self.browser_forensics.detail_dock {
+                DetailDock::Right => {
+                    egui::Panel::right("bf_detail_panel_right")
+                        .default_size(400.0)
+                        .size_range(300.0..=660.0)
+                        .resizable(true)
+                        .frame(frame)
+                        .show(ui, |ui| {
+                            self.browser_forensics.render_detail_panel(ui);
+                        });
+                }
+                DetailDock::Bottom => {
+                    egui::Panel::bottom("bf_detail_panel_bottom")
+                        .default_size(260.0)
+                        .size_range(160.0..=500.0)
+                        .resizable(true)
+                        .frame(frame)
+                        .show(ui, |ui| {
+                            self.browser_forensics.render_detail_panel(ui);
+                        });
+                }
+            }
         }
 
         // 5. Content area
@@ -1195,6 +1232,7 @@ impl IrtoolApp {
         self.process.save_table_state(&config_dir);
         self.database.save_table_state(&config_dir);
         self.workspace.save_table_state(&config_dir);
+        self.browser_forensics.save_table_state(&config_dir);
         // 重置后台模式，防止下次启动时状态不一致
         let ctx = self.ctx.clone();
         self.rt.block_on(async move {

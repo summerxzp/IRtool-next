@@ -3,6 +3,7 @@ use eframe::egui;
 use crate::theme;
 
 /// Detail row with click-to-copy value (DESIGN.md 4.4).
+#[allow(dead_code)]
 pub fn detail_row(ui: &mut egui::Ui, label: &str, value: Option<&str>, mono: bool) {
     let Some(value) = value else { return };
     if value.is_empty() {

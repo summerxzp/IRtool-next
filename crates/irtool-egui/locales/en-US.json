@@ -760,9 +760,37 @@
     "tabs": "Open Tabs",
     "context-attribution": "Context Attribution",
     "select-profile": "Select Profile",
+    "scan": "Scan",
+    "scanning": "Scanning…",
+    "all": "All",
     "search": "Search",
     "enabled": "Enabled",
     "disabled": "Disabled",
+    "history-range-all": "All Time",
+    "history-range-1h": "Last 1h",
+    "history-range-24h": "Last 24h",
+    "history-range-7d": "Last 7d",
+    "cdp": {
+      "status-idle": "CDP Idle",
+      "status-no-port": "No Debug Port",
+      "status-ready": "Port Ready",
+      "status-starting": "Starting…",
+      "status-running": "CDP Capturing",
+      "status-stopping": "Stopping…",
+      "status-error": "CDP Error",
+      "start": "Capture",
+      "stop": "Stop",
+      "launch-browser": "Launch Debug Browser",
+      "launching": "Launching…"
+    },
+    "empty": {
+      "extensions": "Click Scan to load extensions for this profile",
+      "history": "Click Scan to load browsing history",
+      "downloads": "Click Scan to load download records",
+      "tabs": "Click Scan to recover open browser tabs",
+      "no-match": "No matching records",
+      "hint": "Select a browser and profile, then click Scan"
+    },
     "attribution-anchor-time": "Anchor Time",
     "attribution-now": "Set to Now",
     "attribution-analyze": "Attribution Analysis",
@@ -770,6 +798,8 @@
     "tier-nearby": "Nearby",
     "tier-recent": "Recent",
     "col": {
+      "status": "Status",
+      "url": "URL",
       "name": "Name",
       "version": "Version",
       "risk": "Risk",
@@ -812,7 +842,11 @@
       "preferences-tampered": "Preferences Tampered",
       "permissions": "Permissions",
       "host-permissions": "Host Permissions",
-      "ioc-matches": "IOC matches"
+      "ioc-matches": "IOC matches",
+      "url": "URL",
+      "target-path": "Target Path",
+      "yes": "Yes",
+      "no": "No"
     },
     "context": {
       "domain-placeholder": "Domain (e.g. evil.com)",
@@ -835,7 +869,7 @@
       "connection-info": "Connection Info",
       "extension-events": "Extension Attribution Events",
       "extension-events-empty": "No extension attribution events",
-      "extension-events-count": "{{count}} events",
+      "extension-events-count": "%{count} events",
       "event-timestamp": "Time",
       "event-method": "Method",
       "event-status": "Status",
@@ -908,7 +942,7 @@
       "step-reconnect-btn": "Reconnect",
       "step-reconnect-success": "Cleaned. Please refresh the extension in the extensions page.",
       "step-reconnect-fail": "Operation failed",
-      "diag-killed": "Killed {{count}} NMH process(es)",
+      "diag-killed": "Killed %{count} NMH process(es)",
       "diag-build-hint": "Run: cargo build -p irtool-native-messaging",
       "dev-mode-hint": "Tip: Enable the \"Developer mode\" toggle in the top-right of the browser extensions page.",
       "advanced-toggle": "Advanced options (try if connection fails)",
@@ -928,8 +962,8 @@
       "connected": "Extension Connected",
       "disconnected": "Extension Disconnected",
       "last-heartbeat": "Last heartbeat",
-      "last-heartbeat-seconds": "{{count}}s ago",
-      "last-heartbeat-minutes": "{{count}}m ago"
+      "last-heartbeat-seconds": "%{count}s ago",
+      "last-heartbeat-minutes": "%{count}m ago"
     }
   },
   "settings": {

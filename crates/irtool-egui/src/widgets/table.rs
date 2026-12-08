@@ -3,12 +3,14 @@ use eframe::egui;
 use crate::theme;
 
 /// Sort direction.
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SortDir {
     Asc,
     Desc,
 }
 
+#[allow(dead_code)]
 impl SortDir {
     pub fn toggle(self) -> Self {
         match self {
@@ -28,6 +30,7 @@ impl SortDir {
 /// A sortable column header for `egui_extras::TableBuilder`.
 ///
 /// Returns `Some(column_id)` if the user clicked the header (to toggle sort).
+#[allow(dead_code)]
 pub fn sortable_header(ui: &mut egui::Ui, label: &str, is_sorted: bool, dir: SortDir) -> bool {
     let text = if is_sorted {
         format!("{}{}", label, dir.arrow())

@@ -1,21 +1,47 @@
-use std::collections::HashSet;
+//! 浏览器取证页（Browser Forensics）—— P6-9 范式页迁移。
+//!
+//! 严格遵循 `design::tokens` / `design::fonts` / `design::widgets` / `design::table` / `rust_i18n::t!()`：
+//! - 补齐与 React 版的全部核心差距：**CDP 远程调试抓包控制**（探测/启动调试浏览器/启停抓包）、
+//!   **Helper Extension 连接状态与 6 步安装/清理向导弹窗**、**上下文归因主视图**（Watch Targets 下发、
+//!   域名/进程归因查询、实时扩展归因事件流 `TableShell`、接通 `AppEvent::ExtensionAttribution` 与
+//!   `AppEvent::BrowserMaliciousConnection`）、**时间锚点历史归因（Immediate/Nearby/Recent）**；
+//! - 5 张表格全部升级 `TableShell`（列宽/排序/密度持久化、零分配预格式化行闭包、右键复制菜单）；
+//! - 详情面板支持 `DetailDock::Right / Bottom` 切换，零硬编码色值、零裸字号、零裸 Unicode 符号。
+
+use std::collections::{HashSet, VecDeque};
+use std::path::Path;
+use std::time::Instant;
 
 use eframe::egui;
-use egui_extras::{Column, TableBuilder};
 use irtool_browser_forensics::{
-    BrowserKind, BrowserProfile, DangerType, DownloadAttribution, DownloadInfo, ExtensionInfo, ExtensionInventory,
-    HistoryAttribution, RecoveredTab, SessionRecoveryResult,
+    AttributionLevel, BrowserKind, BrowserProfile, DangerType, DomainAttribution, DownloadAttribution, DownloadInfo,
+    EvidenceObject, ExtensionInfo, ExtensionInventory, HistoryAttribution, HistoryEntry as RawHistoryEntry,
+    HistoryList, RecoveredTab, SessionRecoveryResult, TimeTier,
 };
+use irtool_service::context::AppContext;
+use irtool_service::dto::browser_forensics::{BrowserMaliciousConnectionPayload, ExtensionAttributionPayload};
+use irtool_service::services::browser_forensics::{
+    get_native_config_filter_domains, get_self_cleanup_timeout, send_config, send_self_uninstall_signal,
+    set_self_cleanup_timeout, BrowserForensicsService, CdpCaptureStatus,
+};
+use irtool_service::services::extension_connection::ExtensionConnectionStatus;
+use rust_i18n::t;
 
+use crate::design::icon::Icon;
+use crate::design::table::{self, TableColumn, TableDensity, TableShell};
+use crate::design::tokens::{Palette, RoleColors};
+use crate::design::{fonts, theme as dtheme, widgets};
+use crate::pages::network::DetailDock;
 use crate::theme;
-use crate::widgets::badge::{self, BadgeVariant};
-use crate::widgets::detail_row::detail_row;
-use crate::widgets::table::{self, SortDir};
+use crate::widgets::banner;
 
-// ── Sub Tab ───────────────────────────────────────────────
+const MAX_EXT_EVENTS: usize = 500;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+// ── 子页签 ─────────────────────────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SubTab {
+    ContextAttribution,
     Extensions,
     History,
     Downloads,
@@ -23,1650 +49,3101 @@ pub enum SubTab {
 }
 
 impl SubTab {
-    fn label(self) -> &'static str {
-        match self {
-            SubTab::Extensions => "扩展清单",
-            SubTab::History => "历史记录",
-            SubTab::Downloads => "下载记录",
-            SubTab::Tabs => "当前标签页",
-        }
-    }
-
     fn all() -> &'static [SubTab] {
-        &[SubTab::Extensions, SubTab::History, SubTab::Downloads, SubTab::Tabs]
+        &[
+            SubTab::ContextAttribution,
+            SubTab::Extensions,
+            SubTab::History,
+            SubTab::Downloads,
+            SubTab::Tabs,
+        ]
     }
 }
 
-// ── Sort Column ───────────────────────────────────────────
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ExtSortColumn {
-    Enabled,
-    Name,
-    Version,
-    Risk,
-    Permissions,
-    InstallSource,
-    InstallTime,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum HistorySortColumn {
-    VisitTime,
-    Url,
-    Title,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum DownloadSortColumn {
-    StartTime,
-    Filename,
-    DangerType,
-    Size,
-}
-
-// ── Filter ────────────────────────────────────────────────
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExtStatusFilter {
     All,
     Enabled,
     Disabled,
 }
 
-// ── Data Loading Channel ──────────────────────────────────
-
-enum BrowserForensicsData {
-    Profiles(Vec<BrowserProfile>),
-    Extensions(ExtensionInventory),
-    History(HistoryAttribution),
-    Downloads(DownloadAttribution),
-    Tabs(SessionRecoveryResult),
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HistoryRange {
+    All,
+    OneHour,
+    OneDay,
+    SevenDays,
 }
 
-// ── Page State ────────────────────────────────────────────
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CdpUiState {
+    Idle,
+    NoPort,
+    Ready { port: u16, browser: String },
+    Starting,
+    Running { port: u16, browser: String },
+    Stopping,
+    LaunchingBrowser,
+    Error(String),
+}
+
+// ── 异步消息通道载荷 ────────────────────────────────────────
+
+pub enum BrowserForensicsMsg {
+    Profiles(Vec<BrowserProfile>),
+    Extensions(ExtensionInventory),
+    HistoryList(HistoryList),
+    HistoryAttribution(HistoryAttribution),
+    Downloads(DownloadAttribution),
+    Tabs(SessionRecoveryResult),
+    ContextEvidence(Box<EvidenceObject>),
+    DomainAttribution(Vec<DomainAttribution>),
+    CdpState(CdpUiState),
+    Feedback(String),
+    Error(String),
+}
+
+// ── 零分配预格式化表格行 ───────────────────────────────────
+
+struct ExtEventRow {
+    d_time: String,
+    method: String,
+    level: AttributionLevel,
+    status_text: String,
+    ext_label: String,
+    url: String,
+    initiator: String,
+}
+
+struct ExtRow {
+    id: String,
+    enabled: bool,
+    name: String,
+    version: String,
+    risk_count: usize,
+    d_risk: String,
+    has_high_risk: bool,
+    perm_count: usize,
+    d_perms: String,
+    install_source: String,
+    install_time: String,
+}
+
+struct HistoryRow {
+    visit_time: String,
+    url: String,
+    title: String,
+}
+
+struct DownloadRow {
+    source_idx: usize,
+    start_time: String,
+    filename: String,
+    danger: DangerType,
+    d_danger: String,
+    total_bytes: i64,
+    d_size: String,
+}
+
+struct TabRow {
+    index_val: u32,
+    d_index: String,
+    active: bool,
+    title: String,
+    url: String,
+}
+
+// ── 5 张 TableShell 列定义 ──────────────────────────────────
+
+fn ext_events_cols() -> Vec<TableColumn> {
+    vec![
+        TableColumn { id: "time", title_key: "browser-forensics.context.event-timestamp", width: 144.0, min_width: 110.0, max_width: 220.0 },
+        TableColumn { id: "method", title_key: "browser-forensics.context.event-method", width: 68.0, min_width: 54.0, max_width: 110.0 },
+        TableColumn { id: "status", title_key: "browser-forensics.context.event-status", width: 136.0, min_width: 96.0, max_width: 190.0 },
+        TableColumn { id: "ext", title_key: "browser-forensics.context.event-extension", width: 180.0, min_width: 110.0, max_width: 340.0 },
+        TableColumn { id: "url", title_key: "browser-forensics.col.url", width: 360.0, min_width: 160.0, max_width: 780.0 },
+    ]
+}
+
+fn extensions_cols() -> Vec<TableColumn> {
+    vec![
+        TableColumn { id: "status", title_key: "browser-forensics.col.status", width: 76.0, min_width: 60.0, max_width: 110.0 },
+        TableColumn { id: "name", title_key: "browser-forensics.col.name", width: 200.0, min_width: 120.0, max_width: 380.0 },
+        TableColumn { id: "version", title_key: "browser-forensics.col.version", width: 88.0, min_width: 64.0, max_width: 140.0 },
+        TableColumn { id: "risk", title_key: "browser-forensics.col.risk", width: 140.0, min_width: 90.0, max_width: 260.0 },
+        TableColumn { id: "perms", title_key: "browser-forensics.col.permissions", width: 72.0, min_width: 56.0, max_width: 120.0 },
+        TableColumn { id: "source", title_key: "browser-forensics.col.install-source", width: 120.0, min_width: 80.0, max_width: 220.0 },
+        TableColumn { id: "time", title_key: "browser-forensics.col.install-time", width: 144.0, min_width: 110.0, max_width: 220.0 },
+    ]
+}
+
+fn history_cols() -> Vec<TableColumn> {
+    vec![
+        TableColumn { id: "time", title_key: "browser-forensics.col.visit-time", width: 152.0, min_width: 110.0, max_width: 240.0 },
+        TableColumn { id: "title", title_key: "browser-forensics.col.title", width: 260.0, min_width: 140.0, max_width: 520.0 },
+        TableColumn { id: "url", title_key: "browser-forensics.col.url", width: 420.0, min_width: 180.0, max_width: 820.0 },
+    ]
+}
+
+fn downloads_cols() -> Vec<TableColumn> {
+    vec![
+        TableColumn { id: "time", title_key: "browser-forensics.col.start-time", width: 152.0, min_width: 110.0, max_width: 240.0 },
+        TableColumn { id: "filename", title_key: "browser-forensics.col.filename", width: 280.0, min_width: 140.0, max_width: 540.0 },
+        TableColumn { id: "danger", title_key: "browser-forensics.col.danger-type", width: 124.0, min_width: 90.0, max_width: 220.0 },
+        TableColumn { id: "size", title_key: "browser-forensics.col.size", width: 96.0, min_width: 72.0, max_width: 160.0 },
+    ]
+}
+
+fn tabs_cols() -> Vec<TableColumn> {
+    vec![
+        TableColumn { id: "idx", title_key: "browser-forensics.col.tab-index", width: 64.0, min_width: 48.0, max_width: 100.0 },
+        TableColumn { id: "active", title_key: "browser-forensics.col.active", width: 72.0, min_width: 56.0, max_width: 110.0 },
+        TableColumn { id: "title", title_key: "browser-forensics.col.title", width: 260.0, min_width: 140.0, max_width: 520.0 },
+        TableColumn { id: "url", title_key: "browser-forensics.col.url", width: 420.0, min_width: 180.0, max_width: 820.0 },
+    ]
+}
+
+// ── BrowserForensicsPageState ──────────────────────────────
 
 pub struct BrowserForensicsPageState {
-    // Browser selection
+    // 浏览器与 Profile
     pub selected_browser: BrowserKind,
     pub selected_profile: Option<String>,
     pub profiles: Vec<BrowserProfile>,
+    profiles_requested: bool,
 
-    // Sub tab
+    // 当前子页签
     pub active_tab: SubTab,
 
-    // Data
+    // 原始数据
     pub extensions: Vec<ExtensionInfo>,
-    pub history: Vec<HistoryEntry>,
+    pub history: Vec<RawHistoryEntry>,
+    pub history_attribution: Option<HistoryAttribution>,
     pub downloads: Vec<DownloadInfo>,
     pub tabs: Vec<RecoveredTab>,
 
-    // Loading
-    pub loading: bool,
-    pub last_error: Option<String>,
+    // 上下文归因 & 实时扩展归因事件流
+    pub watch_input: String,
+    pub watch_targets: Vec<String>,
+    pub ctx_domain_input: String,
+    pub ctx_process_input: String,
+    pub ctx_pid_input: String,
+    pub context_evidence: Option<EvidenceObject>,
+    pub domain_attributions: Vec<DomainAttribution>,
+    pub extension_events: VecDeque<ExtensionAttributionPayload>,
+    pub ext_events_search: String,
 
-    // Filters
+    // 历史时间锚点归因
+    pub history_range: HistoryRange,
+    pub anchor_time_input: String,
+
+    // CDP 抓包与 Helper Extension 状态
+    pub cdp_state: CdpUiState,
+    pub ext_conn_status: ExtensionConnectionStatus,
+    last_infra_poll: Option<Instant>,
+
+    // 安装向导弹窗状态
+    pub install_dialog_open: bool,
+    install_browser: BrowserKind,
+    install_ext_id_override: String,
+    install_show_advanced: bool,
+    cleanup_timeout_input: String,
+
+    // 过滤与下拉展开状态
     pub search: String,
     pub ext_status_filter: ExtStatusFilter,
     pub ext_risk_filter: HashSet<String>,
+    open_menu: Option<u8>,
 
-    // Sort
-    pub ext_sort_column: ExtSortColumn,
-    pub ext_sort_dir: SortDir,
-    pub history_sort_column: HistorySortColumn,
-    pub history_sort_dir: SortDir,
-    pub download_sort_column: DownloadSortColumn,
-    pub download_sort_dir: SortDir,
+    // 5 张零分配表格视图 + TableShell
+    ext_event_rows: Vec<ExtEventRow>,
+    ext_rows: Vec<ExtRow>,
+    history_rows: Vec<HistoryRow>,
+    download_rows: Vec<DownloadRow>,
+    tab_rows: Vec<TabRow>,
+    ext_events_dirty: bool,
+    ext_dirty: bool,
+    history_dirty: bool,
+    download_dirty: bool,
+    tab_dirty: bool,
 
-    // Detail
-    pub selected_ext_index: Option<usize>,
-    pub selected_history_index: Option<usize>,
-    pub selected_download_index: Option<usize>,
+    ext_events_shell: TableShell,
+    ext_shell: TableShell,
+    history_shell: TableShell,
+    download_shell: TableShell,
+    tab_shell: TableShell,
+
+    // 选中与详情
+    pub selected_ext_id: Option<String>,
+    pub selected_download_idx: Option<usize>,
     pub detail_visible: bool,
+    pub detail_dock: DetailDock,
 
-    // Data loading channel
-    data_rx: std::sync::mpsc::Receiver<BrowserForensicsData>,
-    data_tx: std::sync::mpsc::Sender<BrowserForensicsData>,
+    // 运行态与横幅
+    pub loading: bool,
+    pub last_error: Option<String>,
+    pub last_feedback: Option<String>,
 
-    // Cache
-    cached_extensions: Vec<ExtensionInfo>,
-    cached_history: Vec<HistoryEntry>,
-    cached_downloads: Vec<DownloadInfo>,
-    cache_dirty: bool,
-
-    // Track which data has been loaded
-    extensions_loaded: bool,
-    history_loaded: bool,
-    downloads_loaded: bool,
-    tabs_loaded: bool,
-}
-
-/// Simplified history entry for display
-#[derive(Debug, Clone)]
-pub struct HistoryEntry {
-    pub visit_time: String,
-    pub url: String,
-    pub title: String,
+    // 内部异步通道
+    msg_rx: std::sync::mpsc::Receiver<BrowserForensicsMsg>,
+    msg_tx: std::sync::mpsc::Sender<BrowserForensicsMsg>,
 }
 
 impl Default for BrowserForensicsPageState {
     fn default() -> Self {
-        let (data_tx, data_rx) = std::sync::mpsc::channel();
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+        let watch_targets = get_native_config_filter_domains();
+        let cleanup_min = get_self_cleanup_timeout().unwrap_or(60);
         Self {
             selected_browser: BrowserKind::Chrome,
             selected_profile: None,
             profiles: Vec::new(),
-            active_tab: SubTab::Extensions,
+            profiles_requested: false,
+            active_tab: SubTab::ContextAttribution,
             extensions: Vec::new(),
             history: Vec::new(),
+            history_attribution: None,
             downloads: Vec::new(),
             tabs: Vec::new(),
-            loading: false,
-            last_error: None,
+            watch_input: String::new(),
+            watch_targets,
+            ctx_domain_input: String::new(),
+            ctx_process_input: "chrome.exe".to_string(),
+            ctx_pid_input: String::new(),
+            context_evidence: None,
+            domain_attributions: Vec::new(),
+            extension_events: VecDeque::new(),
+            ext_events_search: String::new(),
+            history_range: HistoryRange::All,
+            anchor_time_input: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            cdp_state: CdpUiState::Idle,
+            ext_conn_status: ExtensionConnectionStatus {
+                connected: false,
+                last_heartbeat_ms: 0,
+                last_event_ms: 0,
+            },
+            last_infra_poll: None,
+            install_dialog_open: false,
+            install_browser: BrowserKind::Chrome,
+            install_ext_id_override: String::new(),
+            install_show_advanced: false,
+            cleanup_timeout_input: cleanup_min.to_string(),
             search: String::new(),
             ext_status_filter: ExtStatusFilter::All,
             ext_risk_filter: HashSet::new(),
-            ext_sort_column: ExtSortColumn::Name,
-            ext_sort_dir: SortDir::Asc,
-            history_sort_column: HistorySortColumn::VisitTime,
-            history_sort_dir: SortDir::Desc,
-            download_sort_column: DownloadSortColumn::StartTime,
-            download_sort_dir: SortDir::Desc,
-            selected_ext_index: None,
-            selected_history_index: None,
-            selected_download_index: None,
+            open_menu: None,
+            ext_event_rows: Vec::new(),
+            ext_rows: Vec::new(),
+            history_rows: Vec::new(),
+            download_rows: Vec::new(),
+            tab_rows: Vec::new(),
+            ext_events_dirty: true,
+            ext_dirty: true,
+            history_dirty: true,
+            download_dirty: true,
+            tab_dirty: true,
+            ext_events_shell: TableShell::new("bf-ext-events", ext_events_cols()),
+            ext_shell: TableShell::new("bf-extensions", extensions_cols()),
+            history_shell: TableShell::new("bf-history", history_cols()),
+            download_shell: TableShell::new("bf-downloads", downloads_cols()),
+            tab_shell: TableShell::new("bf-tabs", tabs_cols()),
+            selected_ext_id: None,
+            selected_download_idx: None,
             detail_visible: false,
-            data_rx,
-            data_tx,
-            cached_extensions: Vec::new(),
-            cached_history: Vec::new(),
-            cached_downloads: Vec::new(),
-            cache_dirty: true,
-            extensions_loaded: false,
-            history_loaded: false,
-            downloads_loaded: false,
-            tabs_loaded: false,
+            detail_dock: DetailDock::Right,
+            loading: false,
+            last_error: None,
+            last_feedback: None,
+            msg_rx,
+            msg_tx,
         }
     }
 }
 
 impl BrowserForensicsPageState {
-    // ── Rendering ──────────────────────────────────────────
+    // ── 持久化与外部事件接入 ───────────────────────────────
 
-    pub fn show(&mut self, ui: &mut egui::Ui, _ctx: &irtool_service::context::AppContext, rt: &tokio::runtime::Handle) {
-        // Auto-load profiles on first show
-        if self.profiles.is_empty() && !self.loading {
-            let tx = self.data_tx.clone();
-            let browser = self.selected_browser;
-            self.loading = true;
-            rt.spawn_blocking(move || {
-                let profiles = irtool_browser_forensics::enumerate_profiles(browser);
-                let _ = tx.send(BrowserForensicsData::Profiles(profiles));
-            });
-        }
-
-        // Poll data from channel
-        self.poll_data();
-
-        // Browser + Profile selector
-        self.render_browser_selector(ui, rt);
-        ui.separator();
-
-        // Sub tabs
-        self.render_sub_tabs(ui);
-        ui.separator();
-
-        // Error banner
-        if let Some(ref err) = self.last_error {
-            let err = err.clone();
-            if crate::widgets::banner::error_banner(ui, &err) {
-                self.last_error = None;
-            }
-            ui.add_space(4.0);
-        }
-
-        // Content area
-        match self.active_tab {
-            SubTab::Extensions => self.render_extensions_tab(ui),
-            SubTab::History => self.render_history_tab(ui, rt),
-            SubTab::Downloads => self.render_downloads_tab(ui, rt),
-            SubTab::Tabs => self.render_tabs_tab(ui, rt),
-        }
+    pub fn load_table_state(&mut self, config_dir: &Path) {
+        self.ext_events_shell.load_table_state(config_dir);
+        self.ext_shell.load_table_state(config_dir);
+        self.history_shell.load_table_state(config_dir);
+        self.download_shell.load_table_state(config_dir);
+        self.tab_shell.load_table_state(config_dir);
     }
 
-    // ── Data Polling ───────────────────────────────────────
+    pub fn save_table_state(&self, config_dir: &Path) {
+        self.ext_events_shell.save_table_state(config_dir);
+        self.ext_shell.save_table_state(config_dir);
+        self.history_shell.save_table_state(config_dir);
+        self.download_shell.save_table_state(config_dir);
+        self.tab_shell.save_table_state(config_dir);
+    }
 
-    fn poll_data(&mut self) {
-        while let Ok(data) = self.data_rx.try_recv() {
-            self.loading = false;
-            match data {
-                BrowserForensicsData::Profiles(profiles) => {
-                    self.profiles = profiles;
-                    // Auto-select first profile
-                    if self.selected_profile.is_none() && !self.profiles.is_empty() {
-                        self.selected_profile = Some(self.profiles[0].name.clone());
-                    }
-                }
-                BrowserForensicsData::Extensions(inventory) => {
-                    self.extensions = inventory.extensions;
-                    self.extensions_loaded = true;
-                    self.cache_dirty = true;
-                }
-                BrowserForensicsData::History(attribution) => {
-                    self.history = attribution
-                        .recent_browser_activity
+    /// 供 `app.rs` 在收到 `AppEvent::ExtensionAttribution`（Helper Extension 或 CDP 抓包）时调用。
+    pub fn push_extension_event(&mut self, evt: ExtensionAttributionPayload) {
+        self.extension_events.push_front(evt);
+        while self.extension_events.len() > MAX_EXT_EVENTS {
+            self.extension_events.pop_back();
+        }
+        self.ext_events_dirty = true;
+    }
+
+    /// 供 `app.rs` 在收到 `AppEvent::BrowserMaliciousConnection` 时自动发起上下文归因。
+    pub fn on_malicious_connection(
+        &mut self,
+        payload: BrowserMaliciousConnectionPayload,
+        ctx: &AppContext,
+        rt: &tokio::runtime::Handle,
+    ) {
+        self.ctx_domain_input = payload.domain.clone();
+        self.ctx_process_input = payload.process_name.clone();
+        self.ctx_pid_input = payload.pid.to_string();
+        let browser = if payload.process_name.to_lowercase().contains("edge") {
+            BrowserKind::Edge
+        } else {
+            BrowserKind::Chrome
+        };
+        self.trigger_context_attribution(
+            ctx,
+            rt,
+            payload.domain,
+            if payload.ip.is_empty() { None } else { Some(payload.ip) },
+            payload.process_name,
+            payload.pid,
+            payload.cmdline,
+            browser,
+        );
+    }
+
+    /// 供测试或外部直接注入消息载荷。
+    pub fn apply_msg(&mut self, msg: BrowserForensicsMsg) {
+        match msg {
+            BrowserForensicsMsg::Profiles(profiles) => {
+                self.profiles = profiles;
+                if self.selected_profile.is_none() {
+                    self.selected_profile = self
+                        .profiles
                         .iter()
-                        .map(|a| HistoryEntry {
-                            visit_time: format_rfc3339(&a.visit_time),
-                            url: a.url.clone(),
-                            title: a.title.clone(),
-                        })
-                        .collect();
-                    self.history_loaded = true;
-                    self.cache_dirty = true;
+                        .find(|p| p.browser == self.selected_browser)
+                        .map(|p| p.name.clone());
                 }
-                BrowserForensicsData::Downloads(attribution) => {
-                    self.downloads = attribution.downloads;
-                    self.downloads_loaded = true;
-                    self.cache_dirty = true;
-                }
-                BrowserForensicsData::Tabs(result) => {
-                    self.tabs = result.tabs;
-                    self.tabs_loaded = true;
-                }
+                self.loading = false;
+            }
+            BrowserForensicsMsg::Extensions(inv) => {
+                self.extensions = inv.extensions;
+                self.ext_dirty = true;
+                self.loading = false;
+            }
+            BrowserForensicsMsg::HistoryList(list) => {
+                self.history = list.entries;
+                self.history_dirty = true;
+                self.loading = false;
+            }
+            BrowserForensicsMsg::HistoryAttribution(attr) => {
+                self.history_attribution = Some(attr);
+                self.loading = false;
+            }
+            BrowserForensicsMsg::Downloads(attr) => {
+                self.downloads = attr.downloads;
+                self.download_dirty = true;
+                self.loading = false;
+            }
+            BrowserForensicsMsg::Tabs(res) => {
+                self.tabs = res.tabs;
+                self.tab_dirty = true;
+                self.loading = false;
+            }
+            BrowserForensicsMsg::ContextEvidence(ev) => {
+                self.context_evidence = Some(*ev);
+                self.loading = false;
+            }
+            BrowserForensicsMsg::DomainAttribution(list) => {
+                self.domain_attributions = list;
+                self.loading = false;
+            }
+            BrowserForensicsMsg::CdpState(state) => {
+                self.cdp_state = state;
+            }
+            BrowserForensicsMsg::Feedback(fb) => {
+                self.last_error = None;
+                self.last_feedback = Some(fb);
+                self.loading = false;
+            }
+            BrowserForensicsMsg::Error(err) => {
+                self.last_error = Some(err);
+                self.loading = false;
             }
         }
     }
 
-    // ── Browser Selector ───────────────────────────────────
-
-    fn render_browser_selector(&mut self, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
-        ui.horizontal(|ui| {
-            // Browser buttons
-            for kind in BrowserKind::all() {
-                let is_selected = self.selected_browser == *kind;
-                let btn = if is_selected {
-                    egui::Button::new(
-                        egui::RichText::new(kind.display_name())
-                            .color(theme::bg_primary())
-                            .strong(),
-                    )
-                    .fill(theme::accent())
-                } else {
-                    egui::Button::new(egui::RichText::new(kind.display_name()).color(theme::fg_primary()))
-                };
-                if ui.add(btn).clicked() && !is_selected {
-                    self.selected_browser = *kind;
-                    self.selected_profile = None;
-                    self.extensions.clear();
-                    self.history.clear();
-                    self.downloads.clear();
-                    self.tabs.clear();
-                    self.extensions_loaded = false;
-                    self.history_loaded = false;
-                    self.downloads_loaded = false;
-                    self.tabs_loaded = false;
-                    self.detail_visible = false;
-                    self.selected_ext_index = None;
-                    self.selected_history_index = None;
-                    self.selected_download_index = None;
-                    self.cache_dirty = true;
-                    let tx = self.data_tx.clone();
-                    let browser = self.selected_browser;
-                    self.loading = true;
-                    rt.spawn_blocking(move || {
-                        let profiles = irtool_browser_forensics::enumerate_profiles(browser);
-                        let _ = tx.send(BrowserForensicsData::Profiles(profiles));
-                    });
-                }
-            }
-
-            ui.separator();
-
-            // Profile selector
-            let selected_profile = self.selected_profile.clone();
-            let profile_names: Vec<String> = self.profiles.iter().map(|p| p.name.clone()).collect();
-            let selected_text = selected_profile.as_deref().unwrap_or("选择 Profile");
-            let mut profile_changed: Option<String> = None;
-            egui::ComboBox::from_id_salt("browser_profile_selector")
-                .selected_text(selected_text)
-                .show_ui(ui, |ui| {
-                    for name in &profile_names {
-                        let is_sel = selected_profile.as_deref() == Some(name.as_str());
-                        if ui.selectable_label(is_sel, name).clicked() {
-                            profile_changed = Some(name.clone());
-                        }
-                    }
-                });
-
-            if let Some(name) = profile_changed {
-                self.selected_profile = Some(name);
-                self.extensions.clear();
-                self.history.clear();
-                self.downloads.clear();
-                self.tabs.clear();
-                self.extensions_loaded = false;
-                self.history_loaded = false;
-                self.downloads_loaded = false;
-                self.tabs_loaded = false;
-                self.detail_visible = false;
-                self.cache_dirty = true;
-                let profile = self.get_selected_profile();
-                if let Some(profile) = profile {
-                    let tx = self.data_tx.clone();
-                    self.loading = true;
-                    rt.spawn_blocking(move || {
-                        let inventory = irtool_browser_forensics::scan_extensions(&profile);
-                        let _ = tx.send(BrowserForensicsData::Extensions(inventory));
-                    });
-                }
-            }
-
-            // Loading indicator
-            if self.loading {
-                ui.spinner();
-                ui.label(egui::RichText::new("加载中…").color(theme::accent()).size(12.0));
-            }
-        });
-    }
-
-    // ── Sub Tabs ───────────────────────────────────────────
-
-    fn render_sub_tabs(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            for tab in SubTab::all() {
-                let is_active = self.active_tab == *tab;
-                let btn = if is_active {
-                    egui::Button::new(
-                        egui::RichText::new(tab.label())
-                            .color(theme::accent())
-                            .strong()
-                            .underline(),
-                    )
-                    .frame(false)
-                } else {
-                    egui::Button::new(egui::RichText::new(tab.label()).color(theme::fg_secondary())).frame(false)
-                };
-                if ui.add(btn).clicked() {
-                    self.active_tab = *tab;
-                }
-            }
-        });
-    }
-
-    // ── Extensions Tab ─────────────────────────────────────
-
-    fn render_extensions_tab(&mut self, ui: &mut egui::Ui) {
-        // Toolbar
-        self.render_extensions_toolbar(ui);
-
-        // Table
-        self.render_extensions_table(ui);
-
-        // Detail panel
-        if self.detail_visible && self.selected_ext_index.is_some() {
-            self.render_extension_detail(ui);
+    fn poll_messages(&mut self) {
+        while let Ok(msg) = self.msg_rx.try_recv() {
+            self.apply_msg(msg);
         }
     }
 
-    fn render_extensions_toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            // Status filter
-            let prev_status = self.ext_status_filter;
-            egui::ComboBox::from_id_salt("ext_status_filter")
-                .selected_text(ext_status_filter_label(self.ext_status_filter))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.ext_status_filter, ExtStatusFilter::All, "全部");
-                    ui.selectable_value(&mut self.ext_status_filter, ExtStatusFilter::Enabled, "已启用");
-                    ui.selectable_value(&mut self.ext_status_filter, ExtStatusFilter::Disabled, "已禁用");
-                });
-            if prev_status != self.ext_status_filter {
-                self.cache_dirty = true;
-            }
+    // ── 异步服务调用 ────────────────────────────────────────
 
-            // Risk filter
-            let risk_flags = self.collect_risk_flags();
-            if !risk_flags.is_empty() {
-                let risk_label = if self.ext_risk_filter.is_empty() {
-                    "风险标注".to_string()
-                } else {
-                    format!("风险 ({})", self.ext_risk_filter.len())
-                };
-                egui::ComboBox::from_id_salt("ext_risk_filter")
-                    .selected_text(&risk_label)
-                    .show_ui(ui, |ui| {
-                        for flag in &risk_flags {
-                            let mut checked = self.ext_risk_filter.contains(flag);
-                            let label = risk_flag_label(flag);
-                            if ui.checkbox(&mut checked, label).changed() {
-                                if checked {
-                                    self.ext_risk_filter.insert(flag.clone());
-                                } else {
-                                    self.ext_risk_filter.remove(flag);
-                                }
-                                self.cache_dirty = true;
-                            }
-                        }
-                    });
-            }
+    fn trigger_scan_all(&mut self, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        let Some(profile_name) = self.selected_profile.clone() else { return };
+        let browser = self.selected_browser;
+        let since = history_range_webkit_since(self.history_range);
+        self.loading = true;
+        self.last_error = None;
 
-            ui.separator();
-
-            // Search
-            ui.label(egui::RichText::new("搜索:").size(14.0));
-            let search_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .desired_width(200.0)
-                    .hint_text("名称 / ID"),
+        let tx = self.msg_tx.clone();
+        let ctx_c = ctx.clone();
+        rt.spawn(async move {
+            let svc = BrowserForensicsService { ctx: &ctx_c };
+            let (ext, hist, dl, tabs) = tokio::join!(
+                svc.scan_extensions(browser, &profile_name),
+                svc.scan_history(browser, &profile_name, since),
+                svc.scan_downloads(browser, &profile_name),
+                svc.recover_tabs(browser, &profile_name),
             );
-            if search_resp.changed() {
-                self.cache_dirty = true;
+            match ext {
+                Ok(v) => {
+                    let _ = tx.send(BrowserForensicsMsg::Extensions(v));
+                }
+                Err(e) => {
+                    let _ = tx.send(BrowserForensicsMsg::Error(e.to_string()));
+                }
             }
-            if !self.search.is_empty() && ui.small_button("×").clicked() {
-                self.search.clear();
-                self.cache_dirty = true;
+            if let Ok(v) = hist {
+                let _ = tx.send(BrowserForensicsMsg::HistoryList(v));
             }
-
-            ui.add_space((ui.available_width() - 80.0).max(0.0));
-
-            // Count
-            let filtered = self.get_filtered_extensions().len();
-            let total = self.extensions.len();
-            ui.label(
-                egui::RichText::new(format!("{}/{}", filtered, total))
-                    .color(theme::fg_tertiary())
-                    .size(11.0),
-            );
+            if let Ok(v) = dl {
+                let _ = tx.send(BrowserForensicsMsg::Downloads(v));
+            }
+            if let Ok(v) = tabs {
+                let _ = tx.send(BrowserForensicsMsg::Tabs(v));
+            }
         });
     }
 
-    fn render_extensions_table(&mut self, ui: &mut egui::Ui) {
-        let items = self.get_filtered_extensions().to_vec();
-        let sc = self.ext_sort_column;
-        let sd = self.ext_sort_dir;
-        let sel_idx = self.selected_ext_index;
-
-        if items.is_empty() {
-            ui.add_space(80.0);
-            ui.vertical_centered(|ui| {
-                if self.extensions.is_empty() {
-                    if self.extensions_loaded {
-                        ui.label(egui::RichText::new("未发现扩展").color(theme::fg_secondary()));
-                    } else if self.selected_profile.is_some() {
-                        ui.label(egui::RichText::new("选择 Profile 后加载扩展").color(theme::fg_secondary()));
-                    } else {
-                        ui.label(egui::RichText::new("请先选择浏览器和 Profile").color(theme::fg_secondary()));
-                    }
-                } else {
-                    ui.label(egui::RichText::new("没有匹配当前过滤条件的扩展").color(theme::fg_tertiary()));
-                }
-            });
+    #[allow(clippy::too_many_arguments)]
+    fn trigger_context_attribution(
+        &mut self,
+        ctx: &AppContext,
+        rt: &tokio::runtime::Handle,
+        domain: String,
+        ip: Option<String>,
+        process_name: String,
+        pid: u32,
+        cmdline: Option<String>,
+        browser: BrowserKind,
+    ) {
+        if domain.trim().is_empty() {
             return;
         }
+        self.loading = true;
+        let tx = self.msg_tx.clone();
+        let ctx_c = ctx.clone();
+        let domain_c = domain.clone();
+        rt.spawn(async move {
+            let svc = BrowserForensicsService { ctx: &ctx_c };
+            let req = irtool_service::dto::browser_forensics::ContextAttributionRequest {
+                domain: domain_c.clone(),
+                ip,
+                process_name,
+                pid,
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                cmdline,
+            };
+            match svc.attribute_browser_context(req).await {
+                Ok(ev) => {
+                    let _ = tx.send(BrowserForensicsMsg::ContextEvidence(Box::new(ev)));
+                }
+                Err(e) => {
+                    let _ = tx.send(BrowserForensicsMsg::Error(e.to_string()));
+                }
+            }
+            if let Ok(dom_attr) = svc.attribute_by_domain(domain_c, browser).await {
+                let _ = tx.send(BrowserForensicsMsg::DomainAttribution(dom_attr));
+            }
+        });
+    }
 
-        let mut sort_toggle: Option<ExtSortColumn> = None;
-        let mut row_click: Option<Option<usize>> = None;
+    fn trigger_cdp_refresh(&self, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        let tx = self.msg_tx.clone();
+        let ctx_c = ctx.clone();
+        rt.spawn(async move {
+            let svc = BrowserForensicsService { ctx: &ctx_c };
+            match svc.cdp_capture_status().await {
+                Ok(st) if st.running => {
+                    let _ = tx.send(BrowserForensicsMsg::CdpState(CdpUiState::Running {
+                        port: st.port.unwrap_or(9222),
+                        browser: st.browser_kind.unwrap_or_else(|| "chrome".to_string()),
+                    }));
+                }
+                Ok(_) => match BrowserForensicsService::cdp_probe().await {
+                    Ok(Some(CdpCaptureStatus { port, browser_kind, .. })) => {
+                        let _ = tx.send(BrowserForensicsMsg::CdpState(CdpUiState::Ready {
+                            port: port.unwrap_or(9222),
+                            browser: browser_kind.unwrap_or_else(|| "chrome".to_string()),
+                        }));
+                    }
+                    Ok(None) => {
+                        let _ = tx.send(BrowserForensicsMsg::CdpState(CdpUiState::NoPort));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BrowserForensicsMsg::CdpState(CdpUiState::Error(e.to_string())));
+                    }
+                },
+                Err(e) => {
+                    let _ = tx.send(BrowserForensicsMsg::CdpState(CdpUiState::Error(e.to_string())));
+                }
+            }
+        });
+    }
 
-        let table = TableBuilder::new(ui)
-            .striped(false)
-            .resizable(true)
-            .sense(egui::Sense::click())
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .min_scrolled_height(0.0)
-            .column(Column::initial(40.0).clip(true)) // 启用
-            .column(Column::initial(160.0).clip(true).resizable(true)) // 名称
-            .column(Column::initial(60.0).clip(true)) // 版本
-            .column(Column::initial(140.0).clip(true)) // ID
-            .column(Column::initial(120.0).clip(true)) // 风险标注
-            .column(Column::initial(50.0).clip(true)) // 权限数
-            .column(Column::initial(80.0).clip(true)) // 安装来源
-            .column(Column::initial(140.0).clip(true)); // 安装时间
+    fn trigger_cdp_start(&mut self, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        self.cdp_state = CdpUiState::Starting;
+        let tx = self.msg_tx.clone();
+        let ctx_c = ctx.clone();
+        rt.spawn(async move {
+            let svc = BrowserForensicsService { ctx: &ctx_c };
+            match svc.cdp_capture_start().await {
+                Ok(st) => {
+                    let _ = tx.send(BrowserForensicsMsg::CdpState(CdpUiState::Running {
+                        port: st.port.unwrap_or(9222),
+                        browser: st.browser_kind.unwrap_or_else(|| "chrome".to_string()),
+                    }));
+                }
+                Err(e) => {
+                    let _ = tx.send(BrowserForensicsMsg::CdpState(CdpUiState::Error(e.to_string())));
+                }
+            }
+        });
+    }
 
-        table
-            .header(theme::TABLE_HEADER_HEIGHT, |mut header| {
-                header.col(|ui| {
-                    if table::sortable_header(ui, "启用", sc == ExtSortColumn::Enabled, sd) {
-                        sort_toggle = Some(ExtSortColumn::Enabled);
+    fn trigger_cdp_stop(&mut self, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        self.cdp_state = CdpUiState::Stopping;
+        let tx = self.msg_tx.clone();
+        let ctx_c = ctx.clone();
+        rt.spawn(async move {
+            let svc = BrowserForensicsService { ctx: &ctx_c };
+            match svc.cdp_capture_stop().await {
+                Ok(()) => match BrowserForensicsService::cdp_probe().await {
+                    Ok(Some(st)) => {
+                        let _ = tx.send(BrowserForensicsMsg::CdpState(CdpUiState::Ready {
+                            port: st.port.unwrap_or(9222),
+                            browser: st.browser_kind.unwrap_or_else(|| "chrome".to_string()),
+                        }));
                     }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "名称", sc == ExtSortColumn::Name, sd) {
-                        sort_toggle = Some(ExtSortColumn::Name);
+                    _ => {
+                        let _ = tx.send(BrowserForensicsMsg::CdpState(CdpUiState::NoPort));
                     }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "版本", sc == ExtSortColumn::Version, sd) {
-                        sort_toggle = Some(ExtSortColumn::Version);
+                },
+                Err(e) => {
+                    let _ = tx.send(BrowserForensicsMsg::CdpState(CdpUiState::Error(e.to_string())));
+                }
+            }
+        });
+    }
+
+    fn trigger_launch_debug_browser(&mut self, rt: &tokio::runtime::Handle) {
+        self.cdp_state = CdpUiState::LaunchingBrowser;
+        let tx = self.msg_tx.clone();
+        let browser = self.selected_browser;
+        rt.spawn(async move {
+            match BrowserForensicsService::launch_browser_with_debug_port(browser).await {
+                Ok(()) => match BrowserForensicsService::cdp_probe().await {
+                    Ok(Some(st)) => {
+                        let _ = tx.send(BrowserForensicsMsg::CdpState(CdpUiState::Ready {
+                            port: st.port.unwrap_or(9222),
+                            browser: st.browser_kind.unwrap_or_else(|| "chrome".to_string()),
+                        }));
                     }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "ID", sc == ExtSortColumn::Risk, sd) {
-                        sort_toggle = Some(ExtSortColumn::Risk);
+                    _ => {
+                        let _ = tx.send(BrowserForensicsMsg::CdpState(CdpUiState::NoPort));
                     }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "风险", sc == ExtSortColumn::Risk, sd) {
-                        sort_toggle = Some(ExtSortColumn::Risk);
-                    }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "权限", sc == ExtSortColumn::Permissions, sd) {
-                        sort_toggle = Some(ExtSortColumn::Permissions);
-                    }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "来源", sc == ExtSortColumn::InstallSource, sd) {
-                        sort_toggle = Some(ExtSortColumn::InstallSource);
-                    }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "安装时间", sc == ExtSortColumn::InstallTime, sd) {
-                        sort_toggle = Some(ExtSortColumn::InstallTime);
-                    }
-                });
+                },
+                Err(e) => {
+                    let _ = tx.send(BrowserForensicsMsg::CdpState(CdpUiState::Error(e.to_string())));
+                }
+            }
+        });
+    }
+
+    // ── 预格式化行缓存重建 ──────────────────────────────────
+
+    fn rebuild_ext_event_rows(&mut self) {
+        let q = self.ext_events_search.trim().to_lowercase();
+        let mut rows: Vec<ExtEventRow> = self
+            .extension_events
+            .iter()
+            .filter(|e| {
+                if q.is_empty() {
+                    return true;
+                }
+                e.url.to_lowercase().contains(&q)
+                    || e.extension_name
+                        .as_deref()
+                        .is_some_and(|n| n.to_lowercase().contains(&q))
+                    || e.extension_id
+                        .as_deref()
+                        .is_some_and(|id| id.to_lowercase().contains(&q))
+                    || e.method.to_lowercase().contains(&q)
             })
-            .body(|body| {
-                body.rows(theme::TABLE_ROW_HEIGHT, items.len(), |mut row| {
-                    let idx = row.index();
-                    let item = &items[idx];
-                    let is_selected = sel_idx == Some(idx);
+            .map(|e| {
+                let ext_label = e
+                    .extension_name
+                    .clone()
+                    .or_else(|| e.extension_id.clone())
+                    .or_else(|| e.target_title.clone())
+                    .unwrap_or_else(|| "-".to_string());
+                ExtEventRow {
+                    d_time: theme::fmt_time_millis(e.timestamp as i64),
+                    method: e.method.clone(),
+                    level: e.level,
+                    status_text: e.attribution_status.clone(),
+                    ext_label,
+                    url: e.url.clone(),
+                    initiator: e.initiator.clone().unwrap_or_default(),
+                }
+            })
+            .collect();
 
-                    if is_selected {
-                        row.set_selected(true);
-                    }
+        if let Some((col, asc)) = self.ext_events_shell.sort {
+            rows.sort_by(|a, b| {
+                let ord = match col {
+                    "time" => a.d_time.cmp(&b.d_time),
+                    "method" => a.method.cmp(&b.method),
+                    "status" => a.status_text.cmp(&b.status_text),
+                    "ext" => a.ext_label.to_lowercase().cmp(&b.ext_label.to_lowercase()),
+                    "url" => a.url.to_lowercase().cmp(&b.url.to_lowercase()),
+                    _ => std::cmp::Ordering::Equal,
+                };
+                if asc { ord } else { ord.reverse() }
+            });
+        }
 
-                    // Enabled
-                    row.col(|ui| {
-                        let mut checked = item.enabled;
-                        ui.add_enabled(false, egui::Checkbox::new(&mut checked, ""));
-                    });
-                    // Name
-                    row.col(|ui| {
-                        ui.label(egui::RichText::new(&item.name).color(theme::fg_primary()).strong());
-                    });
-                    // Version
-                    row.col(|ui| {
-                        ui.label(egui::RichText::new(&item.version).color(theme::fg_secondary()).size(11.0));
-                    });
-                    // ID
-                    row.col(|ui| {
-                        let resp = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&item.id)
-                                    .font(egui::FontId::monospace(10.0))
-                                    .color(theme::fg_tertiary()),
-                            )
-                            .truncate(),
-                        );
-                        resp.on_hover_text(&item.id);
-                    });
-                    // Risk flags
-                    row.col(|ui| {
-                        ui.horizontal(|ui| {
-                            for flag in &item.risk_flags {
-                                let variant = risk_flag_badge_variant(flag);
-                                badge::badge(ui, risk_flag_label(flag), variant);
-                            }
-                            if item.risk_flags.is_empty() {
-                                ui.label(egui::RichText::new("—").color(theme::fg_tertiary()).size(11.0));
+        self.ext_event_rows = rows;
+        self.ext_events_dirty = false;
+    }
+
+    fn rebuild_ext_rows(&mut self) {
+        let q = self.search.trim().to_lowercase();
+        let mut rows: Vec<ExtRow> = self
+            .extensions
+            .iter()
+            .filter(|e| match self.ext_status_filter {
+                ExtStatusFilter::All => true,
+                ExtStatusFilter::Enabled => e.enabled,
+                ExtStatusFilter::Disabled => !e.enabled,
+            })
+            .filter(|e| {
+                self.ext_risk_filter.is_empty()
+                    || e.risk_flags.iter().any(|f| self.ext_risk_filter.contains(f))
+            })
+            .filter(|e| {
+                q.is_empty()
+                    || e.name.to_lowercase().contains(&q)
+                    || e.id.to_lowercase().contains(&q)
+                    || e.description
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(&q))
+            })
+            .map(|e| {
+                let d_risk = if e.risk_flags.is_empty() {
+                    "-".to_string()
+                } else {
+                    e.risk_flags
+                        .iter()
+                        .map(|f| risk_flag_label(f))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let has_high_risk = e.risk_flags.iter().any(|f| {
+                    matches!(
+                        f.as_str(),
+                        "high_privilege_combo" | "preferences_tampered" | "side_loaded"
+                    )
+                });
+                let perm_count = e.permissions.len() + e.host_permissions.len();
+                ExtRow {
+                    id: e.id.clone(),
+                    enabled: e.enabled,
+                    name: e.name.clone(),
+                    version: e.version.clone(),
+                    risk_count: e.risk_flags.len(),
+                    d_risk,
+                    has_high_risk,
+                    perm_count,
+                    d_perms: perm_count.to_string(),
+                    install_source: e.install_source.clone().unwrap_or_else(|| "-".to_string()),
+                    install_time: e
+                        .install_time
+                        .as_deref()
+                        .map(format_rfc3339)
+                        .unwrap_or_else(|| "-".to_string()),
+                }
+            })
+            .collect();
+
+        if let Some((col, asc)) = self.ext_shell.sort {
+            rows.sort_by(|a, b| {
+                let ord = match col {
+                    "status" => a.enabled.cmp(&b.enabled),
+                    "name" => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    "version" => a.version.cmp(&b.version),
+                    "risk" => a.risk_count.cmp(&b.risk_count),
+                    "perms" => a.perm_count.cmp(&b.perm_count),
+                    "source" => a.install_source.cmp(&b.install_source),
+                    "time" => a.install_time.cmp(&b.install_time),
+                    _ => std::cmp::Ordering::Equal,
+                };
+                if asc { ord } else { ord.reverse() }
+            });
+        } else {
+            // 默认风险高优先
+            rows.sort_by(|a, b| {
+                b.risk_count
+                    .cmp(&a.risk_count)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        }
+
+        self.ext_rows = rows;
+        self.ext_dirty = false;
+    }
+
+    fn rebuild_history_rows(&mut self) {
+        let q = self.search.trim().to_lowercase();
+        let mut rows: Vec<HistoryRow> = self
+            .history
+            .iter()
+            .filter(|h| {
+                q.is_empty() || h.url.to_lowercase().contains(&q) || h.title.to_lowercase().contains(&q)
+            })
+            .map(|h| HistoryRow {
+                visit_time: format_rfc3339(&h.visit_time),
+                url: h.url.clone(),
+                title: h.title.clone(),
+            })
+            .collect();
+
+        if let Some((col, asc)) = self.history_shell.sort {
+            rows.sort_by(|a, b| {
+                let ord = match col {
+                    "time" => a.visit_time.cmp(&b.visit_time),
+                    "title" => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+                    "url" => a.url.to_lowercase().cmp(&b.url.to_lowercase()),
+                    _ => std::cmp::Ordering::Equal,
+                };
+                if asc { ord } else { ord.reverse() }
+            });
+        }
+
+        self.history_rows = rows;
+        self.history_dirty = false;
+    }
+
+    fn rebuild_download_rows(&mut self) {
+        let q = self.search.trim().to_lowercase();
+        let mut rows: Vec<DownloadRow> = self
+            .downloads
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                q.is_empty()
+                    || d.filename.to_lowercase().contains(&q)
+                    || d.download_url.to_lowercase().contains(&q)
+                    || d.local_path.to_lowercase().contains(&q)
+            })
+            .map(|(idx, d)| {
+                let bytes = d.total_bytes.unwrap_or(0);
+                DownloadRow {
+                    source_idx: idx,
+                    start_time: d
+                        .start_time
+                        .as_deref()
+                        .map(format_rfc3339)
+                        .unwrap_or_else(|| "-".to_string()),
+                    filename: d.filename.clone(),
+                    danger: d.danger_type,
+                    d_danger: danger_label(&d.danger_type).to_string(),
+                    total_bytes: bytes,
+                    d_size: if bytes > 0 {
+                        theme::fmt_bytes(bytes as u64)
+                    } else {
+                        "-".to_string()
+                    },
+                }
+            })
+            .collect();
+
+        if let Some((col, asc)) = self.download_shell.sort {
+            rows.sort_by(|a, b| {
+                let ord = match col {
+                    "time" => a.start_time.cmp(&b.start_time),
+                    "filename" => a.filename.to_lowercase().cmp(&b.filename.to_lowercase()),
+                    "danger" => a.d_danger.cmp(&b.d_danger),
+                    "size" => a.total_bytes.cmp(&b.total_bytes),
+                    _ => std::cmp::Ordering::Equal,
+                };
+                if asc { ord } else { ord.reverse() }
+            });
+        }
+
+        self.download_rows = rows;
+        self.download_dirty = false;
+    }
+
+    fn rebuild_tab_rows(&mut self) {
+        let q = self.search.trim().to_lowercase();
+        let mut rows: Vec<TabRow> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tb)| {
+                q.is_empty() || tb.url.to_lowercase().contains(&q) || tb.title.to_lowercase().contains(&q)
+            })
+            .map(|(i, tb)| {
+                let idx_val = tb.tab_index.unwrap_or(i as u32);
+                TabRow {
+                    index_val: idx_val,
+                    d_index: idx_val.to_string(),
+                    active: tb.active,
+                    title: tb.title.clone(),
+                    url: tb.url.clone(),
+                }
+            })
+            .collect();
+
+        if let Some((col, asc)) = self.tab_shell.sort {
+            rows.sort_by(|a, b| {
+                let ord = match col {
+                    "idx" => a.index_val.cmp(&b.index_val),
+                    "active" => a.active.cmp(&b.active),
+                    "title" => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+                    "url" => a.url.to_lowercase().cmp(&b.url.to_lowercase()),
+                    _ => std::cmp::Ordering::Equal,
+                };
+                if asc { ord } else { ord.reverse() }
+            });
+        }
+
+        self.tab_rows = rows;
+        self.tab_dirty = false;
+    }
+
+    // ── 主渲染入口 ──────────────────────────────────────────
+
+    pub fn show(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        let pal = dtheme::palette();
+
+        // 首次异步枚举浏览器 Profile
+        if !self.profiles_requested {
+            self.profiles_requested = true;
+            let tx = self.msg_tx.clone();
+            let ctx_c = ctx.clone();
+            rt.spawn(async move {
+                let svc = BrowserForensicsService { ctx: &ctx_c };
+                if let Ok(profiles) = svc.list_profiles().await {
+                    let _ = tx.send(BrowserForensicsMsg::Profiles(profiles));
+                }
+            });
+        }
+
+        // 每 5 秒刷新 Helper Extension 心跳 + CDP 端口探测（非忙态）
+        let should_poll_infra = self.last_infra_poll.is_none_or(|t| t.elapsed().as_secs() >= 5);
+        if should_poll_infra {
+            self.last_infra_poll = Some(Instant::now());
+            self.ext_conn_status = (BrowserForensicsService { ctx }).extension_status();
+            if !matches!(
+                self.cdp_state,
+                CdpUiState::Starting | CdpUiState::Stopping | CdpUiState::LaunchingBrowser
+            ) {
+                self.trigger_cdp_refresh(ctx, rt);
+            }
+        }
+
+        self.poll_messages();
+
+        // 统一 TextEdit 边框令牌
+        {
+            let v = &mut ui.style_mut().visuals;
+            v.extreme_bg_color = pal.bg_base;
+            v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, pal.border);
+            v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, pal.border_strong);
+            v.widgets.active.bg_stroke = egui::Stroke::new(1.0, pal.accent);
+        }
+
+        self.render_top_toolbar(ui, ctx, rt, &pal);
+        widgets::separator(ui, pal.border);
+
+        // 成功/错误横幅
+        if let Some(fb) = self.last_feedback.clone() {
+            let mut dismiss = false;
+            egui::Frame::new()
+                .fill(pal.success.bg)
+                .stroke(egui::Stroke::new(1.0, pal.success.border))
+                .inner_margin(egui::Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&fb).font(fonts::table()).color(pal.success.fg));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, &pal).clicked() {
+                                dismiss = true;
                             }
                         });
                     });
-                    // Permissions count
-                    row.col(|ui| {
-                        let count = item.permissions.len() + item.host_permissions.len();
-                        ui.label(egui::RichText::new(count.to_string()).color(theme::fg_secondary()));
-                    });
-                    // Install source
-                    row.col(|ui| {
-                        let source = item.install_source.as_deref().unwrap_or("—");
-                        ui.label(egui::RichText::new(source).color(theme::fg_secondary()).size(11.0));
-                    });
-                    // Install time
-                    row.col(|ui| {
-                        let time = item
-                            .install_time
-                            .as_deref()
-                            .map(format_rfc3339)
-                            .unwrap_or_else(|| "—".to_string());
-                        ui.label(egui::RichText::new(&time).color(theme::fg_tertiary()).size(11.0));
-                    });
+                });
+            if dismiss {
+                self.last_feedback = None;
+            }
+        }
+        if let Some(err) = self.last_error.clone() {
+            if banner::error_banner(ui, &err) {
+                self.last_error = None;
+            }
+        }
 
-                    // Row click
-                    let row_resp = row.response();
-                    if row_resp.clicked() {
-                        if is_selected {
-                            row_click = Some(None);
+        self.render_sub_tabs(ui, ctx, &pal);
+        widgets::separator(ui, pal.border);
+
+        match self.active_tab {
+            SubTab::ContextAttribution => self.render_context_tab(ui, ctx, rt, &pal),
+            SubTab::Extensions => self.render_extensions_tab(ui, ctx, &pal),
+            SubTab::History => self.render_history_tab(ui, ctx, rt, &pal),
+            SubTab::Downloads => self.render_downloads_tab(ui, ctx, &pal),
+            SubTab::Tabs => self.render_tabs_tab(ui, ctx, &pal),
+        }
+
+        if self.install_dialog_open {
+            self.render_install_helper_dialog(ui, ctx, rt, &pal);
+        }
+    }
+
+    // ── 顶部工具栏（浏览器/Profile/扫描 + CDP + 扩展状态 + 安装向导） ──
+
+    fn render_top_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &AppContext,
+        rt: &tokio::runtime::Handle,
+        pal: &Palette,
+    ) {
+        let mut switch_browser: Option<BrowserKind> = None;
+        let mut do_scan = false;
+        let mut cdp_start = false;
+        let mut cdp_stop = false;
+        let mut cdp_launch = false;
+        let mut open_install = false;
+
+        egui::Frame::new()
+            .fill(pal.bg_elev1)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+
+                    // Chrome / Edge 切换胶囊
+                    for kind in BrowserKind::all() {
+                        let active = self.selected_browser == *kind;
+                        let (rest, fg, outline) = if active {
+                            (pal.accent, pal.on_accent, None)
                         } else {
-                            // Find the index in the original extensions list
-                            let orig_idx = self.extensions.iter().position(|e| e.id == item.id);
-                            row_click = Some(orig_idx);
+                            (pal.bg_base, pal.fg_primary, Some(pal.border))
+                        };
+                        if widgets::flat_button(
+                            ui,
+                            None,
+                            kind.display_name(),
+                            rest,
+                            if active { pal.accent_hover() } else { pal.hover },
+                            fg,
+                            outline,
+                            true,
+                        )
+                        .clicked()
+                            && !active
+                        {
+                            switch_browser = Some(*kind);
                         }
+                    }
+
+                    // Profile 下拉
+                    let browser_profiles: Vec<String> = self
+                        .profiles
+                        .iter()
+                        .filter(|p| p.browser == self.selected_browser)
+                        .map(|p| p.name.clone())
+                        .collect();
+                    let dd_opts = if browser_profiles.is_empty() {
+                        vec![t!("browser-forensics.select-profile").to_string()]
+                    } else {
+                        browser_profiles.clone()
+                    };
+                    let cur_idx = self
+                        .selected_profile
+                        .as_deref()
+                        .and_then(|sel| browser_profiles.iter().position(|n| n == sel))
+                        .unwrap_or(0);
+                    if let Some(next_i) = widgets::dropdown(
+                        ui,
+                        "bf_profile_dd",
+                        1,
+                        &mut self.open_menu,
+                        &dd_opts,
+                        cur_idx,
+                        132.0,
+                        pal,
+                    ) {
+                        if let Some(name) = browser_profiles.get(next_i) {
+                            self.selected_profile = Some(name.clone());
+                        }
+                    }
+
+                    // 扫描主按钮
+                    let can_scan = !self.loading && self.selected_profile.is_some();
+                    let scan_lbl = if self.loading {
+                        t!("browser-forensics.scanning")
+                    } else {
+                        t!("browser-forensics.scan")
+                    };
+                    if widgets::flat_button(
+                        ui,
+                        Some(Icon::Search),
+                        scan_lbl.as_ref(),
+                        pal.accent,
+                        pal.accent_hover(),
+                        pal.on_accent,
+                        None,
+                        can_scan,
+                    )
+                    .clicked()
+                        && can_scan
+                    {
+                        do_scan = true;
+                    }
+
+                    widgets::vsep(ui, pal);
+
+                    // ── CDP 远程调试抓包控制 ──
+                    let (cdp_text, cdp_role) = match &self.cdp_state {
+                        CdpUiState::Idle => (t!("browser-forensics.cdp.status-idle").to_string(), pal.neutral),
+                        CdpUiState::NoPort => (t!("browser-forensics.cdp.status-no-port").to_string(), pal.neutral),
+                        CdpUiState::Ready { port, .. } => (
+                            format!("{} :{}", t!("browser-forensics.cdp.status-ready"), port),
+                            pal.info,
+                        ),
+                        CdpUiState::Starting => (t!("browser-forensics.cdp.status-starting").to_string(), pal.info),
+                        CdpUiState::Running { port, .. } => (
+                            format!("{} :{}", t!("browser-forensics.cdp.status-running"), port),
+                            pal.success,
+                        ),
+                        CdpUiState::Stopping => (t!("browser-forensics.cdp.status-stopping").to_string(), pal.warning),
+                        CdpUiState::LaunchingBrowser => {
+                            (t!("browser-forensics.cdp.launching").to_string(), pal.info)
+                        }
+                        CdpUiState::Error(_) => (t!("browser-forensics.cdp.status-error").to_string(), pal.danger),
+                    };
+                    widgets::badge(ui, &cdp_text, cdp_role.fg, cdp_role.bg, cdp_role.border);
+
+                    match &self.cdp_state {
+                        CdpUiState::NoPort | CdpUiState::Error(_) => {
+                            if widgets::flat_button(
+                                ui,
+                                Some(Icon::Play),
+                                t!("browser-forensics.cdp.launch-browser").as_ref(),
+                                pal.bg_base,
+                                pal.hover,
+                                pal.fg_primary,
+                                Some(pal.border),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                cdp_launch = true;
+                            }
+                        }
+                        CdpUiState::Ready { .. } => {
+                            if widgets::flat_button(
+                                ui,
+                                Some(Icon::Activity),
+                                t!("browser-forensics.cdp.start").as_ref(),
+                                pal.accent,
+                                pal.accent_hover(),
+                                pal.on_accent,
+                                None,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                cdp_start = true;
+                            }
+                        }
+                        CdpUiState::Running { .. }
+                            if widgets::flat_button(
+                                ui,
+                                Some(Icon::Square),
+                                t!("browser-forensics.cdp.stop").as_ref(),
+                                pal.danger.fg,
+                                pal.danger_hover(),
+                                pal.on_accent,
+                                None,
+                                true,
+                            )
+                            .clicked() =>
+                        {
+                            cdp_stop = true;
+                        }
+                        _ => {}
+                    }
+
+                    widgets::vsep(ui, pal);
+
+                    // ── Helper Extension 连接状态徽章 ──
+                    if self.ext_conn_status.connected {
+                        widgets::badge(
+                            ui,
+                            t!("browser-forensics.connection.connected").as_ref(),
+                            pal.success.fg,
+                            pal.success.bg,
+                            pal.success.border,
+                        );
+                    } else {
+                        widgets::badge(
+                            ui,
+                            t!("browser-forensics.connection.disconnected").as_ref(),
+                            pal.neutral.fg,
+                            pal.neutral.bg,
+                            pal.neutral.border,
+                        );
+                    }
+
+                    // ── 安装 Helper Extension 引导按钮 ──
+                    if widgets::flat_button(
+                        ui,
+                        Some(Icon::Settings),
+                        t!("browser-forensics.install-helper.button").as_ref(),
+                        pal.bg_base,
+                        pal.hover,
+                        pal.fg_primary,
+                        Some(pal.border),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        open_install = true;
                     }
                 });
             });
 
-        if let Some(idx) = row_click {
-            self.selected_ext_index = idx;
-            self.detail_visible = idx.is_some();
-            if idx.is_none() {
-                self.selected_ext_index = None;
-            }
+        if let Some(kind) = switch_browser {
+            self.selected_browser = kind;
+            self.selected_profile = self
+                .profiles
+                .iter()
+                .find(|p| p.browser == kind)
+                .map(|p| p.name.clone());
+            self.extensions.clear();
+            self.history.clear();
+            self.downloads.clear();
+            self.tabs.clear();
+            self.ext_dirty = true;
+            self.history_dirty = true;
+            self.download_dirty = true;
+            self.tab_dirty = true;
+            self.detail_visible = false;
+            self.selected_ext_id = None;
+            self.selected_download_idx = None;
         }
-
-        if let Some(col) = sort_toggle {
-            self.toggle_ext_sort(col);
+        if do_scan {
+            self.trigger_scan_all(ctx, rt);
+        }
+        if cdp_start {
+            self.trigger_cdp_start(ctx, rt);
+        }
+        if cdp_stop {
+            self.trigger_cdp_stop(ctx, rt);
+        }
+        if cdp_launch {
+            self.trigger_launch_debug_browser(rt);
+        }
+        if open_install {
+            self.install_browser = self.selected_browser;
+            self.install_dialog_open = true;
         }
     }
 
-    fn render_extension_detail(&mut self, ui: &mut egui::Ui) {
-        let idx = self.selected_ext_index.unwrap();
-        let item = match self.extensions.get(idx) {
-            Some(i) => i.clone(),
-            None => {
-                self.detail_visible = false;
-                return;
-            }
-        };
+    // ── 5 子页签栏 + 右侧密度/停靠按钮 ─────────────────────
 
-        egui::ScrollArea::vertical()
-            .id_salt("browser_ext_detail_scroll")
+    fn render_sub_tabs(&mut self, ui: &mut egui::Ui, ctx: &AppContext, pal: &Palette) {
+        let mut next_tab = self.active_tab;
+        let mut toggle_density = false;
+        let mut toggle_dock = false;
+
+        egui::Frame::new()
+            .fill(pal.bg_elev1)
+            .inner_margin(egui::Margin::symmetric(12, 6))
             .show(ui, |ui| {
-                ui.add_space(4.0);
-
-                // Header
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        ui.allocate_space(egui::vec2(8.0, 0.0));
-                        if ui
-                            .add(egui::Button::new(egui::RichText::new("×").size(16.0)).frame(false))
-                            .clicked()
-                        {
-                            self.detail_visible = false;
-                            self.selected_ext_index = None;
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    for &tab in SubTab::all() {
+                        let (ic, base_lbl, count) = match tab {
+                            SubTab::ContextAttribution => (
+                                Icon::Shield,
+                                t!("browser-forensics.context-attribution").to_string(),
+                                self.extension_events.len(),
+                            ),
+                            SubTab::Extensions => (
+                                Icon::Cpu,
+                                t!("browser-forensics.extensions").to_string(),
+                                self.extensions.len(),
+                            ),
+                            SubTab::History => (
+                                Icon::FileText,
+                                t!("browser-forensics.history").to_string(),
+                                self.history.len(),
+                            ),
+                            SubTab::Downloads => (
+                                Icon::Download,
+                                t!("browser-forensics.downloads").to_string(),
+                                self.downloads.len(),
+                            ),
+                            SubTab::Tabs => (
+                                Icon::Monitor,
+                                t!("browser-forensics.tabs").to_string(),
+                                self.tabs.len(),
+                            ),
+                        };
+                        let label = if count > 0 {
+                            format!("{} ({})", base_lbl, count)
+                        } else {
+                            base_lbl
+                        };
+                        let active = self.active_tab == tab;
+                        let (rest, fg, outline) = if active {
+                            (pal.selected.bg, pal.accent, Some(pal.selected.border))
+                        } else {
+                            (pal.bg_base, pal.fg_secondary, Some(pal.border))
+                        };
+                        if widgets::flat_button(ui, Some(ic), &label, rest, pal.hover, fg, outline, true).clicked() {
+                            next_tab = tab;
                         }
-                        ui.vertical(|ui| {
+                    }
+
+                    widgets::vsep(ui, pal);
+                    if widgets::icon_button(
+                        ui,
+                        Icon::Sliders,
+                        t!("design.table.density").as_ref(),
+                        self.ext_shell.density == TableDensity::Compact,
+                        pal,
+                    )
+                    .clicked()
+                    {
+                        toggle_density = true;
+                    }
+                    let dock_tip = match self.detail_dock {
+                        DetailDock::Right => t!("workspace.toolbar.detail-bottom"),
+                        DetailDock::Bottom => t!("workspace.toolbar.detail-right"),
+                    };
+                    let dock_ic = match self.detail_dock {
+                        DetailDock::Right => Icon::PanelLeft,
+                        DetailDock::Bottom => Icon::PanelLeftOpen,
+                    };
+                    if widgets::icon_button(ui, dock_ic, dock_tip.as_ref(), false, pal).clicked() {
+                        toggle_dock = true;
+                    }
+                });
+            });
+
+        self.active_tab = next_tab;
+        if toggle_density {
+            let next = match self.ext_shell.density {
+                TableDensity::Compact => TableDensity::Standard,
+                TableDensity::Standard => TableDensity::Compact,
+            };
+            self.ext_events_shell.density = next;
+            self.ext_shell.density = next;
+            self.history_shell.density = next;
+            self.download_shell.density = next;
+            self.tab_shell.density = next;
+            self.save_table_state(&ctx.app_dirs.config_dir());
+        }
+        if toggle_dock {
+            self.detail_dock = match self.detail_dock {
+                DetailDock::Right => DetailDock::Bottom,
+                DetailDock::Bottom => DetailDock::Right,
+            };
+        }
+    }
+
+    // ── Tab 1: 上下文归因 + 关注目标 + 实时扩展事件流 ───────
+
+    fn render_context_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &AppContext,
+        rt: &tokio::runtime::Handle,
+        pal: &Palette,
+    ) {
+        let mut send_watch = false;
+        let mut clear_watch = false;
+        let mut run_query = false;
+        let mut clear_query = false;
+
+        // 顶部两行控制条（Watch Targets + Context Query）
+        egui::Frame::new()
+            .fill(pal.bg_elev1)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+
+                // Row 1: Watch Targets（下发到 Helper Extension）
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    ui.label(
+                        egui::RichText::new(t!("browser-forensics.watch.label").as_ref())
+                            .font(fonts::caption())
+                            .strong()
+                            .color(pal.fg_secondary),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.watch_input)
+                            .desired_width(200.0)
+                            .font(fonts::mono_table())
+                            .hint_text(t!("browser-forensics.watch.placeholder").as_ref()),
+                    );
+                    if widgets::flat_button(
+                        ui,
+                        Some(Icon::Check),
+                        t!("browser-forensics.watch.send").as_ref(),
+                        pal.bg_base,
+                        pal.hover,
+                        pal.accent,
+                        Some(pal.border),
+                        !self.watch_input.trim().is_empty(),
+                    )
+                    .clicked()
+                        && !self.watch_input.trim().is_empty()
+                    {
+                        send_watch = true;
+                    }
+                    if !self.watch_targets.is_empty()
+                        && widgets::flat_button(
+                            ui,
+                            Some(Icon::X),
+                            t!("browser-forensics.watch.clear").as_ref(),
+                            pal.bg_base,
+                            pal.hover,
+                            pal.fg_secondary,
+                            Some(pal.border),
+                            true,
+                        )
+                        .clicked()
+                    {
+                        clear_watch = true;
+                    }
+                    for dom in &self.watch_targets {
+                        widgets::badge(ui, dom, pal.info.fg, pal.info.bg, pal.info.border);
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // Row 2: 上下文归因查询
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ctx_domain_input)
+                            .desired_width(200.0)
+                            .font(fonts::mono_table())
+                            .hint_text(t!("browser-forensics.context.domain-placeholder").as_ref()),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ctx_process_input)
+                            .desired_width(110.0)
+                            .font(fonts::mono_table())
+                            .hint_text(t!("browser-forensics.context.process-name").as_ref()),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ctx_pid_input)
+                            .desired_width(72.0)
+                            .font(fonts::mono_table())
+                            .hint_text(t!("browser-forensics.context.pid").as_ref()),
+                    );
+                    let can_q = !self.ctx_domain_input.trim().is_empty() && !self.loading;
+                    if widgets::flat_button(
+                        ui,
+                        Some(Icon::Search),
+                        t!("browser-forensics.context.query").as_ref(),
+                        pal.accent,
+                        pal.accent_hover(),
+                        pal.on_accent,
+                        None,
+                        can_q,
+                    )
+                    .clicked()
+                        && can_q
+                    {
+                        run_query = true;
+                    }
+                    if self.context_evidence.is_some()
+                        && widgets::flat_button(
+                            ui,
+                            None,
+                            t!("browser-forensics.context.clear").as_ref(),
+                            pal.bg_base,
+                            pal.hover,
+                            pal.fg_secondary,
+                            Some(pal.border),
+                            true,
+                        )
+                        .clicked()
+                    {
+                        clear_query = true;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.ext_events_search)
+                                .desired_width(180.0)
+                                .font(fonts::table())
+                                .hint_text(t!("browser-forensics.events.search").as_ref()),
+                        );
+                        if resp.changed() {
+                            self.ext_events_dirty = true;
+                        }
+                    });
+                });
+            });
+
+        if send_watch {
+            let mut next = self.watch_targets.clone();
+            for part in self.watch_input.split([',', ';', ' ']) {
+                let d = part.trim();
+                if !d.is_empty() && !next.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                    next.push(d.to_string());
+                }
+            }
+            match send_config(&next) {
+                Ok(()) => {
+                    self.watch_targets = next;
+                    self.watch_input.clear();
+                    self.last_feedback = Some(t!("browser-forensics.watch.send-success").to_string());
+                }
+                Err(e) => self.last_error = Some(e),
+            }
+        }
+        if clear_watch {
+            match send_config(&[]) {
+                Ok(()) => {
+                    self.watch_targets.clear();
+                    self.last_feedback = Some(t!("browser-forensics.watch.clear-success").to_string());
+                }
+                Err(e) => self.last_error = Some(e),
+            }
+        }
+        if run_query {
+            let domain = self.ctx_domain_input.trim().to_string();
+            let proc_name = self.ctx_process_input.trim().to_string();
+            let pid = self.ctx_pid_input.trim().parse::<u32>().unwrap_or(0);
+            let browser = self.selected_browser;
+            self.trigger_context_attribution(ctx, rt, domain, None, proc_name, pid, None, browser);
+        }
+        if clear_query {
+            self.context_evidence = None;
+            self.domain_attributions.clear();
+        }
+
+        // 上下文归因证据摘要卡片（有查询/恶意连接结果时显示）
+        if let Some(ref ev) = self.context_evidence {
+            egui::Frame::new()
+                .fill(pal.bg_base)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    widgets::panel_frame(pal, egui::Margin::same(12)).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
                             ui.label(
-                                egui::RichText::new(&item.name)
-                                    .color(theme::fg_primary())
+                                egui::RichText::new(&ev.domain)
+                                    .font(fonts::mono_table())
                                     .strong()
-                                    .size(13.0),
+                                    .color(pal.fg_primary),
                             );
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                if item.enabled {
-                                    badge::badge(ui, "已启用", BadgeVariant::Success);
-                                } else {
-                                    badge::badge(ui, "已禁用", BadgeVariant::Default);
-                                }
-                                ui.label(egui::RichText::new("·").color(theme::fg_tertiary()));
-                                ui.label(egui::RichText::new(&item.version).color(theme::fg_tertiary()));
-                                if !item.risk_flags.is_empty() {
-                                    ui.label(egui::RichText::new("·").color(theme::fg_tertiary()));
-                                    for flag in &item.risk_flags {
-                                        let variant = risk_flag_badge_variant(flag);
-                                        badge::badge(ui, risk_flag_label(flag), variant);
+                            let (conf_lbl, conf_role) = attribution_level_badge(ev.overall_confidence, pal);
+                            widgets::badge(ui, conf_lbl.as_ref(), conf_role.fg, conf_role.bg, conf_role.border);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}: {}",
+                                    t!("browser-forensics.context.overall-score"),
+                                    ev.overall_score
+                                ))
+                                .font(fonts::caption())
+                                .color(pal.fg_secondary),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}: {} (PID {})",
+                                    t!("browser-forensics.context.process-name"),
+                                    ev.process,
+                                    ev.pid
+                                ))
+                                .font(fonts::caption())
+                                .color(pal.fg_tertiary),
+                            );
+                            if !ev.downloads.is_empty() {
+                                widgets::badge(
+                                    ui,
+                                    &format!("{} {}", t!("browser-forensics.downloads"), ev.downloads.len()),
+                                    pal.warning.fg,
+                                    pal.warning.bg,
+                                    pal.warning.border,
+                                );
+                            }
+                            if !ev.navigation_chain.is_empty() {
+                                widgets::badge(
+                                    ui,
+                                    &format!("{} {}", t!("browser-forensics.context.navigation-chain"), ev.navigation_chain.len()),
+                                    pal.info.fg,
+                                    pal.info.bg,
+                                    pal.info.border,
+                                );
+                            }
+                        });
+
+                        if !self.domain_attributions.is_empty() {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for da in &self.domain_attributions {
+                                    for m in &da.matching_extensions {
+                                        widgets::badge(
+                                            ui,
+                                            &m.name,
+                                            pal.danger.fg,
+                                            pal.danger.bg,
+                                            pal.danger.border,
+                                        );
                                     }
                                 }
                             });
+                        }
+                    });
+                });
+        }
+
+        widgets::separator(ui, pal.border);
+
+        // 实时扩展归因事件流 TableShell
+        if self.ext_events_dirty {
+            self.rebuild_ext_event_rows();
+        }
+        if self.ext_event_rows.is_empty() {
+            let title = if self.extension_events.is_empty() {
+                t!("browser-forensics.events.empty")
+            } else {
+                t!("browser-forensics.events.no-match")
+            };
+            render_empty_state(ui, title.as_ref(), t!("browser-forensics.empty.hint").as_ref(), pal);
+            return;
+        }
+
+        let rows = &self.ext_event_rows;
+        let mut copy_url: Option<String> = None;
+        let lbl_copy = t!("common.copy").to_string();
+
+        let out = self.ext_events_shell.show(
+            ui,
+            rows.len(),
+            |row, rctx| {
+                let r = &rows[rctx.index];
+                let row_bg = if rctx.selected {
+                    Some(pal.selected.bg)
+                } else if r.level == AttributionLevel::Confirmed {
+                    Some(pal.danger.bg)
+                } else {
+                    None
+                };
+
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_mono_label(ui, &r.d_time, pal.fg_secondary);
+                });
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_mono_label(ui, &r.method, pal.fg_tertiary);
+                });
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    let role = if r.level == AttributionLevel::Confirmed {
+                        pal.danger
+                    } else {
+                        pal.neutral
+                    };
+                    widgets::badge(ui, &r.status_text, role.fg, role.bg, role.border);
+                });
+                let (_, ext_resp) = row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_label(ui, &r.ext_label, pal.fg_primary);
+                });
+                let _ = table::row_hover(ext_resp, &r.initiator);
+                let (_, url_resp) = row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_mono_label(ui, &r.url, pal.fg_primary);
+                });
+                let _ = table::row_hover(url_resp, &r.url);
+            },
+            |ui, idx| {
+                if ui.button(&lbl_copy).clicked() {
+                    copy_url = Some(rows[idx].url.clone());
+                    ui.close();
+                }
+            },
+        );
+
+        if out.sort_changed {
+            self.ext_events_dirty = true;
+        }
+        if out.persist_dirty || out.sort_changed {
+            self.ext_events_shell.save_table_state(&ctx.app_dirs.config_dir());
+        }
+        if let Some(u) = copy_url {
+            ui.ctx().copy_text(u);
+        }
+    }
+
+    // ── Tab 2: 扩展清单 ─────────────────────────────────────
+
+    fn render_extensions_tab(&mut self, ui: &mut egui::Ui, ctx: &AppContext, pal: &Palette) {
+        // 筛选工具条
+        egui::Frame::new()
+            .fill(pal.bg_elev1)
+            .inner_margin(egui::Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    let status_opts = [
+                        t!("browser-forensics.all").to_string(),
+                        t!("browser-forensics.enabled").to_string(),
+                        t!("browser-forensics.disabled").to_string(),
+                    ];
+                    let cur = match self.ext_status_filter {
+                        ExtStatusFilter::All => 0,
+                        ExtStatusFilter::Enabled => 1,
+                        ExtStatusFilter::Disabled => 2,
+                    };
+                    if let Some(next_i) = widgets::dropdown(
+                        ui,
+                        "bf_ext_status_dd",
+                        2,
+                        &mut self.open_menu,
+                        &status_opts,
+                        cur,
+                        92.0,
+                        pal,
+                    ) {
+                        self.ext_status_filter = match next_i {
+                            1 => ExtStatusFilter::Enabled,
+                            2 => ExtStatusFilter::Disabled,
+                            _ => ExtStatusFilter::All,
+                        };
+                        self.ext_dirty = true;
+                    }
+
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .desired_width(220.0)
+                            .font(fonts::table())
+                            .hint_text(t!("browser-forensics.search").as_ref()),
+                    );
+                    if resp.changed() {
+                        self.ext_dirty = true;
+                        self.history_dirty = true;
+                        self.download_dirty = true;
+                        self.tab_dirty = true;
+                    }
+
+                    // 风险筛选胶囊
+                    let flags = self.collect_risk_flags();
+                    for f in flags {
+                        let active = self.ext_risk_filter.contains(&f);
+                        let lbl = risk_flag_label(&f);
+                        let (rest, fg, outline) = if active {
+                            (pal.warning.bg, pal.warning.fg, Some(pal.warning.border))
+                        } else {
+                            (pal.bg_base, pal.fg_secondary, Some(pal.border))
+                        };
+                        if widgets::flat_button(ui, None, &lbl, rest, pal.hover, fg, outline, true).clicked() {
+                            if active {
+                                self.ext_risk_filter.remove(&f);
+                            } else {
+                                self.ext_risk_filter.insert(f);
+                            }
+                            self.ext_dirty = true;
+                        }
+                    }
+                });
+            });
+        widgets::separator(ui, pal.border);
+
+        if self.ext_dirty {
+            self.rebuild_ext_rows();
+        }
+        if self.ext_rows.is_empty() {
+            let title = if self.extensions.is_empty() {
+                t!("browser-forensics.empty.extensions")
+            } else {
+                t!("browser-forensics.empty.no-match")
+            };
+            render_empty_state(ui, title.as_ref(), t!("browser-forensics.empty.hint").as_ref(), pal);
+            return;
+        }
+
+        self.ext_shell.selected = self
+            .selected_ext_id
+            .as_deref()
+            .and_then(|id| self.ext_rows.iter().position(|r| r.id == id));
+
+        let rows = &self.ext_rows;
+        let lbl_enabled = t!("browser-forensics.enabled").to_string();
+        let lbl_disabled = t!("browser-forensics.disabled").to_string();
+        let lbl_copy = t!("common.copy").to_string();
+        let mut copy_id: Option<String> = None;
+
+        let out = self.ext_shell.show(
+            ui,
+            rows.len(),
+            |row, rctx| {
+                let r = &rows[rctx.index];
+                let row_bg = if rctx.selected {
+                    Some(pal.selected.bg)
+                } else if r.has_high_risk {
+                    Some(pal.danger.bg)
+                } else if r.risk_count > 0 {
+                    Some(pal.warning.bg)
+                } else {
+                    None
+                };
+
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    if r.enabled {
+                        widgets::badge(ui, &lbl_enabled, pal.success.fg, pal.success.bg, pal.success.border);
+                    } else {
+                        widgets::badge(ui, &lbl_disabled, pal.neutral.fg, pal.neutral.bg, pal.neutral.border);
+                    }
+                });
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_label(ui, &r.name, pal.fg_primary);
+                });
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_mono_label(ui, &r.version, pal.fg_secondary);
+                });
+                let (_, risk_resp) = row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    if r.risk_count > 0 {
+                        let role = if r.has_high_risk { pal.danger } else { pal.warning };
+                        widgets::badge(ui, &r.d_risk, role.fg, role.bg, role.border);
+                    } else {
+                        table::cell_label(ui, &r.d_risk, pal.fg_tertiary);
+                    }
+                });
+                let _ = table::row_hover(risk_resp, &r.d_risk);
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_mono_label(ui, &r.d_perms, pal.fg_secondary);
+                });
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_label(ui, &r.install_source, pal.fg_secondary);
+                });
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_mono_label(ui, &r.install_time, pal.fg_tertiary);
+                });
+            },
+            |ui, idx| {
+                if ui.button(&lbl_copy).clicked() {
+                    copy_id = Some(rows[idx].id.clone());
+                    ui.close();
+                }
+            },
+        );
+
+        if out.sort_changed {
+            self.ext_dirty = true;
+        }
+        if out.persist_dirty || out.sort_changed {
+            self.ext_shell.save_table_state(&ctx.app_dirs.config_dir());
+        }
+        if let Some(idx) = out.clicked.or(out.activated) {
+            let id = self.ext_rows[idx].id.clone();
+            if out.clicked.is_some() && self.selected_ext_id.as_deref() == Some(id.as_str()) && self.detail_visible {
+                self.selected_ext_id = None;
+                self.detail_visible = false;
+            } else {
+                self.selected_ext_id = Some(id);
+                self.detail_visible = true;
+            }
+        }
+        if let Some(idx) = out.secondary_clicked {
+            self.selected_ext_id = Some(self.ext_rows[idx].id.clone());
+            self.detail_visible = true;
+        }
+        if let Some(id) = copy_id {
+            ui.ctx().copy_text(id);
+        }
+    }
+
+    // ── Tab 3: 历史记录 + 时间锚点归因 ──────────────────────
+
+    fn render_history_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &AppContext,
+        rt: &tokio::runtime::Handle,
+        pal: &Palette,
+    ) {
+        let mut run_attr = false;
+        egui::Frame::new()
+            .fill(pal.bg_elev1)
+            .inner_margin(egui::Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    let range_opts = [
+                        t!("browser-forensics.history-range-all").to_string(),
+                        t!("browser-forensics.history-range-1h").to_string(),
+                        t!("browser-forensics.history-range-24h").to_string(),
+                        t!("browser-forensics.history-range-7d").to_string(),
+                    ];
+                    let cur = match self.history_range {
+                        HistoryRange::All => 0,
+                        HistoryRange::OneHour => 1,
+                        HistoryRange::OneDay => 2,
+                        HistoryRange::SevenDays => 3,
+                    };
+                    if let Some(next_i) = widgets::dropdown(
+                        ui,
+                        "bf_hist_range_dd",
+                        3,
+                        &mut self.open_menu,
+                        &range_opts,
+                        cur,
+                        108.0,
+                        pal,
+                    ) {
+                        self.history_range = match next_i {
+                            1 => HistoryRange::OneHour,
+                            2 => HistoryRange::OneDay,
+                            3 => HistoryRange::SevenDays,
+                            _ => HistoryRange::All,
+                        };
+                    }
+
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .desired_width(180.0)
+                            .font(fonts::table())
+                            .hint_text(t!("browser-forensics.search").as_ref()),
+                    );
+                    if resp.changed() {
+                        self.history_dirty = true;
+                        self.ext_dirty = true;
+                        self.download_dirty = true;
+                        self.tab_dirty = true;
+                    }
+
+                    widgets::vsep(ui, pal);
+
+                    ui.label(
+                        egui::RichText::new(t!("browser-forensics.attribution-anchor-time").as_ref())
+                            .font(fonts::caption())
+                            .color(pal.fg_secondary),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.anchor_time_input)
+                            .desired_width(176.0)
+                            .font(fonts::mono_caption()),
+                    );
+                    if widgets::flat_button(
+                        ui,
+                        None,
+                        t!("browser-forensics.attribution-now").as_ref(),
+                        pal.bg_base,
+                        pal.hover,
+                        pal.fg_secondary,
+                        Some(pal.border),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.anchor_time_input = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    }
+                    let can_attr = !self.loading && self.selected_profile.is_some();
+                    if widgets::flat_button(
+                        ui,
+                        Some(Icon::Shield),
+                        t!("browser-forensics.attribution-analyze").as_ref(),
+                        pal.accent,
+                        pal.accent_hover(),
+                        pal.on_accent,
+                        None,
+                        can_attr,
+                    )
+                    .clicked()
+                        && can_attr
+                    {
+                        run_attr = true;
+                    }
+                });
+            });
+
+        if run_attr {
+            if let Some(profile_name) = self.selected_profile.clone() {
+                match chrono::DateTime::parse_from_rfc3339(self.anchor_time_input.trim()) {
+                    Ok(dt) => {
+                        self.loading = true;
+                        let tx = self.msg_tx.clone();
+                        let ctx_c = ctx.clone();
+                        let browser = self.selected_browser;
+                        let target = dt.to_utc();
+                        rt.spawn(async move {
+                            let svc = BrowserForensicsService { ctx: &ctx_c };
+                            match svc.attribute_history(browser, &profile_name, target).await {
+                                Ok(attr) => {
+                                    let _ = tx.send(BrowserForensicsMsg::HistoryAttribution(attr));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(BrowserForensicsMsg::Error(e.to_string()));
+                                }
+                            }
                         });
+                    }
+                    Err(e) => self.last_error = Some(e.to_string()),
+                }
+            }
+        }
+
+        // 时间锚点归因结果卡（Immediate / Nearby / Recent）
+        if let Some(ref attr) = self.history_attribution {
+            if !attr.recent_browser_activity.is_empty() {
+                egui::Frame::new()
+                    .fill(pal.bg_base)
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        widgets::panel_frame(pal, egui::Margin::same(10)).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            egui::ScrollArea::vertical()
+                                .id_salt("bf_hist_attr_scroll")
+                                .max_height(120.0)
+                                .show(ui, |ui| {
+                                    for a in attr.recent_browser_activity.iter().take(20) {
+                                        ui.horizontal(|ui| {
+                                            let (lbl, role) = match a.tier {
+                                                TimeTier::Immediate => (t!("browser-forensics.tier-immediate"), pal.danger),
+                                                TimeTier::Nearby => (t!("browser-forensics.tier-nearby"), pal.warning),
+                                                TimeTier::Recent => (t!("browser-forensics.tier-recent"), pal.info),
+                                            };
+                                            widgets::badge(ui, lbl.as_ref(), role.fg, role.bg, role.border);
+                                            ui.label(
+                                                egui::RichText::new(format_rfc3339(&a.visit_time))
+                                                    .font(fonts::mono_caption())
+                                                    .color(pal.fg_tertiary),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&a.url)
+                                                        .font(fonts::mono_table())
+                                                        .color(pal.fg_primary),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                    }
+                                });
+                        });
+                    });
+            }
+        }
+
+        widgets::separator(ui, pal.border);
+
+        if self.history_dirty {
+            self.rebuild_history_rows();
+        }
+        if self.history_rows.is_empty() {
+            let title = if self.history.is_empty() {
+                t!("browser-forensics.empty.history")
+            } else {
+                t!("browser-forensics.empty.no-match")
+            };
+            render_empty_state(ui, title.as_ref(), t!("browser-forensics.empty.hint").as_ref(), pal);
+            return;
+        }
+
+        let rows = &self.history_rows;
+        let lbl_copy = t!("common.copy").to_string();
+        let mut copy_url: Option<String> = None;
+
+        let out = self.history_shell.show(
+            ui,
+            rows.len(),
+            |row, rctx| {
+                let r = &rows[rctx.index];
+                let row_bg = if rctx.selected { Some(pal.selected.bg) } else { None };
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_mono_label(ui, &r.visit_time, pal.fg_secondary);
+                });
+                let (_, t_resp) = row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_label(ui, &r.title, pal.fg_primary);
+                });
+                let _ = table::row_hover(t_resp, &r.title);
+                let (_, u_resp) = row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_mono_label(ui, &r.url, pal.fg_tertiary);
+                });
+                let _ = table::row_hover(u_resp, &r.url);
+            },
+            |ui, idx| {
+                if ui.button(&lbl_copy).clicked() {
+                    copy_url = Some(rows[idx].url.clone());
+                    ui.close();
+                }
+            },
+        );
+
+        if out.sort_changed {
+            self.history_dirty = true;
+        }
+        if out.persist_dirty || out.sort_changed {
+            self.history_shell.save_table_state(&ctx.app_dirs.config_dir());
+        }
+        if let Some(u) = copy_url {
+            ui.ctx().copy_text(u);
+        }
+    }
+
+    // ── Tab 4: 下载记录 ─────────────────────────────────────
+
+    fn render_downloads_tab(&mut self, ui: &mut egui::Ui, ctx: &AppContext, pal: &Palette) {
+        egui::Frame::new()
+            .fill(pal.bg_elev1)
+            .inner_margin(egui::Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .desired_width(240.0)
+                            .font(fonts::table())
+                            .hint_text(t!("browser-forensics.search").as_ref()),
+                    );
+                    if resp.changed() {
+                        self.download_dirty = true;
+                        self.ext_dirty = true;
+                        self.history_dirty = true;
+                        self.tab_dirty = true;
+                    }
+                });
+            });
+        widgets::separator(ui, pal.border);
+
+        if self.download_dirty {
+            self.rebuild_download_rows();
+        }
+        if self.download_rows.is_empty() {
+            let title = if self.downloads.is_empty() {
+                t!("browser-forensics.empty.downloads")
+            } else {
+                t!("browser-forensics.empty.no-match")
+            };
+            render_empty_state(ui, title.as_ref(), t!("browser-forensics.empty.hint").as_ref(), pal);
+            return;
+        }
+
+        self.download_shell.selected = self
+            .selected_download_idx
+            .and_then(|src| self.download_rows.iter().position(|r| r.source_idx == src));
+
+        let rows = &self.download_rows;
+        let lbl_copy = t!("common.copy").to_string();
+        let mut copy_name: Option<String> = None;
+
+        let out = self.download_shell.show(
+            ui,
+            rows.len(),
+            |row, rctx| {
+                let r = &rows[rctx.index];
+                let d_role = danger_role(&r.danger, pal);
+                let row_bg = if rctx.selected {
+                    Some(pal.selected.bg)
+                } else if is_danger_high(&r.danger) {
+                    Some(pal.danger.bg)
+                } else {
+                    None
+                };
+
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_mono_label(ui, &r.start_time, pal.fg_secondary);
+                });
+                let (_, fn_resp) = row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_label(ui, &r.filename, pal.fg_primary);
+                });
+                let _ = table::row_hover(fn_resp, &r.filename);
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    widgets::badge(ui, &r.d_danger, d_role.fg, d_role.bg, d_role.border);
+                });
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_mono_label(ui, &r.d_size, pal.fg_secondary);
+                });
+            },
+            |ui, idx| {
+                if ui.button(&lbl_copy).clicked() {
+                    copy_name = Some(rows[idx].filename.clone());
+                    ui.close();
+                }
+            },
+        );
+
+        if out.sort_changed {
+            self.download_dirty = true;
+        }
+        if out.persist_dirty || out.sort_changed {
+            self.download_shell.save_table_state(&ctx.app_dirs.config_dir());
+        }
+        if let Some(idx) = out.clicked.or(out.activated) {
+            let src = self.download_rows[idx].source_idx;
+            if out.clicked.is_some() && self.selected_download_idx == Some(src) && self.detail_visible {
+                self.selected_download_idx = None;
+                self.detail_visible = false;
+            } else {
+                self.selected_download_idx = Some(src);
+                self.detail_visible = true;
+            }
+        }
+        if let Some(idx) = out.secondary_clicked {
+            self.selected_download_idx = Some(self.download_rows[idx].source_idx);
+            self.detail_visible = true;
+        }
+        if let Some(n) = copy_name {
+            ui.ctx().copy_text(n);
+        }
+    }
+
+    // ── Tab 5: 当前标签页 ───────────────────────────────────
+
+    fn render_tabs_tab(&mut self, ui: &mut egui::Ui, ctx: &AppContext, pal: &Palette) {
+        egui::Frame::new()
+            .fill(pal.bg_elev1)
+            .inner_margin(egui::Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .desired_width(240.0)
+                            .font(fonts::table())
+                            .hint_text(t!("browser-forensics.search").as_ref()),
+                    );
+                    if resp.changed() {
+                        self.tab_dirty = true;
+                        self.ext_dirty = true;
+                        self.history_dirty = true;
+                        self.download_dirty = true;
+                    }
+                });
+            });
+        widgets::separator(ui, pal.border);
+
+        if self.tab_dirty {
+            self.rebuild_tab_rows();
+        }
+        if self.tab_rows.is_empty() {
+            let title = if self.tabs.is_empty() {
+                t!("browser-forensics.empty.tabs")
+            } else {
+                t!("browser-forensics.empty.no-match")
+            };
+            render_empty_state(ui, title.as_ref(), t!("browser-forensics.empty.hint").as_ref(), pal);
+            return;
+        }
+
+        let rows = &self.tab_rows;
+        let lbl_active = t!("browser-forensics.col.active").to_string();
+        let lbl_copy = t!("common.copy").to_string();
+        let mut copy_url: Option<String> = None;
+
+        let out = self.tab_shell.show(
+            ui,
+            rows.len(),
+            |row, rctx| {
+                let r = &rows[rctx.index];
+                let row_bg = if rctx.selected { Some(pal.selected.bg) } else { None };
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_mono_label(ui, &r.d_index, pal.fg_tertiary);
+                });
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    if r.active {
+                        widgets::badge(ui, &lbl_active, pal.success.fg, pal.success.bg, pal.success.border);
+                    }
+                });
+                let (_, t_resp) = row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_label(ui, &r.title, pal.fg_primary);
+                });
+                let _ = table::row_hover(t_resp, &r.title);
+                let (_, u_resp) = row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_mono_label(ui, &r.url, pal.fg_tertiary);
+                });
+                let _ = table::row_hover(u_resp, &r.url);
+            },
+            |ui, idx| {
+                if ui.button(&lbl_copy).clicked() {
+                    copy_url = Some(rows[idx].url.clone());
+                    ui.close();
+                }
+            },
+        );
+
+        if out.sort_changed {
+            self.tab_dirty = true;
+        }
+        if out.persist_dirty || out.sort_changed {
+            self.tab_shell.save_table_state(&ctx.app_dirs.config_dir());
+        }
+        if let Some(u) = copy_url {
+            ui.ctx().copy_text(u);
+        }
+    }
+
+    // ── 详情面板（右/底停靠） ───────────────────────────────
+
+    pub fn render_detail_panel(&mut self, ui: &mut egui::Ui) {
+        let pal = dtheme::palette();
+        match self.active_tab {
+            SubTab::Extensions => self.render_extension_detail(ui, &pal),
+            SubTab::Downloads => self.render_download_detail(ui, &pal),
+            _ => {
+                self.detail_visible = false;
+            }
+        }
+    }
+
+    fn render_extension_detail(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let Some(ext) = self
+            .selected_ext_id
+            .as_deref()
+            .and_then(|id| self.extensions.iter().find(|e| e.id == id))
+            .cloned()
+        else {
+            self.detail_visible = false;
+            return;
+        };
+
+        let mut close = false;
+        let yes = t!("browser-forensics.detail.yes");
+        let no = t!("browser-forensics.detail.no");
+
+        egui::ScrollArea::vertical()
+            .id_salt("bf_ext_detail_scroll")
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(&ext.name)
+                                .font(fonts::section())
+                                .strong()
+                                .color(pal.fg_primary),
+                        );
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ext.enabled {
+                                widgets::badge(
+                                    ui,
+                                    t!("browser-forensics.enabled").as_ref(),
+                                    pal.success.fg,
+                                    pal.success.bg,
+                                    pal.success.border,
+                                );
+                            } else {
+                                widgets::badge(
+                                    ui,
+                                    t!("browser-forensics.disabled").as_ref(),
+                                    pal.neutral.fg,
+                                    pal.neutral.bg,
+                                    pal.neutral.border,
+                                );
+                            }
+                            for f in &ext.risk_flags {
+                                let lbl = risk_flag_label(f);
+                                widgets::badge(ui, &lbl, pal.warning.fg, pal.warning.bg, pal.warning.border);
+                            }
+                        });
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                        if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, pal).clicked() {
+                            close = true;
+                        }
                     });
                 });
 
                 ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
+                widgets::separator(ui, pal.border);
+                ui.add_space(6.0);
 
-                // Detail rows
-                detail_row(ui, "ID", Some(&item.id), true);
-                detail_row(ui, "版本", Some(&item.version), false);
-                detail_row(ui, "描述", item.description.as_deref(), false);
-                detail_row(ui, "路径", Some(&item.path.display().to_string()), true);
-                detail_row(ui, "安装来源", item.install_source.as_deref(), false);
-                detail_row(
+                detail_kv(ui, "ID", Some(&ext.id), true, pal);
+                detail_kv(ui, t!("browser-forensics.col.version").as_ref(), Some(&ext.version), true, pal);
+                detail_kv(ui, t!("browser-forensics.detail.description").as_ref(), ext.description.as_deref(), false, pal);
+                let path_str = ext.path.display().to_string();
+                detail_kv(ui, t!("browser-forensics.detail.path").as_ref(), Some(&path_str), true, pal);
+                detail_kv(
                     ui,
-                    "安装时间",
-                    item.install_time.as_deref().map(format_rfc3339).as_deref(),
+                    t!("browser-forensics.detail.install-source").as_ref(),
+                    ext.install_source.as_deref(),
                     false,
+                    pal,
                 );
-                detail_row(ui, "更新 URL", item.update_url.as_deref(), true);
-                detail_row(
+                let inst_time = ext.install_time.as_deref().map(format_rfc3339);
+                detail_kv(
                     ui,
-                    "默认安装",
-                    item.was_installed_by_default.map(|b| if b { "是" } else { "否" }),
-                    false,
+                    t!("browser-forensics.detail.install-time").as_ref(),
+                    inst_time.as_deref(),
+                    true,
+                    pal,
                 );
-                detail_row(
+                detail_kv(ui, t!("browser-forensics.detail.update-url").as_ref(), ext.update_url.as_deref(), true, pal);
+                detail_kv(
                     ui,
-                    "Content Scripts",
-                    Some(if item.has_content_scripts { "是" } else { "否" }),
+                    t!("browser-forensics.detail.has-content-scripts").as_ref(),
+                    Some(if ext.has_content_scripts { yes.as_ref() } else { no.as_ref() }),
                     false,
+                    pal,
                 );
-                detail_row(
+                detail_kv(
                     ui,
-                    "Background",
-                    Some(if item.has_background { "是" } else { "否" }),
+                    t!("browser-forensics.detail.has-background").as_ref(),
+                    Some(if ext.has_background { yes.as_ref() } else { no.as_ref() }),
                     false,
+                    pal,
                 );
-                detail_row(
+                detail_kv(
                     ui,
-                    "Preferences 篡改",
-                    Some(if item.preferences_tampered { "是" } else { "否" }),
+                    t!("browser-forensics.detail.preferences-tampered").as_ref(),
+                    Some(if ext.preferences_tampered { yes.as_ref() } else { no.as_ref() }),
                     false,
+                    pal,
                 );
 
-                // Permissions list
-                if !item.permissions.is_empty() {
+                if !ext.permissions.is_empty() {
+                    ui.add_space(6.0);
+                    widgets::separator(ui, pal.border);
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new("权限列表")
-                            .color(theme::fg_tertiary())
-                            .size(11.0)
-                            .strong(),
+                        egui::RichText::new(t!("browser-forensics.detail.permissions").as_ref())
+                            .font(fonts::caption())
+                            .strong()
+                            .color(pal.fg_secondary),
                     );
-                    for perm in &item.permissions {
-                        ui.horizontal(|ui| {
-                            ui.add_space(12.0);
-                            ui.label(
-                                egui::RichText::new(format!("• {}", perm))
-                                    .font(egui::FontId::monospace(10.0))
-                                    .color(theme::fg_secondary())
-                                    .size(11.0),
-                            );
-                        });
-                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        for perm in &ext.permissions {
+                            widgets::badge(ui, perm, pal.neutral.fg, pal.neutral.bg, pal.neutral.border);
+                        }
+                    });
                 }
 
-                // Host permissions
-                if !item.host_permissions.is_empty() {
-                    ui.add_space(4.0);
+                if !ext.host_permissions.is_empty() {
+                    ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("Host Permissions")
-                            .color(theme::fg_tertiary())
-                            .size(11.0)
-                            .strong(),
+                        egui::RichText::new(t!("browser-forensics.detail.host-permissions").as_ref())
+                            .font(fonts::caption())
+                            .strong()
+                            .color(pal.fg_secondary),
                     );
-                    for perm in &item.host_permissions {
-                        ui.horizontal(|ui| {
-                            ui.add_space(12.0);
-                            ui.label(
-                                egui::RichText::new(format!("• {}", perm))
-                                    .font(egui::FontId::monospace(10.0))
-                                    .color(theme::fg_secondary())
-                                    .size(11.0),
-                            );
-                        });
-                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        for perm in &ext.host_permissions {
+                            widgets::badge(ui, perm, pal.warning.fg, pal.warning.bg, pal.warning.border);
+                        }
+                    });
                 }
 
-                // IOC matches
-                if !item.ioc_matches.is_empty() {
-                    ui.add_space(4.0);
+                if !ext.ioc_matches.is_empty() {
+                    ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("IOC 匹配")
-                            .color(theme::semantic_danger())
-                            .size(11.0)
-                            .strong(),
+                        egui::RichText::new(t!("browser-forensics.detail.ioc-matches").as_ref())
+                            .font(fonts::caption())
+                            .strong()
+                            .color(pal.danger.fg),
                     );
-                    for m in &item.ioc_matches {
+                    ui.add_space(4.0);
+                    for m in &ext.ioc_matches {
                         ui.horizontal(|ui| {
-                            ui.add_space(12.0);
-                            badge::badge(ui, &m.ioc_type, BadgeVariant::Danger);
+                            widgets::badge(ui, &m.ioc_type, pal.danger.fg, pal.danger.bg, pal.danger.border);
                             ui.label(
                                 egui::RichText::new(&m.value)
-                                    .font(egui::FontId::monospace(10.0))
-                                    .color(theme::fg_secondary())
-                                    .size(11.0),
+                                    .font(fonts::mono_caption())
+                                    .color(pal.fg_primary),
                             );
-                            ui.label(egui::RichText::new(&m.value).color(theme::fg_tertiary()).size(10.0));
                         });
                     }
                 }
             });
+
+        if close {
+            self.detail_visible = false;
+            self.selected_ext_id = None;
+        }
     }
 
-    // ── History Tab ────────────────────────────────────────
-
-    fn render_history_tab(&mut self, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
-        // Load on demand
-        if !self.history_loaded && self.selected_profile.is_some() {
-            self.load_history(rt);
-        }
-
-        // Toolbar
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("搜索:").size(14.0));
-            let search_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .desired_width(200.0)
-                    .hint_text("URL / 标题"),
-            );
-            if search_resp.changed() {
-                self.cache_dirty = true;
-            }
-            if !self.search.is_empty() && ui.small_button("×").clicked() {
-                self.search.clear();
-                self.cache_dirty = true;
-            }
-
-            ui.add_space((ui.available_width() - 80.0).max(0.0));
-            ui.label(
-                egui::RichText::new(format!("{} 条", self.get_filtered_history().len()))
-                    .color(theme::fg_tertiary())
-                    .size(11.0),
-            );
-        });
-
-        let items = self.get_filtered_history().to_vec();
-        let sc = self.history_sort_column;
-        let sd = self.history_sort_dir;
-        let sel_idx = self.selected_history_index;
-
-        if items.is_empty() {
-            ui.add_space(80.0);
-            ui.vertical_centered(|ui| {
-                if self.history.is_empty() {
-                    if self.history_loaded {
-                        ui.label(egui::RichText::new("无历史记录").color(theme::fg_secondary()));
-                    } else {
-                        ui.label(egui::RichText::new("选择 Profile 后加载历史记录").color(theme::fg_secondary()));
-                    }
-                } else {
-                    ui.label(egui::RichText::new("没有匹配的记录").color(theme::fg_tertiary()));
-                }
-            });
+    fn render_download_detail(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let Some(dl) = self
+            .selected_download_idx
+            .and_then(|idx| self.downloads.get(idx))
+            .cloned()
+        else {
+            self.detail_visible = false;
             return;
-        }
+        };
 
-        let mut sort_toggle: Option<HistorySortColumn> = None;
-        let mut row_click: Option<Option<usize>> = None;
+        let mut close = false;
+        let yes = t!("browser-forensics.detail.yes");
+        let no = t!("browser-forensics.detail.no");
 
-        let table = TableBuilder::new(ui)
-            .striped(false)
-            .resizable(true)
-            .sense(egui::Sense::click())
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .min_scrolled_height(0.0)
-            .column(Column::initial(140.0).clip(true)) // 访问时间
-            .column(Column::initial(400.0).clip(true).resizable(true)) // URL
-            .column(Column::remainder().clip(true).resizable(true)); // 标题
-
-        table
-            .header(theme::TABLE_HEADER_HEIGHT, |mut header| {
-                header.col(|ui| {
-                    if table::sortable_header(ui, "访问时间", sc == HistorySortColumn::VisitTime, sd) {
-                        sort_toggle = Some(HistorySortColumn::VisitTime);
-                    }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "URL", sc == HistorySortColumn::Url, sd) {
-                        sort_toggle = Some(HistorySortColumn::Url);
-                    }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "标题", sc == HistorySortColumn::Title, sd) {
-                        sort_toggle = Some(HistorySortColumn::Title);
-                    }
-                });
-            })
-            .body(|body| {
-                body.rows(theme::TABLE_ROW_HEIGHT, items.len(), |mut row| {
-                    let idx = row.index();
-                    let item = &items[idx];
-                    let is_selected = sel_idx == Some(idx);
-
-                    if is_selected {
-                        row.set_selected(true);
-                    }
-
-                    row.col(|ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("bf_dl_detail_scroll")
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new(&item.visit_time)
-                                .color(theme::fg_tertiary())
-                                .size(11.0),
+                            egui::RichText::new(&dl.filename)
+                                .font(fonts::section())
+                                .strong()
+                                .color(pal.fg_primary),
                         );
+                        ui.add_space(2.0);
+                        let role = danger_role(&dl.danger_type, pal);
+                        widgets::badge(ui, danger_label(&dl.danger_type), role.fg, role.bg, role.border);
                     });
-                    row.col(|ui| {
-                        let resp = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&item.url)
-                                    .font(egui::FontId::monospace(11.0))
-                                    .color(theme::fg_secondary()),
-                            )
-                            .truncate(),
-                        );
-                        resp.on_hover_text(&item.url);
-                    });
-                    row.col(|ui| {
-                        ui.label(egui::RichText::new(&item.title).color(theme::fg_primary()));
-                    });
-
-                    let row_resp = row.response();
-                    if row_resp.clicked() {
-                        if is_selected {
-                            row_click = Some(None);
-                        } else {
-                            row_click = Some(Some(idx));
-                        }
-                    }
-                });
-            });
-
-        if let Some(idx) = row_click {
-            self.selected_history_index = idx;
-            self.detail_visible = idx.is_some();
-        }
-
-        if let Some(col) = sort_toggle {
-            self.toggle_history_sort(col);
-        }
-
-        // Detail panel
-        if self.detail_visible {
-            if let Some(idx) = self.selected_history_index {
-                if let Some(item) = self.history.get(idx) {
-                    self.render_history_detail(ui, item);
-                }
-            }
-        }
-    }
-
-    fn render_history_detail(&self, ui: &mut egui::Ui, item: &HistoryEntry) {
-        egui::ScrollArea::vertical()
-            .id_salt("browser_history_detail_scroll")
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        ui.allocate_space(egui::vec2(8.0, 0.0));
-                        ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new(&item.title)
-                                    .color(theme::fg_primary())
-                                    .strong()
-                                    .size(13.0),
-                            );
-                        });
+                        if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, pal).clicked() {
+                            close = true;
+                        }
                     });
                 });
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(4.0);
-                detail_row(ui, "访问时间", Some(&item.visit_time), false);
-                detail_row(ui, "URL", Some(&item.url), true);
-                detail_row(ui, "标题", Some(&item.title), false);
+
+                ui.add_space(8.0);
+                widgets::separator(ui, pal.border);
+                ui.add_space(6.0);
+
+                detail_kv(ui, t!("browser-forensics.detail.target-path").as_ref(), Some(&dl.local_path), true, pal);
+                detail_kv(ui, t!("browser-forensics.detail.url").as_ref(), Some(&dl.download_url), true, pal);
+                detail_kv(ui, t!("browser-forensics.col.referrer").as_ref(), dl.referrer.as_deref(), true, pal);
+                let sz = dl.total_bytes.filter(|&b| b > 0).map(|b| theme::fmt_bytes(b as u64));
+                detail_kv(ui, t!("browser-forensics.col.size").as_ref(), sz.as_deref(), true, pal);
+                detail_kv(
+                    ui,
+                    t!("browser-forensics.col.opened").as_ref(),
+                    Some(if dl.opened { yes.as_ref() } else { no.as_ref() }),
+                    false,
+                    pal,
+                );
             });
+
+        if close {
+            self.detail_visible = false;
+            self.selected_download_idx = None;
+        }
     }
 
-    // ── Downloads Tab ──────────────────────────────────────
+    // ── 安装 Helper Extension 引导弹窗 ──────────────────────
 
-    fn render_downloads_tab(&mut self, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
-        // Load on demand
-        if !self.downloads_loaded && self.selected_profile.is_some() {
-            self.load_downloads(rt);
-        }
+    fn render_install_helper_dialog(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &AppContext,
+        rt: &tokio::runtime::Handle,
+        pal: &Palette,
+    ) {
+        let mut open = self.install_dialog_open;
+        let mut do_install_nmh = false;
+        let mut do_copy_path = false;
+        let mut do_open_ext_page = false;
+        let mut do_reconnect = false;
+        let mut do_save_cleanup = false;
+        let mut do_manual_uninstall = false;
 
-        // Toolbar
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("搜索:").size(14.0));
-            let search_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .desired_width(200.0)
-                    .hint_text("文件名 / URL"),
-            );
-            if search_resp.changed() {
-                self.cache_dirty = true;
-            }
-            if !self.search.is_empty() && ui.small_button("×").clicked() {
-                self.search.clear();
-                self.cache_dirty = true;
-            }
+        let helper_path = (BrowserForensicsService { ctx }).helper_extension_path();
 
-            ui.add_space((ui.available_width() - 80.0).max(0.0));
-            ui.label(
-                egui::RichText::new(format!("{} 条", self.get_filtered_downloads().len()))
-                    .color(theme::fg_tertiary())
-                    .size(11.0),
-            );
-        });
-
-        let items = self.get_filtered_downloads().to_vec();
-        let sc = self.download_sort_column;
-        let sd = self.download_sort_dir;
-        let sel_idx = self.selected_download_index;
-
-        if items.is_empty() {
-            ui.add_space(80.0);
-            ui.vertical_centered(|ui| {
-                if self.downloads.is_empty() {
-                    if self.downloads_loaded {
-                        ui.label(egui::RichText::new("无下载记录").color(theme::fg_secondary()));
-                    } else {
-                        ui.label(egui::RichText::new("选择 Profile 后加载下载记录").color(theme::fg_secondary()));
-                    }
-                } else {
-                    ui.label(egui::RichText::new("没有匹配的记录").color(theme::fg_tertiary()));
-                }
-            });
-            return;
-        }
-
-        let mut sort_toggle: Option<DownloadSortColumn> = None;
-        let mut row_click: Option<Option<usize>> = None;
-
-        let table = TableBuilder::new(ui)
-            .striped(false)
+        egui::Window::new(t!("browser-forensics.install-helper.title").as_ref())
+            .id(egui::Id::new("bf_install_helper_dlg"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .open(&mut open)
+            .collapsible(false)
             .resizable(true)
-            .sense(egui::Sense::click())
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .min_scrolled_height(0.0)
-            .column(Column::initial(140.0).clip(true)) // 下载时间
-            .column(Column::initial(140.0).clip(true).resizable(true)) // 文件名
-            .column(Column::initial(200.0).clip(true).resizable(true)) // 来源 URL
-            .column(Column::initial(140.0).clip(true)) // Referrer
-            .column(Column::initial(80.0).clip(true)) // 安全判定
-            .column(Column::initial(70.0).clip(true)) // 大小
-            .column(Column::initial(50.0).clip(true)); // 已打开
-
-        table
-            .header(theme::TABLE_HEADER_HEIGHT, |mut header| {
-                header.col(|ui| {
-                    if table::sortable_header(ui, "下载时间", sc == DownloadSortColumn::StartTime, sd) {
-                        sort_toggle = Some(DownloadSortColumn::StartTime);
-                    }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "文件名", sc == DownloadSortColumn::Filename, sd) {
-                        sort_toggle = Some(DownloadSortColumn::Filename);
-                    }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "来源 URL", sc == DownloadSortColumn::DangerType, sd) {
-                        sort_toggle = Some(DownloadSortColumn::DangerType);
-                    }
-                });
-                header.col(|ui| {
-                    ui.label(egui::RichText::new("Referrer").color(theme::fg_secondary()).size(12.0));
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "安全", sc == DownloadSortColumn::DangerType, sd) {
-                        sort_toggle = Some(DownloadSortColumn::DangerType);
-                    }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "大小", sc == DownloadSortColumn::Size, sd) {
-                        sort_toggle = Some(DownloadSortColumn::Size);
-                    }
-                });
-                header.col(|ui| {
-                    ui.label(egui::RichText::new("已打开").color(theme::fg_secondary()).size(12.0));
-                });
-            })
-            .body(|body| {
-                body.rows(theme::TABLE_ROW_HEIGHT, items.len(), |mut row| {
-                    let idx = row.index();
-                    let item = &items[idx];
-                    let is_selected = sel_idx == Some(idx);
-
-                    if is_selected {
-                        row.set_selected(true);
-                    }
-
-                    // Download time
-                    row.col(|ui| {
-                        let time = item
-                            .start_time
-                            .as_deref()
-                            .map(format_rfc3339)
-                            .unwrap_or_else(|| "—".to_string());
-                        ui.label(egui::RichText::new(&time).color(theme::fg_tertiary()).size(11.0));
-                    });
-                    // Filename
-                    row.col(|ui| {
-                        ui.label(egui::RichText::new(&item.filename).color(theme::fg_primary()));
-                    });
-                    // Source URL
-                    row.col(|ui| {
-                        let resp = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&item.download_url)
-                                    .font(egui::FontId::monospace(10.0))
-                                    .color(theme::fg_secondary()),
-                            )
-                            .truncate(),
+            .default_width(520.0)
+            .show(ui.ctx(), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("bf_install_helper_scroll")
+                    .max_height(520.0)
+                    .show(ui, |ui| {
+                        // Step 1: 选择浏览器
+                        ui.label(
+                            egui::RichText::new(t!("browser-forensics.install-helper.step-browser").as_ref())
+                                .font(fonts::table())
+                                .strong()
+                                .color(pal.fg_primary),
                         );
-                        resp.on_hover_text(&item.download_url);
-                    });
-                    // Referrer
-                    row.col(|ui| {
-                        let ref_text = item.referrer.as_deref().unwrap_or("—");
-                        let resp = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(ref_text)
-                                    .font(egui::FontId::monospace(10.0))
-                                    .color(theme::fg_tertiary()),
-                            )
-                            .truncate(),
-                        );
-                        if item.referrer.is_some() {
-                            resp.on_hover_text(ref_text);
-                        }
-                    });
-                    // Danger type
-                    row.col(|ui| {
-                        let (label, variant) = danger_type_badge(&item.danger_type);
-                        badge::badge(ui, label, variant);
-                    });
-                    // Size
-                    row.col(|ui| {
-                        let size = item
-                            .total_bytes
-                            .map(|b| format_bytes(b as u64))
-                            .unwrap_or_else(|| "—".to_string());
-                        ui.label(egui::RichText::new(&size).color(theme::fg_secondary()).size(11.0));
-                    });
-                    // Opened
-                    row.col(|ui| {
-                        if item.opened {
-                            ui.label(egui::RichText::new("是").color(theme::semantic_success()).size(11.0));
-                        } else {
-                            ui.label(egui::RichText::new("否").color(theme::fg_tertiary()).size(11.0));
-                        }
-                    });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            for kind in BrowserKind::all() {
+                                let active = self.install_browser == *kind;
+                                let (rest, fg, outline) = if active {
+                                    (pal.accent, pal.on_accent, None)
+                                } else {
+                                    (pal.bg_elev1, pal.fg_primary, Some(pal.border))
+                                };
+                                if widgets::flat_button(ui, None, kind.display_name(), rest, pal.hover, fg, outline, true)
+                                    .clicked()
+                                {
+                                    self.install_browser = *kind;
+                                }
+                            }
+                        });
 
-                    let row_resp = row.response();
-                    if row_resp.clicked() {
-                        if is_selected {
-                            row_click = Some(None);
-                        } else {
-                            row_click = Some(Some(idx));
-                        }
-                    }
-                });
-            });
+                        ui.add_space(10.0);
 
-        if let Some(idx) = row_click {
-            self.selected_download_index = idx;
-            self.detail_visible = idx.is_some();
-        }
-
-        if let Some(col) = sort_toggle {
-            self.toggle_download_sort(col);
-        }
-
-        // Detail panel
-        if self.detail_visible {
-            if let Some(idx) = self.selected_download_index {
-                if let Some(item) = self.downloads.get(idx) {
-                    self.render_download_detail(ui, item);
-                }
-            }
-        }
-    }
-
-    fn render_download_detail(&self, ui: &mut egui::Ui, item: &DownloadInfo) {
-        egui::ScrollArea::vertical()
-            .id_salt("browser_download_detail_scroll")
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        ui.allocate_space(egui::vec2(8.0, 0.0));
-                        ui.vertical(|ui| {
+                        // Step 2: 安装 NMH
+                        ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new(&item.filename)
-                                    .color(theme::fg_primary())
+                                egui::RichText::new(t!("browser-forensics.install-helper.step-nmh").as_ref())
+                                    .font(fonts::table())
                                     .strong()
-                                    .size(13.0),
+                                    .color(pal.fg_primary),
                             );
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                let (label, variant) = danger_type_badge(&item.danger_type);
-                                badge::badge(ui, label, variant);
-                                if item.opened {
-                                    ui.label(egui::RichText::new("·").color(theme::fg_tertiary()));
-                                    ui.label(egui::RichText::new("已打开").color(theme::semantic_warning()).size(11.0));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if widgets::flat_button(
+                                    ui,
+                                    Some(Icon::Check),
+                                    t!("browser-forensics.install-helper.step-nmh-btn").as_ref(),
+                                    pal.accent,
+                                    pal.accent_hover(),
+                                    pal.on_accent,
+                                    None,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    do_install_nmh = true;
+                                }
+                            });
+                        });
+
+                        // 高级选项：自定义扩展 ID
+                        if widgets::flat_button(
+                            ui,
+                            None,
+                            t!("browser-forensics.install-helper.advanced-toggle").as_ref(),
+                            pal.bg_base,
+                            pal.hover,
+                            pal.fg_tertiary,
+                            None,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.install_show_advanced = !self.install_show_advanced;
+                        }
+                        if self.install_show_advanced {
+                            ui.label(
+                                egui::RichText::new(t!("browser-forensics.install-helper.advanced-extid-desc").as_ref())
+                                    .font(fonts::caption())
+                                    .color(pal.fg_tertiary),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.install_ext_id_override)
+                                    .desired_width(340.0)
+                                    .font(fonts::mono_table())
+                                    .hint_text("32 chars a-p"),
+                            );
+                        }
+
+                        ui.add_space(10.0);
+
+                        // Step 3: 复制路径
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(t!("browser-forensics.install-helper.step-path").as_ref())
+                                    .font(fonts::table())
+                                    .strong()
+                                    .color(pal.fg_primary),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if widgets::flat_button(
+                                    ui,
+                                    Some(Icon::Copy),
+                                    t!("browser-forensics.install-helper.step-path-btn").as_ref(),
+                                    pal.bg_elev1,
+                                    pal.hover,
+                                    pal.fg_primary,
+                                    Some(pal.border),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    do_copy_path = true;
+                                }
+                            });
+                        });
+                        ui.label(
+                            egui::RichText::new(&helper_path)
+                                .font(fonts::mono_caption())
+                                .color(pal.fg_tertiary),
+                        );
+
+                        ui.add_space(10.0);
+
+                        // Step 4 & 5: 打开扩展页 + 加载提示
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(t!("browser-forensics.install-helper.step-open").as_ref())
+                                    .font(fonts::table())
+                                    .strong()
+                                    .color(pal.fg_primary),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if widgets::flat_button(
+                                    ui,
+                                    None,
+                                    t!("browser-forensics.install-helper.step-open-btn").as_ref(),
+                                    pal.bg_elev1,
+                                    pal.hover,
+                                    pal.fg_primary,
+                                    Some(pal.border),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    do_open_ext_page = true;
+                                }
+                            });
+                        });
+                        ui.label(
+                            egui::RichText::new(t!("browser-forensics.install-helper.step-load-desc").as_ref())
+                                .font(fonts::caption())
+                                .color(pal.fg_tertiary),
+                        );
+
+                        ui.add_space(10.0);
+
+                        // Step 6: 重新连接
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(t!("browser-forensics.install-helper.step-reconnect").as_ref())
+                                    .font(fonts::table())
+                                    .strong()
+                                    .color(pal.fg_primary),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if widgets::flat_button(
+                                    ui,
+                                    Some(Icon::Refresh),
+                                    t!("browser-forensics.install-helper.step-reconnect-btn").as_ref(),
+                                    pal.bg_elev1,
+                                    pal.hover,
+                                    pal.fg_primary,
+                                    Some(pal.border),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    do_reconnect = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(10.0);
+                        widgets::separator(ui, pal.border);
+                        ui.add_space(8.0);
+
+                        // 自动清理超时 + 手动卸载
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(t!("browser-forensics.install-helper.cleanup-title").as_ref())
+                                    .font(fonts::table())
+                                    .color(pal.fg_primary),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.cleanup_timeout_input)
+                                    .desired_width(64.0)
+                                    .font(fonts::mono_table()),
+                            );
+                            ui.label(
+                                egui::RichText::new(t!("browser-forensics.install-helper.cleanup-unit").as_ref())
+                                    .font(fonts::caption())
+                                    .color(pal.fg_tertiary),
+                            );
+                            if widgets::flat_button(
+                                ui,
+                                Some(Icon::Check),
+                                t!("common.confirm").as_ref(),
+                                pal.bg_elev1,
+                                pal.hover,
+                                pal.fg_primary,
+                                Some(pal.border),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                do_save_cleanup = true;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if widgets::flat_button(
+                                    ui,
+                                    Some(Icon::Trash),
+                                    t!("browser-forensics.install-helper.manual-cleanup-btn").as_ref(),
+                                    pal.danger.bg,
+                                    pal.hover,
+                                    pal.danger.fg,
+                                    Some(pal.danger.border),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    do_manual_uninstall = true;
                                 }
                             });
                         });
                     });
-                });
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(4.0);
-                detail_row(ui, "本地路径", Some(&item.local_path), true);
-                detail_row(ui, "下载 URL", Some(&item.download_url), true);
-                detail_row(ui, "Referrer", item.referrer.as_deref(), true);
-                detail_row(
-                    ui,
-                    "开始时间",
-                    item.start_time.as_deref().map(format_rfc3339).as_deref(),
-                    false,
-                );
-                detail_row(
-                    ui,
-                    "完成时间",
-                    item.end_time.as_deref().map(format_rfc3339).as_deref(),
-                    false,
-                );
-                detail_row(
-                    ui,
-                    "大小",
-                    item.total_bytes.map(|b| format_bytes(b as u64)).as_deref(),
-                    false,
-                );
-                let (danger_label, _) = danger_type_badge(&item.danger_type);
-                detail_row(ui, "安全判定", Some(danger_label), false);
-                detail_row(ui, "中断原因", item.interrupt_reason.as_deref(), false);
             });
-    }
 
-    // ── Tabs Tab ───────────────────────────────────────────
-
-    fn render_tabs_tab(&mut self, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) {
-        // Load on demand
-        if !self.tabs_loaded && self.selected_profile.is_some() {
-            self.load_tabs(rt);
-        }
-
-        if self.tabs.is_empty() {
-            ui.add_space(80.0);
-            ui.vertical_centered(|ui| {
-                if self.tabs_loaded {
-                    ui.label(egui::RichText::new("无打开的标签页").color(theme::fg_secondary()));
+        if do_install_nmh {
+            let ext_override = self.install_ext_id_override.trim();
+            let valid_override = ext_override.is_empty()
+                || (ext_override.len() == 32 && ext_override.chars().all(|c| ('a'..='p').contains(&c)));
+            if !valid_override {
+                self.last_error = Some(t!("browser-forensics.install-helper.step-nmh-id-invalid").to_string());
+            } else {
+                let ov = if ext_override.is_empty() {
+                    None
                 } else {
-                    ui.label(egui::RichText::new("选择 Profile 后加载标签页").color(theme::fg_secondary()));
+                    Some(ext_override.to_string())
+                };
+                let browser = self.install_browser;
+                let tx = self.msg_tx.clone();
+                rt.spawn(async move {
+                    match BrowserForensicsService::install_native_messaging_host(browser, ov).await {
+                        Ok(_) => {
+                            let _ = tx.send(BrowserForensicsMsg::Feedback(
+                                t!("browser-forensics.install-helper.step-nmh-success").to_string(),
+                            ));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BrowserForensicsMsg::Error(e.to_string()));
+                        }
+                    }
+                });
+            }
+        }
+        if do_copy_path {
+            ui.ctx().copy_text(helper_path);
+            self.last_feedback = Some(t!("browser-forensics.install-helper.step-path-success").to_string());
+        }
+        if do_open_ext_page {
+            let browser = self.install_browser;
+            let tx = self.msg_tx.clone();
+            rt.spawn(async move {
+                match BrowserForensicsService::open_extensions_page(browser).await {
+                    Ok(()) => {
+                        let _ = tx.send(BrowserForensicsMsg::Feedback(
+                            t!("browser-forensics.install-helper.step-open-success").to_string(),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BrowserForensicsMsg::Error(e.to_string()));
+                    }
                 }
             });
-            return;
         }
-
-        let table = TableBuilder::new(ui)
-            .striped(false)
-            .resizable(true)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .min_scrolled_height(0.0)
-            .column(Column::initial(40.0).clip(true)) // 序号
-            .column(Column::initial(400.0).clip(true).resizable(true)) // URL
-            .column(Column::remainder().clip(true).resizable(true)); // 标题
-
-        table
-            .header(theme::TABLE_HEADER_HEIGHT, |mut header| {
-                header.col(|ui| {
-                    ui.label(egui::RichText::new("#").color(theme::fg_secondary()).size(12.0));
-                });
-                header.col(|ui| {
-                    ui.label(egui::RichText::new("URL").color(theme::fg_secondary()).size(12.0));
-                });
-                header.col(|ui| {
-                    ui.label(egui::RichText::new("标题").color(theme::fg_secondary()).size(12.0));
-                });
-            })
-            .body(|body| {
-                body.rows(theme::TABLE_ROW_HEIGHT, self.tabs.len(), |mut row| {
-                    let idx = row.index();
-                    let tab = &self.tabs[idx];
-
-                    row.col(|ui| {
-                        let idx_str = tab
-                            .tab_index
-                            .map(|i| i.to_string())
-                            .unwrap_or_else(|| (idx + 1).to_string());
-                        ui.label(egui::RichText::new(&idx_str).color(theme::fg_tertiary()));
-                    });
-                    row.col(|ui| {
-                        let resp = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&tab.url)
-                                    .font(egui::FontId::monospace(11.0))
-                                    .color(theme::fg_secondary()),
-                            )
-                            .truncate(),
-                        );
-                        resp.on_hover_text(&tab.url);
-                    });
-                    row.col(|ui| {
-                        ui.label(egui::RichText::new(&tab.title).color(theme::fg_primary()));
-                    });
-                });
+        if do_reconnect {
+            let ctx_c = ctx.clone();
+            let tx = self.msg_tx.clone();
+            rt.spawn(async move {
+                let svc = BrowserForensicsService { ctx: &ctx_c };
+                match svc.reconnect_extension().await {
+                    Ok((killed, _)) => {
+                        let _ = tx.send(BrowserForensicsMsg::Feedback(
+                            t!("browser-forensics.install-helper.diag-killed", count = killed).to_string(),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BrowserForensicsMsg::Error(e.to_string()));
+                    }
+                }
             });
-    }
-
-    // ── Data Loading ───────────────────────────────────────
-
-    fn load_history(&mut self, rt: &tokio::runtime::Handle) {
-        let profile = match self.get_selected_profile() {
-            Some(p) => p,
-            None => return,
-        };
-        let tx = self.data_tx.clone();
-        self.loading = true;
-        self.history_loaded = true; // Mark as loading to prevent re-trigger
-        rt.spawn_blocking(move || {
-            // Use current time as target for recent history
-            let target_time = chrono::Utc::now();
-            let attribution = irtool_browser_forensics::attribute_history(&profile, target_time, "");
-            let _ = tx.send(BrowserForensicsData::History(attribution));
-        });
-    }
-
-    fn load_downloads(&mut self, rt: &tokio::runtime::Handle) {
-        let profile = match self.get_selected_profile() {
-            Some(p) => p,
-            None => return,
-        };
-        let tx = self.data_tx.clone();
-        self.loading = true;
-        self.downloads_loaded = true;
-        rt.spawn_blocking(move || {
-            let attribution = irtool_browser_forensics::scan_downloads(&profile);
-            let _ = tx.send(BrowserForensicsData::Downloads(attribution));
-        });
-    }
-
-    fn load_tabs(&mut self, rt: &tokio::runtime::Handle) {
-        let profile = match self.get_selected_profile() {
-            Some(p) => p,
-            None => return,
-        };
-        let tx = self.data_tx.clone();
-        self.loading = true;
-        self.tabs_loaded = true;
-        rt.spawn_blocking(move || {
-            let result = irtool_browser_forensics::recover_tabs(&profile);
-            let _ = tx.send(BrowserForensicsData::Tabs(result));
-        });
-    }
-
-    fn get_selected_profile(&self) -> Option<BrowserProfile> {
-        let name = self.selected_profile.as_ref()?;
-        self.profiles.iter().find(|p| &p.name == name).cloned()
-    }
-
-    // ── Filtering & Sorting ────────────────────────────────
-
-    fn get_filtered_extensions(&mut self) -> &[ExtensionInfo] {
-        if self.cache_dirty {
-            self.cached_extensions = self.compute_filtered_extensions();
-            self.cache_dirty = false;
         }
-        &self.cached_extensions
-    }
-
-    fn compute_filtered_extensions(&self) -> Vec<ExtensionInfo> {
-        let q = self.search.trim().to_lowercase();
-        let mut out: Vec<ExtensionInfo> = self
-            .extensions
-            .iter()
-            .filter(|item| match self.ext_status_filter {
-                ExtStatusFilter::All => true,
-                ExtStatusFilter::Enabled => item.enabled,
-                ExtStatusFilter::Disabled => !item.enabled,
-            })
-            .filter(|item| {
-                if self.ext_risk_filter.is_empty() {
-                    return true;
-                }
-                item.risk_flags.iter().any(|f| self.ext_risk_filter.contains(f))
-            })
-            .filter(|item| {
-                if q.is_empty() {
-                    return true;
-                }
-                let blob = format!("{} {} {}", item.name, item.id, item.version).to_lowercase();
-                blob.contains(&q)
-            })
-            .cloned()
-            .collect();
-
-        let sc = self.ext_sort_column;
-        let sd = self.ext_sort_dir;
-        out.sort_by(|a, b| {
-            let ord = match sc {
-                ExtSortColumn::Enabled => a.enabled.cmp(&b.enabled),
-                ExtSortColumn::Name => a.name.cmp(&b.name),
-                ExtSortColumn::Version => a.version.cmp(&b.version),
-                ExtSortColumn::Risk => a.risk_flags.len().cmp(&b.risk_flags.len()),
-                ExtSortColumn::Permissions => (a.permissions.len() + a.host_permissions.len())
-                    .cmp(&(b.permissions.len() + b.host_permissions.len())),
-                ExtSortColumn::InstallSource => a
-                    .install_source
-                    .as_deref()
-                    .unwrap_or("")
-                    .cmp(b.install_source.as_deref().unwrap_or("")),
-                ExtSortColumn::InstallTime => a
-                    .install_time
-                    .as_deref()
-                    .unwrap_or("")
-                    .cmp(b.install_time.as_deref().unwrap_or("")),
-            };
-            if sd == SortDir::Desc {
-                ord.reverse()
-            } else {
-                ord
+        if do_save_cleanup {
+            if let Ok(mins) = self.cleanup_timeout_input.trim().parse::<u32>() {
+                set_self_cleanup_timeout(mins);
+                self.last_feedback = Some(format!(
+                    "{}: {} {}",
+                    t!("browser-forensics.install-helper.cleanup-title"),
+                    mins,
+                    t!("browser-forensics.install-helper.cleanup-unit")
+                ));
             }
-        });
-
-        out
-    }
-
-    fn get_filtered_history(&mut self) -> &[HistoryEntry] {
-        if self.cache_dirty {
-            self.cached_history = self.compute_filtered_history();
-            self.cache_dirty = false;
         }
-        &self.cached_history
-    }
-
-    fn compute_filtered_history(&self) -> Vec<HistoryEntry> {
-        let q = self.search.trim().to_lowercase();
-        let mut out: Vec<HistoryEntry> = self
-            .history
-            .iter()
-            .filter(|item| {
-                if q.is_empty() {
-                    return true;
-                }
-                let blob = format!("{} {}", item.url, item.title).to_lowercase();
-                blob.contains(&q)
-            })
-            .cloned()
-            .collect();
-
-        let sc = self.history_sort_column;
-        let sd = self.history_sort_dir;
-        out.sort_by(|a, b| {
-            let ord = match sc {
-                HistorySortColumn::VisitTime => a.visit_time.cmp(&b.visit_time),
-                HistorySortColumn::Url => a.url.cmp(&b.url),
-                HistorySortColumn::Title => a.title.cmp(&b.title),
-            };
-            if sd == SortDir::Desc {
-                ord.reverse()
-            } else {
-                ord
-            }
-        });
-
-        out
-    }
-
-    fn get_filtered_downloads(&mut self) -> &[DownloadInfo] {
-        if self.cache_dirty {
-            self.cached_downloads = self.compute_filtered_downloads();
-            self.cache_dirty = false;
+        if do_manual_uninstall {
+            send_self_uninstall_signal();
+            self.last_feedback = Some(t!("browser-forensics.install-helper.manual-cleanup-success").to_string());
         }
-        &self.cached_downloads
+
+        self.install_dialog_open = open;
     }
 
-    fn compute_filtered_downloads(&self) -> Vec<DownloadInfo> {
-        let q = self.search.trim().to_lowercase();
-        let mut out: Vec<DownloadInfo> = self
-            .downloads
-            .iter()
-            .filter(|item| {
-                if q.is_empty() {
-                    return true;
-                }
-                let blob = format!("{} {} {}", item.filename, item.download_url, item.local_path).to_lowercase();
-                blob.contains(&q)
-            })
-            .cloned()
-            .collect();
+    // ── 底部统计栏 ─────────────────────────────────────────
 
-        let sc = self.download_sort_column;
-        let sd = self.download_sort_dir;
-        out.sort_by(|a, b| {
-            let ord = match sc {
-                DownloadSortColumn::StartTime => a
-                    .start_time
-                    .as_deref()
-                    .unwrap_or("")
-                    .cmp(b.start_time.as_deref().unwrap_or("")),
-                DownloadSortColumn::Filename => a.filename.cmp(&b.filename),
-                DownloadSortColumn::DangerType => {
-                    danger_type_sort_key(&a.danger_type).cmp(&danger_type_sort_key(&b.danger_type))
-                }
-                DownloadSortColumn::Size => a.total_bytes.unwrap_or(0).cmp(&b.total_bytes.unwrap_or(0)),
-            };
-            if sd == SortDir::Desc {
-                ord.reverse()
-            } else {
-                ord
-            }
+    pub fn render_stats_bar(&self, ui: &mut egui::Ui) {
+        let pal = dtheme::palette();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}: {}",
+                    t!("browser-forensics.extensions"),
+                    self.extensions.len()
+                ))
+                .font(fonts::caption())
+                .color(pal.fg_secondary),
+            );
+            widgets::vsep(ui, &pal);
+            ui.label(
+                egui::RichText::new(format!("{}: {}", t!("browser-forensics.history"), self.history.len()))
+                    .font(fonts::caption())
+                    .color(pal.fg_secondary),
+            );
+            widgets::vsep(ui, &pal);
+            ui.label(
+                egui::RichText::new(format!("{}: {}", t!("browser-forensics.downloads"), self.downloads.len()))
+                    .font(fonts::caption())
+                    .color(pal.fg_secondary),
+            );
+            widgets::vsep(ui, &pal);
+            ui.label(
+                egui::RichText::new(format!("{}: {}", t!("browser-forensics.tabs"), self.tabs.len()))
+                    .font(fonts::caption())
+                    .color(pal.fg_secondary),
+            );
+            widgets::vsep(ui, &pal);
+            ui.label(
+                egui::RichText::new(
+                    t!("browser-forensics.context.extension-events-count", count = self.extension_events.len()).as_ref(),
+                )
+                .font(fonts::caption())
+                .color(pal.fg_secondary),
+            );
         });
-
-        out
     }
 
     fn collect_risk_flags(&self) -> Vec<String> {
-        let mut set = HashSet::new();
+        let mut seen = HashSet::new();
         let mut out = Vec::new();
         for ext in &self.extensions {
-            for flag in &ext.risk_flags {
-                if set.insert(flag.clone()) {
-                    out.push(flag.clone());
+            for f in &ext.risk_flags {
+                if seen.insert(f.clone()) {
+                    out.push(f.clone());
                 }
             }
         }
-        out.sort();
         out
     }
-
-    // ── Sort Toggle ────────────────────────────────────────
-
-    fn toggle_ext_sort(&mut self, col: ExtSortColumn) {
-        if self.ext_sort_column == col {
-            self.ext_sort_dir = self.ext_sort_dir.toggle();
-        } else {
-            self.ext_sort_column = col;
-            self.ext_sort_dir = SortDir::Asc;
-        }
-        self.cache_dirty = true;
-    }
-
-    fn toggle_history_sort(&mut self, col: HistorySortColumn) {
-        if self.history_sort_column == col {
-            self.history_sort_dir = self.history_sort_dir.toggle();
-        } else {
-            self.history_sort_column = col;
-            self.history_sort_dir = SortDir::Asc;
-        }
-        self.cache_dirty = true;
-    }
-
-    fn toggle_download_sort(&mut self, col: DownloadSortColumn) {
-        if self.download_sort_column == col {
-            self.download_sort_dir = self.download_sort_dir.toggle();
-        } else {
-            self.download_sort_column = col;
-            self.download_sort_dir = SortDir::Asc;
-        }
-        self.cache_dirty = true;
-    }
 }
 
-// ── Helper Functions ──────────────────────────────────────
+// ── 辅助函数 ───────────────────────────────────────────────
 
-fn ext_status_filter_label(f: ExtStatusFilter) -> &'static str {
-    match f {
-        ExtStatusFilter::All => "全部",
-        ExtStatusFilter::Enabled => "已启用",
-        ExtStatusFilter::Disabled => "已禁用",
-    }
+fn render_empty_state(ui: &mut egui::Ui, title: &str, hint: &str, pal: &Palette) {
+    ui.add_space(64.0);
+    ui.vertical_centered(|ui| {
+        ui.label(egui::RichText::new(title).font(fonts::section()).color(pal.fg_secondary));
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(hint).font(fonts::caption()).color(pal.fg_tertiary));
+    });
 }
 
-fn risk_flag_label(flag: &str) -> &str {
-    match flag {
-        "high_privilege_combo" => "高危组合",
-        "broad_host_access" => "广泛访问",
-        "content_script_inject" => "内容注入",
-        "side_loaded" => "侧载",
-        "unknown_update_url" => "未知来源",
-        "preferences_tampered" => "篡改",
-        "recently_installed" => "近期安装",
-        _ => flag,
-    }
-}
-
-fn risk_flag_badge_variant(flag: &str) -> BadgeVariant {
-    match flag {
-        "high_privilege_combo" => BadgeVariant::Danger,
-        "broad_host_access" => BadgeVariant::Warning,
-        _ => BadgeVariant::Warning,
-    }
-}
-
-fn danger_type_badge(dt: &DangerType) -> (&str, BadgeVariant) {
-    match dt {
-        DangerType::NotDangerous => ("安全", BadgeVariant::Success),
-        DangerType::DangerousUrl => ("危险URL", BadgeVariant::Danger),
-        DangerType::DangerousContent => ("危险内容", BadgeVariant::Danger),
-        DangerType::DangerousHost => ("危险主机", BadgeVariant::Danger),
-        DangerType::UncommonUrl => ("不常见", BadgeVariant::Warning),
-        DangerType::PotentiallyUnwanted => ("潜在风险", BadgeVariant::Warning),
-        DangerType::AllowlistedByPolicy => ("策略白名单", BadgeVariant::Info),
-        DangerType::Unknown => ("未知", BadgeVariant::Default),
-    }
-}
-
-fn danger_type_sort_key(dt: &DangerType) -> u8 {
-    match dt {
-        DangerType::DangerousUrl => 0,
-        DangerType::DangerousContent => 1,
-        DangerType::DangerousHost => 2,
-        DangerType::PotentiallyUnwanted => 3,
-        DangerType::UncommonUrl => 4,
-        DangerType::NotDangerous => 5,
-        DangerType::AllowlistedByPolicy => 6,
-        DangerType::Unknown => 7,
-    }
-}
-
-/// Format RFC3339 timestamp to project convention: YYYY/MM/DD HH:MM:SS
-fn format_rfc3339(s: &str) -> String {
-    // Try parsing RFC3339 and reformat
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        let cst = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
-        dt.with_timezone(&cst).format("%Y/%m/%d %H:%M:%S").to_string()
-    } else {
-        s.to_string()
-    }
-}
-
-/// Format bytes as human-readable
-fn format_bytes(bytes: u64) -> String {
-    if bytes == 0 {
-        return "0 B".to_string();
-    }
-    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
-    let i = (bytes.ilog2() / 10) as usize;
-    let i = i.min(UNITS.len() - 1);
-    let val = bytes as f64 / (1024_u64.pow(i as u32) as f64);
-    let val_str = if val >= 100.0 {
-        format!("{:.0}", val)
-    } else {
-        format!("{:.1}", val)
+fn detail_kv(ui: &mut egui::Ui, label: &str, val: Option<&str>, mono: bool, pal: &Palette) {
+    let Some(v) = val.filter(|s| !s.is_empty()) else {
+        return;
     };
-    format!("{} {}", val_str, UNITS[i])
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(86.0, 18.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(label).font(fonts::caption()).color(pal.fg_tertiary))
+                        .selectable(false),
+                );
+            },
+        );
+        let font = if mono { fonts::mono_table() } else { fonts::table() };
+        ui.add(egui::Label::new(egui::RichText::new(v).font(font).color(pal.fg_primary)).wrap());
+    });
+    ui.add_space(4.0);
+}
+
+fn format_rfc3339(ts: &str) -> String {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
+        dt.with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    } else {
+        ts.to_string()
+    }
+}
+
+fn history_range_webkit_since(range: HistoryRange) -> Option<i64> {
+    let secs = match range {
+        HistoryRange::All => return None,
+        HistoryRange::OneHour => 3_600,
+        HistoryRange::OneDay => 86_400,
+        HistoryRange::SevenDays => 7 * 86_400,
+    };
+    let unix_ms = chrono::Utc::now().timestamp_millis() - secs * 1000;
+    Some((unix_ms + 11_644_473_600_000) * 1000)
+}
+
+fn risk_flag_label(flag: &str) -> String {
+    match flag {
+        "high_privilege_combo" => t!("browser-forensics.risk.high-privilege-combo").to_string(),
+        "broad_host_access" => t!("browser-forensics.risk.broad-host-access").to_string(),
+        "content_script_inject" => t!("browser-forensics.risk.content-script-inject").to_string(),
+        "side_loaded" => t!("browser-forensics.risk.side-loaded").to_string(),
+        "unknown_update_url" => t!("browser-forensics.risk.unknown-update-url").to_string(),
+        "preferences_tampered" => t!("browser-forensics.risk.preferences-tampered").to_string(),
+        "recently_installed" => t!("browser-forensics.risk.recently-installed").to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn attribution_level_badge(level: AttributionLevel, pal: &Palette) -> (std::borrow::Cow<'static, str>, RoleColors) {
+    match level {
+        AttributionLevel::Confirmed => (t!("browser-forensics.context.confidence.confirmed"), pal.danger),
+        AttributionLevel::Probable => (t!("browser-forensics.context.confidence.probable"), pal.warning),
+        AttributionLevel::Possible => (t!("browser-forensics.context.confidence.possible"), pal.info),
+    }
+}
+
+fn danger_label(d: &DangerType) -> &'static str {
+    match d {
+        DangerType::NotDangerous => "Safe",
+        DangerType::DangerousUrl => "DangerousUrl",
+        DangerType::DangerousContent => "DangerousContent",
+        DangerType::DangerousHost => "DangerousHost",
+        DangerType::UncommonUrl => "UncommonUrl",
+        DangerType::PotentiallyUnwanted => "PUA",
+        DangerType::AllowlistedByPolicy => "Allowlisted",
+        DangerType::Unknown => "Unknown",
+    }
+}
+
+fn is_danger_high(d: &DangerType) -> bool {
+    matches!(
+        d,
+        DangerType::DangerousUrl | DangerType::DangerousContent | DangerType::DangerousHost
+    )
+}
+
+fn danger_role(d: &DangerType, pal: &Palette) -> RoleColors {
+    match d {
+        DangerType::NotDangerous | DangerType::AllowlistedByPolicy => pal.success,
+        DangerType::UncommonUrl | DangerType::PotentiallyUnwanted | DangerType::Unknown => pal.warning,
+        DangerType::DangerousUrl | DangerType::DangerousContent | DangerType::DangerousHost => pal.danger,
+    }
 }
