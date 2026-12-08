@@ -207,6 +207,11 @@ mono 使用清单：表格中时间戳、端点、PID、路径、哈希、命令
 
 - 见 §4.2 居中规则（item_spacing 在 widget 之后插入，官方 style.rs 注释）。
 
+**⑧ 表格右键未选行打开详情时右键菜单瞬关**
+
+- 双重根因：① `egui 0.36` 的 `CentralPanel::show` 改走 `ui.new_child(UiBuilder::new())`（无盐 `auto_id`），前方动态增删详情 `Panel` 会致 `CentralPanel` 子树 ID 漂移；② `egui_extras 0.36` 的 `TableRow::response().id` 尾部 auto-id 在选中态切换时会跳变，默认锚定 `rresp.id` 的 `Popup::context_menu` 下一帧判定宿主消失而关闭。
+- **修复**：`app.rs` 用 `ui.scope_builder(UiBuilder::new().id_salt("central_panel_root"), ..)` 隔离 `CentralPanel`；`design/table.rs` 显式用 `Popup::context_menu(&rresp).id(table_id.with(("row_ctx_menu", index)))` 固定菜单 ID + `ScrollArea::horizontal().id_salt((self.id, "hscroll"))`。
+
 ## 5. 图表与数据画法（统计条/趋势适用）
 
 - **一图一问**：一张图只回答一个问题；图表配色与状态语义色是两套，同图不混用。
@@ -233,4 +238,4 @@ mono 使用清单：表格中时间戳、端点、PID、路径、哈希、命令
 | 2026-08-23 | P3 裁决定稿①：行选中底色采用 **selected.bg 15%**（alpha 38；12% 在深色表面偏淡），P5 页面迁移落地时目检 | ✅ 定稿 |
 | 2026-08-23 | P3 裁决定稿②：`hover` 与 `bg-elev-2` 并存收窄——`hover` 仅用于悬停/按下交互态，`bg-elev-2` 仅用于静态次级表面；tokens.css 后续增补 `--hover` 后主项目 tokens.rs 转正 | ✅ 定稿 |
 | 2026-08-23 | P3 裁决定稿③：accent_hover/danger_hover 派生规则 = 按主题方向线性混合 18%（浅色调暗、深色调亮，design/tokens.rs `hover_shift`）；tokens.css 增补 `--accent-hover/--danger-hover` 后转正 | ✅ 定稿 |
-| — | role 枚举映射全表（Sysmon 22 类事件/告警/网络状态） | 待 P5 审计 |
+| 2026-12-08 | P6-2 Sysmon 22 类事件 role 映射全表定稿（对齐 React `types.ts` / `cd6d3ec`）：`critical`=`ProcessTampering`；`danger`=`DriverLoad`/`CreateRemoteThread`/`RawAccessRead`/`WmiEvent`/`FileDelete`/`FileDeleteDetected`；`warning`=`FileCreateTime`/`ImageLoad`/`ProcessAccess`/`FileCreate`/`RegistryEvent`/`FileCreateStreamHash`；`success`=`NetworkConnect`；`info`=`ProcessCreate`/`PipeEvent`/`Dns`/`DnsClient`/`ClipboardChange`/`TlsSni`/`DnsPcap`；`neutral`=`ProcessTerminate`/`Unknown` | ✅ 定稿 |

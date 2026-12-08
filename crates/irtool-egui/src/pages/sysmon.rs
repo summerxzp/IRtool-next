@@ -1,21 +1,38 @@
+//! 日志采集页（Sysmon / DNS Client / PCAP）—— P6-2 范式页迁移。
+//!
+//! 严格遵循 P5（`network.rs`）定稿范式：
+//! - 数据层：`pub events: VecDeque<SysmonEvent>`（供 `process.rs` 关联读取）与
+//!   `rows: VecDeque<EventRow>` 1:1 平行维护，上限 `MAX_EVENTS = 10000` 超限弹头；
+//!   所有显示串（时间/类型/目的地址/路径/检索串）在入队时预格式化一次。
+//! - 视图层：`view: Vec<u32>` 缓存过滤 + 排序后的下标，`view_dirty` 时才重建；
+//!   行渲染闭包 `paint_row` 零分配（禁止 `format!`/`clone`/`to_string`）。
+//! - 表格：`design::table::TableShell`（列宽/排序/密度持久化到 `ui-state.json`，
+//!   schema key = `"log-collector"`，对齐 React `EventTable.tsx`）。
+//! - 视觉与交互：全量 `design::tokens` + `design::fonts` + `design::widgets` + `rust_i18n::t!`，
+//!   语义角色按 React `types.ts`（`cd6d3ec`：DNS 请求类蓝 / 网络连接类绿 / 高危红 / 篡改极危）。
+
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use eframe::egui;
-use egui_extras::{Column, TableBuilder};
 use irtool_service::context::AppContext;
 use irtool_service::services::monitor::MonitorService;
 use irtool_service::services::pcap::PcapService;
 use irtool_service::services::process::ProcessService;
 use irtool_service::services::sysmon::SysmonService;
-use irtool_service::types::PcapConfig;
 use irtool_service::types::{
-    EventConfigEntry, PcapEvent, PcapEventKind, ProcessChain, SysmonEvent, SysmonEventType, SysmonStatus,
+    EventConfigEntry, PcapConfig, PcapEvent, PcapEventKind, ProcessChain, SysmonEvent, SysmonEventType, SysmonStatus,
 };
+use rust_i18n::t;
 
+use crate::design::icon::{self, Icon};
+use crate::design::table::{self, RowCtx, TableColumn, TableDensity, TableShell};
+use crate::design::tokens::{Palette, RoleColors};
+use crate::design::{fonts, theme as dtheme, widgets};
+use crate::pages::network::DetailDock;
 use crate::theme;
-use crate::widgets::badge::{self, BadgeVariant};
-use crate::widgets::detail_row::detail_row;
+use crate::widgets::banner;
 
 // ── Async → UI refresh payload ────────────────────────────
 
@@ -26,112 +43,277 @@ pub struct SysmonRefresh {
     pub log_max_size: Option<u64>,
     pub events: Option<Vec<SysmonEvent>>,
     pub chain: Option<ProcessChain>,
+    pub error: Option<String>,
 }
 
 const MAX_EVENTS: usize = 10000;
 // Synthetic record_id base for pcap-derived events (avoids collision with real sysmon record ids).
-// pcap_seq 在应用生命周期内不会接近 u64::MAX，无需担心溢出。
-// 即使每秒处理 100 万事件，也需要约 584 年才能溢出。
 const PCAP_ID_BASE: u64 = 1_000_000_000;
+
+// ── 预格式化行缓存（热路径零分配）───────────────────────────
+
+/// 与 `events` 一一对应的轻量派生记录，入队时一次性格式化所有列文本。
+struct EventRow {
+    record_id: Option<u64>,
+    timestamp_epoch: f64,
+    event_type: SysmonEventType,
+    is_external: bool,
+    is_suspicious: bool,
+
+    // 预格式化列串（行闭包只借用 &str）
+    d_time: String,
+    d_type_label: &'static str,
+    d_dest: String,
+    d_path: String,
+    search_blob: String,
+}
+
+impl EventRow {
+    fn from_event(e: &SysmonEvent) -> Self {
+        let d_time = fmt_event_time(e);
+        let d_type_label = e.event_type.label();
+        let d_dest = destination_for(e);
+        let d_path = path_for(e);
+        let search_blob = format!(
+            "{} {} {} {} {}:{} {}:{} {} {} {} {}",
+            e.process_name,
+            e.process_path,
+            e.user,
+            e.query_name,
+            e.destination_ip,
+            e.destination_port,
+            e.source_ip,
+            e.source_port,
+            e.target_filename,
+            e.source_process_name,
+            e.target_process_name,
+            d_type_label,
+        )
+        .to_lowercase();
+
+        Self {
+            record_id: e.record_id,
+            timestamp_epoch: e.timestamp_epoch,
+            event_type: e.event_type.clone(),
+            is_external: e.is_external,
+            is_suspicious: e.is_suspicious,
+            d_time,
+            d_type_label,
+            d_dest,
+            d_path,
+            search_blob,
+        }
+    }
+}
+
+/// 选中行身份键（对齐 React `getRowId = ${record_id}-${timestamp}`）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct EventKey {
+    record_id: Option<u64>,
+    timestamp_ms: i64,
+}
+
+impl EventKey {
+    fn of_row(r: &EventRow) -> Self {
+        Self {
+            record_id: r.record_id,
+            timestamp_ms: (r.timestamp_epoch * 1000.0).round() as i64,
+        }
+    }
+
+    fn matches(&self, r: &EventRow) -> bool {
+        self.record_id == r.record_id && self.timestamp_ms == (r.timestamp_epoch * 1000.0).round() as i64
+    }
+}
+
+// ── 表格列定义（对齐 React EventTable.tsx）────────────────────
+
+fn columns_def() -> Vec<TableColumn> {
+    vec![
+        TableColumn {
+            id: "timestamp",
+            title_key: "log-collector.table.time",
+            width: 150.0,
+            min_width: 110.0,
+            max_width: 240.0,
+        },
+        TableColumn {
+            id: "event_type",
+            title_key: "log-collector.table.type",
+            width: 148.0,
+            min_width: 96.0,
+            max_width: 240.0,
+        },
+        TableColumn {
+            id: "destination",
+            title_key: "log-collector.table.destination",
+            width: 240.0,
+            min_width: 120.0,
+            max_width: 520.0,
+        },
+        TableColumn {
+            id: "path",
+            title_key: "log-collector.table.path",
+            width: 360.0,
+            min_width: 120.0,
+            max_width: 720.0,
+        },
+    ]
+}
+
+// ── 右键菜单动作（闭包内收集，show 后执行）──────────────────
+
+#[derive(Clone, Copy)]
+enum MenuAction {
+    None,
+    CopyDest,
+    CopyRow,
+}
 
 // ── SysmonPageState ───────────────────────────────────────
 
 pub struct SysmonPageState {
-    // Data
+    /// 原始事件环形缓冲（`pub` 供 `process.rs` 跨页关联读取，与 `rows` 1:1 同步）。
     pub events: VecDeque<SysmonEvent>,
+    rows: VecDeque<EventRow>,
+    view: Vec<u32>,
+    view_dirty: bool,
+
+    // 表格壳与详情停靠
+    shell: TableShell,
+    pub detail_dock: DetailDock,
+    pub detail_visible: bool,
+    selected: Option<EventKey>,
+    sel_store_idx: Option<u32>,
+
+    // 采集与 Sysmon 状态
     pub collecting: bool,
     pub start_time: Option<Instant>,
     pub sysmon_status: Option<SysmonStatus>,
     pub event_configs: Vec<EventConfigEntry>,
     pub enabled_event_keys: Vec<String>,
+    pub log_max_size_mb: u64,
+    pub last_error: Option<String>,
+
+    // 过滤状态
     pub search: String,
     pub event_type_filter: HashSet<SysmonEventType>,
-    pub event_type_dropdown_open: bool,
     pub external_only: bool,
-    pub selected_event: Option<SysmonEvent>,
-    pub detail_visible: bool,
-    pub last_error: Option<String>,
-    pub log_max_size_mb: u64,
-    pub process_chain: Option<ProcessChain>,
+    /// 工具栏互斥下拉槽（预留给后续多下拉扩展）。
+    open_menu: Option<u8>,
 
-    // Helpers
-    selected_record_id: Option<u64>,
+    // 详情进程链
+    pub process_chain: Option<ProcessChain>,
+    chain_pid: Option<u32>,
+    selected_chain_node: Option<usize>,
+
+    // 弹窗状态
     config_dialog_open: bool,
     clear_confirm_open: bool,
     uninstall_confirm_open: bool,
     install_confirm_open: bool,
-    /// 标记安装确认来自"开始采集"按钮，安装完成后自动开始采集
+    /// 标记安装确认来自"开始采集"按钮，安装完成后自动开始采集。
     pending_start_collect: bool,
     pcap_seq: u64,
-    chain_pid: Option<u32>,
     pub refresh_tx: Option<std::sync::mpsc::Sender<SysmonRefresh>>,
-    cached_filtered: Vec<SysmonEvent>,
-    cache_dirty: bool,
 }
 
 impl Default for SysmonPageState {
     fn default() -> Self {
+        let mut shell = TableShell::new_with_schema("log-collector", 1, columns_def());
+        // 默认按时间降序：最新事件在顶部
+        shell.sort = Some(("timestamp", false));
         Self {
             events: VecDeque::new(),
+            rows: VecDeque::new(),
+            view: Vec::new(),
+            view_dirty: true,
+            shell,
+            detail_dock: DetailDock::Right,
+            detail_visible: false,
+            selected: None,
+            sel_store_idx: None,
             collecting: false,
             start_time: None,
             sysmon_status: None,
             event_configs: Vec::new(),
             enabled_event_keys: Vec::new(),
+            log_max_size_mb: 0,
+            last_error: None,
             search: String::new(),
             event_type_filter: HashSet::new(),
-            event_type_dropdown_open: false,
             external_only: false,
-            selected_event: None,
-            detail_visible: false,
-            last_error: None,
-            log_max_size_mb: 0,
+            open_menu: None,
             process_chain: None,
-            selected_record_id: None,
+            chain_pid: None,
+            selected_chain_node: None,
             config_dialog_open: false,
             clear_confirm_open: false,
             uninstall_confirm_open: false,
             install_confirm_open: false,
             pending_start_collect: false,
             pcap_seq: 0,
-            chain_pid: None,
             refresh_tx: None,
-            cached_filtered: Vec::new(),
-            cache_dirty: true,
         }
     }
 }
 
 impl SysmonPageState {
-    // ── Event handling ─────────────────────────────────────
+    // ── 表格持久化（转发 TableShell，app.rs 启停调用）─────────
+
+    pub fn load_table_state(&mut self, config_dir: &std::path::Path) {
+        self.shell.load_table_state(config_dir);
+    }
+
+    pub fn save_table_state(&self, config_dir: &std::path::Path) {
+        self.shell.save_table_state(config_dir);
+    }
+
+    // ── 数据接入（EventBus → store，只改数据不碰 UI）────────────
 
     pub fn handle_sysmon_event(&mut self, event: SysmonEvent) {
+        let row = EventRow::from_event(&event);
         self.events.push_back(event);
+        self.rows.push_back(row);
         self.trim_events();
-        self.mark_cache_dirty();
+        self.view_dirty = true;
     }
 
     pub fn handle_pcap_event(&mut self, event: PcapEvent) {
         let id = PCAP_ID_BASE + self.pcap_seq;
         self.pcap_seq += 1;
-        self.events.push_back(pcap_to_sysmon_event(event, id));
-        self.trim_events();
-        self.mark_cache_dirty();
+        self.handle_sysmon_event(pcap_to_sysmon_event(event, id));
+    }
+
+    /// 批量替换事件（如「加载历史」或集成测试喂数）。
+    pub fn replace_events(&mut self, mut events: Vec<SysmonEvent>) {
+        if events.len() > MAX_EVENTS {
+            let drain_n = events.len() - MAX_EVENTS;
+            events.drain(..drain_n);
+        }
+        self.rows = events.iter().map(EventRow::from_event).collect();
+        self.events = events.into();
+        self.sel_store_idx = None;
+        self.view_dirty = true;
     }
 
     fn trim_events(&mut self) {
+        let mut popped = false;
         while self.events.len() > MAX_EVENTS {
             self.events.pop_front();
+            self.rows.pop_front();
+            popped = true;
+        }
+        if popped {
+            self.sel_store_idx = None;
         }
     }
 
-    /// Mark the filtered cache as dirty. Called externally when data changes.
-    pub fn mark_cache_dirty(&mut self) {
-        self.cache_dirty = true;
-    }
-
-    /// Apply an async refresh payload (status / configs / log size / events / chain).
+    /// Apply an async refresh payload (status / configs / log size / events / chain / error).
     pub fn apply_refresh(&mut self, r: SysmonRefresh) {
+        if let Some(err) = r.error {
+            self.last_error = Some(err);
+        }
         if let Some(s) = r.status {
             self.sysmon_status = Some(s);
         }
@@ -145,22 +327,20 @@ impl SysmonPageState {
             self.log_max_size_mb = s;
         }
         if let Some(e) = r.events {
-            self.events = e.into();
-            self.cache_dirty = true;
+            self.replace_events(e);
         }
         if let Some(c) = r.chain {
             self.process_chain = Some(c);
+            self.selected_chain_node = None;
         }
     }
 
     /// Kick off async fetches for sysmon status, default event configs, and log max size.
     pub fn refresh_status(&mut self, ctx: &AppContext, rt: &tokio::runtime::Handle) {
-        // Sync the collecting flag from the live polling state (cheap atomic read).
         self.collecting = SysmonService { ctx }.is_subscribing();
 
-        let tx = match self.refresh_tx.clone() {
-            Some(t) => t,
-            None => return,
+        let Some(tx) = self.refresh_tx.clone() else {
+            return;
         };
 
         let ctx1 = ctx.clone();
@@ -192,7 +372,7 @@ impl SysmonPageState {
         });
 
         let ctx3 = ctx.clone();
-        let tx3 = tx.clone();
+        let tx3 = tx;
         rt.spawn(async move {
             let svc = SysmonService { ctx: &ctx3 };
             match svc.get_log_max_size().await {
@@ -207,23 +387,122 @@ impl SysmonPageState {
         });
     }
 
-    // ── Rendering ──────────────────────────────────────────
+    // ── 视图索引缓存（view_dirty 时重建：过滤 + 排序）────────────
 
-    pub fn render(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
-        self.render_toolbar(ui, ctx, rt);
-        ui.separator();
+    fn rebuild_view(&mut self) {
+        if !self.view_dirty {
+            return;
+        }
+        let q = self.search.trim().to_lowercase();
+        let ext_only = self.external_only;
 
-        // Error banner
-        if let Some(ref err) = self.last_error {
-            let err = err.clone();
-            if crate::widgets::banner::error_banner(ui, &err) {
-                self.last_error = None;
+        self.view.clear();
+        for (i, r) in self.rows.iter().enumerate() {
+            if !self.event_type_filter.is_empty() && !self.event_type_filter.contains(&r.event_type) {
+                continue;
             }
-            ui.add_space(4.0);
+            if ext_only && !r.is_external {
+                continue;
+            }
+            if !q.is_empty() && !r.search_blob.contains(&q) {
+                continue;
+            }
+            self.view.push(i as u32);
         }
 
-        self.render_table(ui);
+        if let Some((col, asc)) = self.shell.sort {
+            let rows = &self.rows;
+            self.view.sort_by(|&a, &b| {
+                let ra = &rows[a as usize];
+                let rb = &rows[b as usize];
+                let ord = match col {
+                    "timestamp" => ra
+                        .timestamp_epoch
+                        .partial_cmp(&rb.timestamp_epoch)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                    "event_type" => ra.d_type_label.cmp(rb.d_type_label),
+                    "destination" => ra.d_dest.cmp(&rb.d_dest),
+                    "path" => ra.d_path.cmp(&rb.d_path),
+                    _ => std::cmp::Ordering::Equal,
+                };
+                if asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
+            });
+        }
 
+        // 同步选中行的 view 下标与 store 缓存下标
+        self.sel_store_idx = None;
+        self.shell.selected = self.selected.as_ref().and_then(|key| {
+            self.view.iter().position(|&si| {
+                let matched = key.matches(&self.rows[si as usize]);
+                if matched {
+                    self.sel_store_idx = Some(si);
+                }
+                matched
+            })
+        });
+        if self.sel_store_idx.is_none() {
+            if let Some(ref key) = self.selected {
+                self.sel_store_idx = self.rows.iter().position(|r| key.matches(r)).map(|i| i as u32);
+            }
+        }
+
+        self.view_dirty = false;
+    }
+
+    // ── 渲染入口 ──────────────────────────────────────────────
+
+    pub fn render(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        let pal = dtheme::palette();
+
+        // 若安装 Sysmon 后已就绪且曾挂起自动采集，立刻启动采集
+        if self.pending_start_collect && self.sysmon_status.as_ref().is_some_and(|s| s.installed) {
+            self.pending_start_collect = false;
+            self.start_collecting(ctx, rt);
+        }
+
+        // 1. 顶部 Sysmon 状态横幅（对齐 React SysmonStatusBanner.tsx）
+        self.render_status_banner(ui, &pal);
+
+        // 2. 工具栏（demo 胶囊组件语言，elev-1 底 + 底缘 1px border）
+        egui::Frame::new()
+            .fill(pal.bg_elev1)
+            .inner_margin(egui::Margin::symmetric(14, 7))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                self.render_toolbar(ui, ctx, rt, &pal);
+            });
+        widgets::separator(ui, pal.border);
+
+        // 3. 错误横幅
+        if let Some(err) = self.last_error.clone() {
+            if banner::error_banner(ui, &err) {
+                self.last_error = None;
+            }
+        }
+
+        // 4. 视图索引更新 + 表格 / 空态
+        self.rebuild_view();
+        if self.events.is_empty() {
+            let title = t!("log-collector.table.no-events");
+            let hint = format!(
+                "{} / {}",
+                t!("log-collector.toolbar.start"),
+                t!("log-collector.toolbar.load-history")
+            );
+            widgets::empty_state(ui, &pal, "◉", title.as_ref(), &hint);
+        } else if self.view.is_empty() {
+            let title = t!("log-collector.table.no-events");
+            let hint = t!("log-collector.toolbar.search-placeholder");
+            widgets::empty_state(ui, &pal, "⌕", title.as_ref(), hint.as_ref());
+        } else {
+            self.render_table(ui, ctx);
+        }
+
+        // 5. 弹窗
         if self.config_dialog_open {
             self.render_config_dialog(ui, ctx, rt);
         }
@@ -238,354 +517,556 @@ impl SysmonPageState {
         }
     }
 
-    // ── Toolbar ────────────────────────────────────────────
+    // ── Sysmon 状态横幅 ────────────────────────────────────────
 
-    fn render_toolbar(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
-        ui.horizontal(|ui| {
-            // Start / Stop collect
-            if self.collecting {
-                if ui.button("■ 停止采集").clicked() {
-                    self.collecting = false;
-                    self.start_time = None;
-                    let ctx_clone = ctx.clone();
-                    rt.spawn(async move {
-                        if let Err(e) = (SysmonService { ctx: &ctx_clone }).stop_subscription().await {
-                            tracing::error!("stop subscription: {}", e);
-                        }
-                        // 停止 pcap
-                        let pcap_svc = PcapService { ctx: &ctx_clone };
-                        if let Err(e) = pcap_svc.stop().await {
-                            tracing::warn!("pcap stop failed: {}", e);
-                        }
-                    });
-                }
-            } else if ui.button("▶ 开始采集").clicked() {
-                let installed = self.sysmon_status.as_ref().is_some_and(|s| s.installed);
-                if !installed {
-                    // Sysmon 未安装，弹窗确认是否安装后开始采集
-                    self.install_confirm_open = true;
-                    self.pending_start_collect = true;
-                } else {
-                    let ids = self.enabled_event_ids();
-                    let ctx_clone = ctx.clone();
-                    self.collecting = true;
-                    self.start_time = Some(Instant::now());
-                    self.last_error = None;
-                    rt.spawn(async move {
-                        if let Err(e) = (SysmonService { ctx: &ctx_clone })
-                            .start_subscription(ids, Some(500))
-                            .await
-                        {
-                            tracing::error!("start subscription: {}", e);
-                        }
-                        // 启动 pcap（根据 monitor 配置）
-                        // 参考 ui/src/features/log-collector/hooks.ts 的逻辑
-                        let monitor_svc = MonitorService { ctx: &ctx_clone };
-                        if let Ok(config) = monitor_svc.get_config().await {
-                            if config.enable_sni || config.enable_dns_pcap {
-                                let pcap_svc = PcapService { ctx: &ctx_clone };
-                                let pcap_config = PcapConfig {
-                                    enable_sni: config.enable_sni,
-                                    enable_dns_pcap: config.enable_dns_pcap,
-                                    adapter_ip: config.adapter_ip.clone(),
-                                    max_duration_secs: config.max_duration_secs,
-                                };
-                                if let Err(e) = pcap_svc.start(pcap_config).await {
-                                    tracing::warn!("pcap start failed: {}", e);
-                                }
-                            }
-                        }
-                    });
-                }
+    fn render_status_banner(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let Some(status) = self.sysmon_status.clone() else {
+            return;
+        };
+
+        let (role, title, desc, show_install) = if !status.installed {
+            (
+                pal.danger,
+                t!("log-collector.banner.not-installed").to_string(),
+                t!("log-collector.banner.not-installed-desc").to_string(),
+                true,
+            )
+        } else if !status.running {
+            (
+                pal.warning,
+                t!("log-collector.banner.not-running").to_string(),
+                t!("log-collector.banner.not-running-desc").to_string(),
+                false,
+            )
+        } else {
+            let mut extra = String::new();
+            if let Some(svc) = status.service_name.as_deref().filter(|s| !s.is_empty()) {
+                extra.push_str("· ");
+                extra.push_str(svc);
             }
+            if status.started_by_irtool {
+                if !extra.is_empty() {
+                    extra.push(' ');
+                }
+                extra.push_str("· ");
+                extra.push_str(t!("log-collector.banner.managed-by-irtool").as_ref());
+            }
+            (
+                pal.success,
+                t!("log-collector.banner.running").to_string(),
+                extra,
+                false,
+            )
+        };
 
-            // Load history
-            if ui.button("加载历史").clicked() {
-                let ids = self.enabled_event_ids();
-                let ctx_clone = ctx.clone();
-                let tx = self.refresh_tx.clone();
-                rt.spawn(async move {
-                    let svc = SysmonService { ctx: &ctx_clone };
-                    match svc.get_existing_events(1000, ids).await {
-                        Ok(events) => {
-                            if let Some(tx) = tx {
-                                let _ = tx.send(SysmonRefresh {
-                                    events: Some(events),
-                                    ..Default::default()
-                                });
+        egui::Frame::new()
+            .fill(role.bg)
+            .inner_margin(egui::Margin::symmetric(14, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    icon::draw(ui, Icon::Shield, icon_rect.center(), 14.0, role.fg);
+
+                    ui.label(egui::RichText::new(title).font(fonts::table()).strong().color(role.fg));
+                    if !desc.is_empty() {
+                        ui.label(egui::RichText::new(desc).font(fonts::caption()).color(pal.fg_secondary));
+                    }
+
+                    if show_install {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let lbl = t!("log-collector.banner.install");
+                            if widgets::flat_button(
+                                ui,
+                                None,
+                                lbl.as_ref(),
+                                pal.bg_elev1,
+                                pal.hover,
+                                pal.danger.fg,
+                                Some(pal.danger.border),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.install_confirm_open = true;
+                                self.pending_start_collect = false;
                             }
-                        }
-                        Err(e) => tracing::error!("get existing events: {}", e),
+                        });
                     }
                 });
-            }
+            });
+        widgets::separator(ui, role.border);
+    }
 
-            ui.separator();
+    // ── 工具栏 ─────────────────────────────────────────────────
 
-            // Event type multi-select dropdown (Button + Area popup, see DESIGN.md 4.5)
-            let types = self.collect_event_types();
-            let type_label = if self.event_type_filter.is_empty() {
-                "全部类型".to_string()
+    fn render_toolbar(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle, pal: &Palette) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            // 1. 启动/停止采集（主色胶囊：停止=绿底，采集中=红底）
+            if self.collecting {
+                let stop_lbl = t!("log-collector.toolbar.stop");
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Square),
+                    stop_lbl.as_ref(),
+                    pal.danger.fg,
+                    pal.danger_hover(),
+                    pal.on_accent,
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    self.stop_collecting(ctx, rt);
+                }
             } else {
-                format!("类型 ({})", self.event_type_filter.len())
-            };
-            let type_btn = ui.add(egui::Button::new(
-                egui::RichText::new(&type_label).color(theme::fg_primary()),
-            ));
-            if type_btn.clicked() {
-                self.event_type_dropdown_open = !self.event_type_dropdown_open;
-            }
-            let btn_rect = type_btn.rect;
-
-            if self.event_type_dropdown_open {
-                let popup_id = egui::Id::new("sysmon_type_popup");
-                let popup_pos = egui::pos2(btn_rect.left(), btn_rect.bottom() + 2.0);
-
-                let response = egui::Area::new(popup_id)
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(popup_pos)
-                    .constrain(true)
-                    .show(ui.ctx(), |ui| {
-                        egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.set_min_width(btn_rect.width().max(150.0));
-                            ui.set_max_height(280.0);
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("全选").clicked() {
-                                        for t in &types {
-                                            self.event_type_filter.insert(t.clone());
-                                        }
-                                        self.cache_dirty = true;
-                                    }
-                                    if ui.small_button("取消全选").clicked() {
-                                        self.event_type_filter.clear();
-                                        self.cache_dirty = true;
-                                    }
-                                });
-                                ui.separator();
-                                for t in &types {
-                                    let mut checked = self.event_type_filter.contains(t);
-                                    let resp = ui.checkbox(&mut checked, t.label());
-                                    if resp.changed() {
-                                        if checked {
-                                            self.event_type_filter.insert(t.clone());
-                                        } else {
-                                            self.event_type_filter.remove(t);
-                                        }
-                                        self.cache_dirty = true;
-                                    }
-                                }
-                            });
-                        })
-                    });
-
-                if ui.input(|i| i.pointer.any_click()) && !response.response.hovered() && !type_btn.hovered() {
-                    self.event_type_dropdown_open = false;
+                let start_lbl = t!("log-collector.toolbar.start");
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Play),
+                    start_lbl.as_ref(),
+                    pal.success.fg,
+                    pal.success.fg.gamma_multiply(0.88),
+                    pal.on_accent,
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    let installed = self.sysmon_status.as_ref().is_some_and(|s| s.installed);
+                    if !installed {
+                        self.install_confirm_open = true;
+                        self.pending_start_collect = true;
+                    } else {
+                        self.start_collecting(ctx, rt);
+                    }
                 }
             }
 
-            ui.separator();
-
-            // External only
-            let prev_ext = self.external_only;
-            ui.checkbox(&mut self.external_only, "仅外部流量");
-            if prev_ext != self.external_only {
-                self.cache_dirty = true;
+            // 2. 加载历史
+            let hist_lbl = t!("log-collector.toolbar.load-history");
+            if widgets::flat_button(
+                ui,
+                Some(Icon::Refresh),
+                hist_lbl.as_ref(),
+                pal.bg_elev1,
+                pal.hover,
+                pal.fg_primary,
+                Some(pal.border),
+                true,
+            )
+            .clicked()
+            {
+                self.load_history(ctx, rt);
             }
 
-            ui.separator();
+            // 3. 事件类型多选下拉（自绘 30px 胶囊 + 互斥 open_menu 槽 0）
+            self.render_type_dropdown(ui, pal);
 
-            // Search box
-            ui.label(egui::RichText::new("搜索:").size(14.0));
+            // 4. 仅外连 toggle 胶囊
+            {
+                let ext_lbl = t!("log-collector.toolbar.external-only");
+                let (rest, fg) = if self.external_only {
+                    (pal.selected.bg, pal.accent)
+                } else {
+                    (pal.bg_elev1, pal.fg_primary)
+                };
+                if widgets::flat_button(ui, None, ext_lbl.as_ref(), rest, pal.hover, fg, Some(pal.border), true)
+                    .clicked()
+                {
+                    self.external_only = !self.external_only;
+                    self.view_dirty = true;
+                }
+            }
+
+            // 5. 弹性搜索框（对齐 network.rs）
+            {
+                let v = &mut ui.style_mut().visuals;
+                v.extreme_bg_color = pal.bg_elev1;
+                v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, pal.border);
+                v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, pal.border_strong);
+                v.widgets.active.bg_stroke = egui::Stroke::new(1.0, pal.accent);
+            }
+            let placeholder = t!("log-collector.toolbar.search-placeholder");
+            let installed = self.sysmon_status.as_ref().is_some_and(|s| s.installed);
+            let right_reserve = if installed { 410.0 } else { 330.0 };
+            let search_w = (ui.available_width() - right_reserve).clamp(96.0, 260.0);
             let search_resp = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
-                    .desired_width(180.0)
-                    .hint_text("进程 / IP / 域名 / 路径"),
+                    .desired_width(search_w)
+                    .hint_text(placeholder.as_ref()),
             );
             if search_resp.changed() {
-                self.cache_dirty = true;
+                self.view_dirty = true;
             }
-            if !self.search.is_empty() && ui.small_button("×").clicked() {
+            if !self.search.is_empty()
+                && widgets::icon_button(ui, Icon::X, t!("log-collector.toolbar.clear").as_ref(), false, pal).clicked()
+            {
                 self.search.clear();
-                self.cache_dirty = true;
+                self.view_dirty = true;
             }
 
-            ui.separator();
+            widgets::vsep(ui, pal);
 
-            // Config
-            if ui.button("配置").clicked() {
+            // 6. 配置
+            let cfg_lbl = t!("log-collector.toolbar.config");
+            if widgets::flat_button(
+                ui,
+                Some(Icon::Settings),
+                cfg_lbl.as_ref(),
+                pal.bg_elev1,
+                pal.hover,
+                pal.fg_primary,
+                Some(pal.border),
+                true,
+            )
+            .clicked()
+            {
                 self.config_dialog_open = true;
             }
 
-            // Install / Uninstall
+            // 7. 卸载（已安装时显示，对齐 React LogCollectorToolbar.tsx）
             let installed = self.sysmon_status.as_ref().is_some_and(|s| s.installed);
             if installed {
-                if ui
-                    .add(egui::Button::new(
-                        egui::RichText::new("卸载").color(theme::semantic_danger()),
-                    ))
-                    .clicked()
+                let uninst_lbl = t!("log-collector.toolbar.uninstall");
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::X),
+                    uninst_lbl.as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.danger.fg,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
                 {
                     self.uninstall_confirm_open = true;
                 }
-            } else if ui.button("安装 Sysmon").clicked() {
-                self.install_confirm_open = true;
-                self.pending_start_collect = false;
             }
 
-            // Export
-            if ui
-                .add_enabled(!self.events.is_empty(), egui::Button::new("导出"))
-                .clicked()
+            // 8. 导出 CSV
+            let exp_lbl = t!("log-collector.toolbar.export");
+            if widgets::flat_button(
+                ui,
+                Some(Icon::Download),
+                exp_lbl.as_ref(),
+                pal.bg_elev1,
+                pal.hover,
+                pal.fg_primary,
+                Some(pal.border),
+                !self.events.is_empty(),
+            )
+            .clicked()
             {
                 self.export_csv(ctx, rt);
             }
 
-            // Clear
-            if ui.button("清除").clicked() {
+            // 9. 清空
+            let clr_lbl = t!("log-collector.toolbar.clear");
+            if widgets::flat_button(
+                ui,
+                Some(Icon::Trash),
+                clr_lbl.as_ref(),
+                pal.bg_elev1,
+                pal.hover,
+                pal.fg_primary,
+                Some(pal.border),
+                !self.events.is_empty(),
+            )
+            .clicked()
+            {
                 self.clear_confirm_open = true;
             }
+
+            widgets::vsep(ui, pal);
+
+            // 10. 密度切换（紧凑/标准，与 network.rs 一致并持久化）
+            let density_label = t!(self.shell.density.title_key());
+            let density_tip = t!("design.table.density");
+            let density_resp = widgets::flat_button(
+                ui,
+                None,
+                density_label.as_ref(),
+                pal.bg_elev1,
+                pal.hover,
+                pal.fg_primary,
+                Some(pal.border),
+                true,
+            );
+            if density_resp.clicked() {
+                self.shell.density = match self.shell.density {
+                    TableDensity::Compact => TableDensity::Standard,
+                    TableDensity::Standard => TableDensity::Compact,
+                };
+                self.shell.save_table_state(&ctx.app_dirs.config_dir());
+            }
+            density_resp.on_hover_text(density_tip.as_ref());
         });
     }
 
-    // ── Table ──────────────────────────────────────────────
+    fn render_type_dropdown(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        const SLOT: u8 = 0;
+        let types = self.collect_event_types();
+        let label = if self.event_type_filter.is_empty() {
+            t!("log-collector.toolbar.all-events").to_string()
+        } else {
+            format!(
+                "{} ({})",
+                t!("log-collector.toolbar.event-type-label"),
+                self.event_type_filter.len()
+            )
+        };
 
-    fn render_table(&mut self, ui: &mut egui::Ui) {
-        let sel_rid = self.selected_record_id;
-        let items = self.get_filtered_sorted();
+        let is_open = self.open_menu == Some(SLOT);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.clone(), fonts::table(), pal.fg_primary);
+        let width = (galley.size().x + 36.0).max(104.0);
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
 
-        if items.is_empty() {
-            ui.add_space(80.0);
-            ui.vertical_centered(|ui| {
-                if self.events.is_empty() {
-                    ui.label(egui::RichText::new("点击「开始采集」或「加载历史」获取事件").color(theme::fg_secondary()));
-                } else {
-                    ui.label(egui::RichText::new("没有匹配当前过滤条件的事件").color(theme::fg_tertiary()));
-                }
-            });
-            return;
+        let p = ui.painter();
+        p.rect_filled(rect, egui::CornerRadius::same(6), pal.bg_elev1);
+        let bc = if resp.hovered() || is_open {
+            pal.border_strong
+        } else {
+            pal.border
+        };
+        p.rect_stroke(
+            rect,
+            egui::CornerRadius::same(6),
+            egui::Stroke::new(1.0, bc),
+            egui::StrokeKind::Inside,
+        );
+        p.galley(
+            egui::Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            pal.fg_primary,
+        );
+        icon::draw(
+            ui,
+            Icon::ChevronDown,
+            egui::Pos2::new(rect.right() - 16.5, rect.center().y),
+            13.0,
+            if resp.hovered() {
+                pal.fg_primary
+            } else {
+                pal.fg_tertiary
+            },
+        );
+        // 稳定无障碍 label（不随计数拼接漂移，kittest 可按固定 label 寻址）
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                t!("log-collector.toolbar.event-type-label").as_ref(),
+            )
+        });
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+        let clicked = resp.clicked();
+        if clicked {
+            self.open_menu = if is_open { None } else { Some(SLOT) };
         }
 
-        let mut clicked_rid: Option<u64> = None;
-        let mut clicked_deselect = false;
+        if self.open_menu == Some(SLOT) {
+            let popup_id = egui::Id::new("sysmon_type_popup");
+            let popup_pos = egui::pos2(rect.left(), rect.bottom() + 6.0);
+            let popup = egui::Area::new(popup_id)
+                .order(egui::Order::Foreground)
+                .fixed_pos(popup_pos)
+                .constrain(true)
+                .show(ui.ctx(), |ui| {
+                    widgets::panel_frame(pal, egui::Margin::same(8)).show(ui, |ui| {
+                        ui.set_min_width(width.max(176.0));
+                        ui.set_max_height(280.0);
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .small_button(t!("log-collector.config-dialog.select-all").as_ref())
+                                    .clicked()
+                                {
+                                    for ty in &types {
+                                        self.event_type_filter.insert(ty.clone());
+                                    }
+                                    self.view_dirty = true;
+                                }
+                                if ui
+                                    .small_button(t!("log-collector.config-dialog.deselect-all").as_ref())
+                                    .clicked()
+                                {
+                                    self.event_type_filter.clear();
+                                    self.view_dirty = true;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            widgets::separator(ui, pal.border);
+                            ui.add_space(4.0);
 
-        // TableBuilder built-in scroll (DESIGN.md 4.6 — no outer ScrollArea).
-        let table = TableBuilder::new(ui)
-            .striped(false)
-            .resizable(true)
-            .sense(egui::Sense::click())
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .min_scrolled_height(0.0)
-            .column(Column::initial(144.0).clip(true)) // 时间
-            .column(Column::initial(96.0).clip(true)) // 类型
-            .column(Column::initial(176.0).clip(true).resizable(true)) // 目标
-            .column(Column::initial(300.0).clip(true).resizable(true)); // 路径
-
-        table
-            .header(theme::TABLE_HEADER_HEIGHT, |mut header| {
-                header.col(|ui| {
-                    ui.label(egui::RichText::new("时间").color(theme::fg_secondary()).size(12.0));
-                });
-                header.col(|ui| {
-                    ui.label(egui::RichText::new("类型").color(theme::fg_secondary()).size(12.0));
-                });
-                header.col(|ui| {
-                    ui.label(egui::RichText::new("目标").color(theme::fg_secondary()).size(12.0));
-                });
-                header.col(|ui| {
-                    ui.label(egui::RichText::new("路径").color(theme::fg_secondary()).size(12.0));
-                });
-            })
-            .body(|body| {
-                body.rows(theme::TABLE_ROW_HEIGHT, items.len(), |mut row| {
-                    let e = &items[row.index()];
-                    let is_selected = sel_rid == e.record_id;
-
-                    // 时间
-                    row.col(|ui| {
-                        ui.label(
-                            egui::RichText::new(fmt_event_time(e))
-                                .font(egui::FontId::monospace(11.0))
-                                .color(theme::fg_secondary()),
-                        );
+                            if types.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(t!("log-collector.table.no-events").as_ref())
+                                        .font(fonts::caption())
+                                        .color(pal.fg_tertiary),
+                                );
+                            } else {
+                                for ty in &types {
+                                    let mut checked = self.event_type_filter.contains(ty);
+                                    if ui.checkbox(&mut checked, ty.label()).changed() {
+                                        if checked {
+                                            self.event_type_filter.insert(ty.clone());
+                                        } else {
+                                            self.event_type_filter.remove(ty);
+                                        }
+                                        self.view_dirty = true;
+                                    }
+                                }
+                            }
+                        });
                     });
-                    // 类型
-                    row.col(|ui| {
-                        badge::badge(ui, e.event_type.label(), event_badge_variant(&e.event_type));
-                    });
-                    // 目标
-                    row.col(|ui| {
-                        let dest = destination_for(e);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&dest)
-                                    .font(egui::FontId::monospace(11.0))
-                                    .color(theme::fg_primary()),
-                            )
-                            .truncate(),
-                        );
-                    });
-                    // 路径
-                    row.col(|ui| {
-                        let p = path_for(e);
-                        let resp = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&p)
-                                    .font(egui::FontId::monospace(11.0))
-                                    .color(theme::fg_tertiary()),
-                            )
-                            .truncate(),
-                        );
-                        if !p.is_empty() {
-                            resp.on_hover_text(&p);
-                        }
-                    });
-
-                    if is_selected {
-                        row.set_selected(true);
-                    }
-                    let row_resp = row.response();
-                    if row_resp.clicked() {
-                        if is_selected {
-                            clicked_deselect = true;
-                        } else if let Some(rid) = e.record_id {
-                            clicked_rid = Some(rid);
-                        }
-                    }
                 });
-            });
 
-        if clicked_deselect {
-            self.selected_event = None;
-            self.selected_record_id = None;
-            self.detail_visible = false;
-            self.process_chain = None;
-            self.chain_pid = None;
-        } else if let Some(rid) = clicked_rid {
-            self.selected_event = self.cached_filtered.iter().find(|e| e.record_id == Some(rid)).cloned();
-            self.selected_record_id = Some(rid);
-            self.detail_visible = true;
-            self.process_chain = None;
-            self.chain_pid = None;
+            let clicked_outside = !clicked
+                && ui.input(|i| i.pointer.any_click())
+                && ui
+                    .input(|i| i.pointer.interact_pos())
+                    .is_some_and(|pos| !popup.response.rect.contains(pos) && !rect.contains(pos));
+            if clicked_outside {
+                self.open_menu = None;
+            }
         }
     }
 
-    // ── Detail Panel ───────────────────────────────────────
+    // ── 表格（TableShell 零分配热路径）────────────────────────
+
+    fn render_table(&mut self, ui: &mut egui::Ui, ctx: &AppContext) {
+        let pal = dtheme::palette();
+        let config_dir = ctx.app_dirs.config_dir();
+        let ext_badge_text = t!("log-collector.table.external");
+
+        let SysmonPageState {
+            rows,
+            view,
+            shell,
+            selected,
+            sel_store_idx,
+            detail_visible,
+            view_dirty,
+            process_chain,
+            chain_pid,
+            selected_chain_node,
+            ..
+        } = self;
+
+        let menu_action = Cell::new(MenuAction::None);
+
+        let out = shell.show(
+            ui,
+            view.len(),
+            |row, rctx| {
+                paint_row(row, rctx, rows, view, selected.as_ref(), ext_badge_text.as_ref(), &pal);
+            },
+            |menu_ui, vidx| build_context_menu(menu_ui, rows, view, vidx, &menu_action),
+        );
+
+        // 双击行复制目的地址（对齐 React EventTable.tsx handleDoubleClick）
+        if let Some(vi) = out.double_clicked {
+            let item = &rows[view[vi] as usize];
+            if !item.d_dest.is_empty() && item.d_dest != "-" {
+                ui.ctx().copy_text(item.d_dest.clone());
+            }
+        }
+
+        // 单击 / 键盘 Enter：选中或取消选中
+        if let Some(vi) = out.clicked.or(out.activated) {
+            let si = view[vi];
+            let item = &rows[si as usize];
+            let already = selected.as_ref().is_some_and(|k| k.matches(item));
+            if already {
+                *selected = None;
+                *sel_store_idx = None;
+                *detail_visible = false;
+                shell.selected = None;
+                *process_chain = None;
+                *chain_pid = None;
+                *selected_chain_node = None;
+            } else {
+                *selected = Some(EventKey::of_row(item));
+                *sel_store_idx = Some(si);
+                *detail_visible = true;
+                *process_chain = None;
+                *chain_pid = None;
+                *selected_chain_node = None;
+            }
+        }
+
+        // 右键未选行时先选中并打开详情
+        if let Some(vi) = out.secondary_clicked {
+            let si = view[vi];
+            let item = &rows[si as usize];
+            if !selected.as_ref().is_some_and(|k| k.matches(item)) {
+                *selected = Some(EventKey::of_row(item));
+                *sel_store_idx = Some(si);
+                *detail_visible = true;
+                *process_chain = None;
+                *chain_pid = None;
+                *selected_chain_node = None;
+            }
+        }
+
+        if out.sort_changed {
+            *view_dirty = true;
+        }
+        if out.persist_dirty || out.sort_changed {
+            shell.save_table_state(&config_dir);
+        }
+
+        // 右键菜单动作执行
+        match menu_action.get() {
+            MenuAction::None => {}
+            MenuAction::CopyDest => {
+                if let Some(si) = *sel_store_idx {
+                    if let Some(item) = rows.get(si as usize) {
+                        if !item.d_dest.is_empty() && item.d_dest != "-" {
+                            ui.ctx().copy_text(item.d_dest.clone());
+                        }
+                    }
+                }
+            }
+            MenuAction::CopyRow => {
+                if let Some(si) = *sel_store_idx {
+                    if let Some(item) = rows.get(si as usize) {
+                        let text = format!(
+                            "{} [{}] {} {}",
+                            item.d_time, item.d_type_label, item.d_dest, item.d_path
+                        );
+                        ui.ctx().copy_text(text);
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 详情面板（支持右/底 DetailDock 切换，对齐 React EventDetail.tsx）──
 
     pub fn render_detail_panel(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
-        let event = match self.selected_event.clone() {
-            Some(e) => e,
-            None => {
-                self.detail_visible = false;
-                return;
-            }
+        let pal = dtheme::palette();
+        let Some(store_idx) = self.resolve_selected_idx() else {
+            self.close_detail();
+            return;
         };
+        let event = self.events[store_idx as usize].clone();
+        let d_time = self.rows[store_idx as usize].d_time.clone();
 
-        // Fetch process chain when the selected PID changes (DESIGN.md: PID > 0).
+        // 选中 PID 变更时异步拉取进程链
         let pid = event.process_id;
         if pid > 0 && self.chain_pid != Some(pid) {
             self.chain_pid = Some(pid);
             self.process_chain = None;
+            self.selected_chain_node = None;
             if let Some(tx) = self.refresh_tx.clone() {
                 let ctx_clone = ctx.clone();
                 rt.spawn(async move {
@@ -603,245 +1084,639 @@ impl SysmonPageState {
             }
         }
 
+        // 固定 Header：事件类型徽章 + EventID + 停靠切换 + 关闭
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let role = event_role(&event.event_type, &pal);
+                    widgets::badge(ui, event.event_type.label(), role.fg, role.bg, role.border);
+                    ui.label(
+                        egui::RichText::new(format!("EventID {}", event.event_id))
+                            .font(fonts::mono_caption())
+                            .color(pal.fg_tertiary),
+                    );
+                    if event.is_external {
+                        let ext = t!("log-collector.table.external");
+                        widgets::badge(ui, ext.as_ref(), pal.info.fg, pal.info.bg, pal.info.border);
+                    }
+                    if event.is_suspicious {
+                        let susp = t!("log-collector.detail.suspicious");
+                        widgets::badge_solid(ui, susp.as_ref(), pal.danger.fg, pal.on_accent);
+                    }
+                });
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(&d_time)
+                        .font(fonts::mono_caption())
+                        .color(pal.fg_secondary),
+                );
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                // 关闭按钮
+                let (xrect, xresp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                if xresp.hovered() {
+                    ui.painter().rect_filled(xrect, 4.0, pal.hover);
+                }
+                icon::draw(
+                    ui,
+                    Icon::X,
+                    xrect.center(),
+                    12.0,
+                    if xresp.hovered() {
+                        pal.fg_primary
+                    } else {
+                        pal.fg_secondary
+                    },
+                );
+                xresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "关闭详情"));
+                if xresp.clicked() {
+                    self.close_detail();
+                }
+
+                // 停靠切换（右 ↔ 底）
+                let (drect, dresp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                if dresp.hovered() {
+                    ui.painter().rect_filled(drect, 4.0, pal.hover);
+                }
+                let dock_icon = match self.detail_dock {
+                    DetailDock::Right => Icon::PanelLeft,
+                    DetailDock::Bottom => Icon::PanelLeftOpen,
+                };
+                icon::draw(
+                    ui,
+                    dock_icon,
+                    drect.center(),
+                    12.0,
+                    if dresp.hovered() {
+                        pal.fg_primary
+                    } else {
+                        pal.fg_secondary
+                    },
+                );
+                dresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "切换详情位置"));
+                if dresp.clicked() {
+                    self.detail_dock = match self.detail_dock {
+                        DetailDock::Right => DetailDock::Bottom,
+                        DetailDock::Bottom => DetailDock::Right,
+                    };
+                }
+            });
+        });
+        ui.add_space(4.0);
+        widgets::separator(ui, pal.border);
+
         egui::ScrollArea::vertical()
             .id_salt("sysmon_detail_scroll")
             .show(ui, |ui| {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
+                let hint = t!("network.detail.click-to-copy");
 
-                // Header with close button at top-right (right_to_left, DESIGN.md 4.7)
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        // Right margin so close button doesn't overlap with scrollbar
-                        ui.allocate_space(egui::vec2(8.0, 0.0));
-                        if ui
-                            .add(egui::Button::new(egui::RichText::new("×").size(16.0)).frame(false))
-                            .clicked()
-                        {
-                            self.detail_visible = false;
-                            self.selected_event = None;
-                            self.selected_record_id = None;
-                            self.process_chain = None;
-                            self.chain_pid = None;
-                        }
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                badge::badge(ui, event.event_type.label(), event_badge_variant(&event.event_type));
-                                ui.label(
-                                    egui::RichText::new(format!("EventID {}", event.event_id))
-                                        .color(theme::fg_tertiary())
-                                        .size(11.0),
-                                );
-                                if event.is_suspicious {
-                                    ui.label(egui::RichText::new("·").color(theme::fg_tertiary()));
-                                    badge::badge(ui, "可疑", BadgeVariant::Danger);
-                                }
-                            });
-                            ui.add_space(2.0);
-                            ui.label(
-                                egui::RichText::new(fmt_event_time(&event))
-                                    .color(theme::fg_secondary())
-                                    .size(11.0),
-                            );
-                        });
-                    });
-                });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                // Common fields
-                detail_row(ui, "进程", nonempty(&event.process_name), false);
-                if event.process_id > 0 {
-                    detail_row(ui, "PID", Some(&event.process_id.to_string()), true);
+                // 公共字段
+                detail_row(ui, t!("log-collector.detail.time").as_ref(), Some(&d_time), true, &hint);
+                let proc_val = if !event.process_name.is_empty() && event.process_name != "<unknown process>" {
+                    if event.process_id > 0 {
+                        Some(format!("{} ({})", event.process_name, event.process_id))
+                    } else {
+                        Some(event.process_name.clone())
+                    }
+                } else if event.process_id > 0 {
+                    Some(format!("PID: {}", event.process_id))
+                } else {
+                    None
+                };
+                detail_row(
+                    ui,
+                    t!("log-collector.detail.process").as_ref(),
+                    proc_val.as_deref(),
+                    false,
+                    &hint,
+                );
+                if event.process_path != "<unknown process>" {
+                    detail_row(
+                        ui,
+                        t!("log-collector.detail.path").as_ref(),
+                        nonempty(&event.process_path),
+                        true,
+                        &hint,
+                    );
                 }
-                detail_row(ui, "路径", nonempty(&event.process_path), true);
-                detail_row(ui, "用户", nonempty(&event.user), false);
+                detail_row(
+                    ui,
+                    t!("log-collector.detail.user").as_ref(),
+                    nonempty(&event.user),
+                    false,
+                    &hint,
+                );
 
-                // Event-type-specific fields
+                // 按事件类型渲染专属区块（对齐 React EventDetail.tsx）
                 match event.event_type {
                     SysmonEventType::Dns | SysmonEventType::DnsClient => {
-                        detail_row(ui, "域名", nonempty(&event.query_name), true);
-                        detail_row(ui, "查询结果", nonempty(&event.query_results), true);
-                        detail_row(ui, "状态", Some(&format_dns_status(event.query_status)), false);
+                        ui.add_space(4.0);
+                        widgets::separator(ui, pal.border);
+                        ui.add_space(4.0);
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.domain").as_ref(),
+                            nonempty(&event.query_name),
+                            true,
+                            &hint,
+                        );
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.results").as_ref(),
+                            nonempty(&event.query_results),
+                            true,
+                            &hint,
+                        );
+                        let st = if event.query_status == 0 {
+                            "0 (Success)".to_string()
+                        } else {
+                            event.query_status.to_string()
+                        };
+                        detail_row(ui, t!("log-collector.detail.status").as_ref(), Some(&st), true, &hint);
+                    }
+                    SysmonEventType::TlsSni | SysmonEventType::DnsPcap => {
+                        ui.add_space(4.0);
+                        widgets::separator(ui, pal.border);
+                        ui.add_space(4.0);
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.domain").as_ref(),
+                            nonempty(&event.query_name),
+                            true,
+                            &hint,
+                        );
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.results").as_ref(),
+                            nonempty(&event.query_results),
+                            true,
+                            &hint,
+                        );
+                        let src = format!("{}:{}", event.source_ip, event.source_port);
+                        let dst = format!("{}:{}", event.destination_ip, event.destination_port);
+                        detail_row(ui, t!("log-collector.detail.source").as_ref(), Some(&src), true, &hint);
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.destination").as_ref(),
+                            Some(&dst),
+                            true,
+                            &hint,
+                        );
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.protocol").as_ref(),
+                            nonempty(&event.protocol),
+                            false,
+                            &hint,
+                        );
                     }
                     SysmonEventType::NetworkConnect => {
+                        ui.add_space(4.0);
+                        widgets::separator(ui, pal.border);
+                        ui.add_space(4.0);
+                        let src = format!("{}:{}", event.source_ip, event.source_port);
+                        let dst = format!("{}:{}", event.destination_ip, event.destination_port);
+                        detail_row(ui, t!("log-collector.detail.source").as_ref(), Some(&src), true, &hint);
                         detail_row(
                             ui,
-                            "源地址",
-                            Some(&format!("{}:{}", event.source_ip, event.source_port)),
+                            t!("log-collector.detail.destination").as_ref(),
+                            Some(&dst),
                             true,
+                            &hint,
                         );
                         detail_row(
                             ui,
-                            "目标地址",
-                            Some(&format!("{}:{}", event.destination_ip, event.destination_port)),
-                            true,
+                            t!("log-collector.detail.protocol").as_ref(),
+                            nonempty(&event.protocol),
+                            false,
+                            &hint,
                         );
-                        detail_row(ui, "协议", nonempty(&event.protocol), false);
-                        detail_row(ui, "是否外部", Some(if event.is_external { "是" } else { "否" }), false);
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.initiated").as_ref(),
+                            Some(if event.initiated { "Yes" } else { "No" }),
+                            false,
+                            &hint,
+                        );
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.external").as_ref(),
+                            Some(if event.is_external { "Yes" } else { "No" }),
+                            false,
+                            &hint,
+                        );
                     }
                     SysmonEventType::CreateRemoteThread => {
-                        detail_row(ui, "源进程", nonempty(&event.source_process_name), false);
-                        detail_row(ui, "目标进程", nonempty(&event.target_process_name), false);
-                        detail_row(ui, "起始地址", nonempty(&event.start_address), true);
-                        detail_row(ui, "起始模块", nonempty(&event.start_module), true);
+                        ui.add_space(4.0);
+                        widgets::separator(ui, pal.border);
+                        ui.add_space(4.0);
+                        let src_p = format!("{} ({})", event.source_process_name, event.source_process_id);
+                        let dst_p = format!("{} ({})", event.target_process_name, event.target_process_id);
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.source-process").as_ref(),
+                            Some(&src_p),
+                            false,
+                            &hint,
+                        );
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.source-path").as_ref(),
+                            nonempty(&event.source_process_path),
+                            true,
+                            &hint,
+                        );
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.target-process").as_ref(),
+                            Some(&dst_p),
+                            false,
+                            &hint,
+                        );
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.target-path").as_ref(),
+                            nonempty(&event.target_process_path),
+                            true,
+                            &hint,
+                        );
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.start-address").as_ref(),
+                            nonempty(&event.start_address),
+                            true,
+                            &hint,
+                        );
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.start-module").as_ref(),
+                            nonempty(&event.start_module),
+                            true,
+                            &hint,
+                        );
                     }
                     SysmonEventType::FileCreate => {
-                        detail_row(ui, "文件名", nonempty(&event.target_filename), true);
-                        detail_row(ui, "创建时间", nonempty(&event.creation_utc_time), false);
+                        ui.add_space(4.0);
+                        widgets::separator(ui, pal.border);
+                        ui.add_space(4.0);
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.filename").as_ref(),
+                            nonempty(&event.target_filename),
+                            true,
+                            &hint,
+                        );
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.creation-time").as_ref(),
+                            nonempty(&event.creation_utc_time),
+                            true,
+                            &hint,
+                        );
                     }
                     _ => {}
                 }
 
-                // Process chain
+                // 进程链（可点击展开单个节点详情，对齐 React ProcessChain）
                 if pid > 0 {
-                    ui.add_space(8.0);
-                    ui.separator();
+                    ui.add_space(6.0);
+                    widgets::separator(ui, pal.border);
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new("进程链")
+                        egui::RichText::new(t!("log-collector.detail.process-chain").as_ref())
+                            .font(fonts::table())
                             .strong()
-                            .color(theme::fg_secondary())
-                            .size(12.0),
+                            .color(pal.fg_secondary),
                     );
                     ui.add_space(2.0);
-                    if let Some(ref chain) = self.process_chain {
-                        if chain.is_empty() {
-                            // 实时查询返回空链（短命进程已退出），尝试从 raw_data 读取捕获时的链
-                            if let Some(chain_str) = event.raw_data.get("process_chain") {
-                                if chain_str.is_empty() {
-                                    ui.label(egui::RichText::new("无进程链信息").color(theme::fg_tertiary()).size(11.0));
-                                } else {
-                                    for (i, part) in chain_str.split("->").enumerate() {
-                                        let arrow = if i == 0 { "" } else { "↑ " };
-                                        ui.label(
-                                            egui::RichText::new(format!("{}{}", arrow, part))
-                                                .font(egui::FontId::monospace(11.0))
-                                                .color(theme::fg_primary()),
-                                        );
-                                    }
-                                }
-                            } else {
-                                ui.label(egui::RichText::new("无进程链信息").color(theme::fg_tertiary()).size(11.0));
-                            }
-                        } else {
-                            for (i, node) in chain.nodes.iter().enumerate() {
-                                let arrow = if i == 0 { "" } else { "↑ " };
-                                let susp = if node.is_suspicious { " !" } else { "" };
-                                ui.label(
-                                    egui::RichText::new(format!("{}{} (pid={}){}", arrow, node.name, node.pid, susp))
-                                        .font(egui::FontId::monospace(11.0))
-                                        .color(if node.is_suspicious {
-                                            theme::semantic_danger()
-                                        } else {
-                                            theme::fg_primary()
-                                        }),
-                                );
-                                if let Some(ref exe) = node.exe {
-                                    ui.label(
-                                        egui::RichText::new(format!("    {}", exe))
-                                            .font(egui::FontId::monospace(10.0))
-                                            .color(theme::fg_tertiary()),
-                                    );
-                                }
-                            }
-                        }
-                    } else {
-                        ui.label(egui::RichText::new("加载中…").color(theme::fg_tertiary()).size(11.0));
-                    }
+                    self.render_process_chain(ui, &event, &pal, &hint);
                 }
             });
     }
 
-    // ── Stats Bar ──────────────────────────────────────────
+    fn render_process_chain(&mut self, ui: &mut egui::Ui, event: &SysmonEvent, pal: &Palette, copy_hint: &str) {
+        let Some(ref chain) = self.process_chain else {
+            ui.label(
+                egui::RichText::new(t!("log-collector.load-history-dialog.loading").as_ref())
+                    .font(fonts::caption())
+                    .color(pal.fg_tertiary),
+            );
+            return;
+        };
+
+        if chain.is_empty() {
+            if let Some(chain_str) = event.raw_data.get("process_chain").filter(|s| !s.is_empty()) {
+                for (i, part) in chain_str.split("->").enumerate() {
+                    let prefix = if i == 0 { "" } else { "└─ " };
+                    ui.label(
+                        egui::RichText::new(format!("{}{}", prefix, part.trim()))
+                            .font(fonts::mono_caption())
+                            .color(pal.fg_primary),
+                    );
+                }
+            } else {
+                ui.label(
+                    egui::RichText::new(t!("process.chain.empty").as_ref())
+                        .font(fonts::caption())
+                        .color(pal.fg_tertiary),
+                );
+            }
+            return;
+        }
+
+        let len = chain.nodes.len();
+        let mut clicked_node: Option<usize> = None;
+        for (depth, orig_idx) in (0..len).rev().enumerate() {
+            let node = &chain.nodes[orig_idx];
+            let is_sel = self.selected_chain_node == Some(orig_idx);
+            let indent = (depth as f32) * 10.0;
+            ui.horizontal(|ui| {
+                ui.add_space(indent);
+                let label = format!("└─ {} ({})", node.name, node.pid);
+                let fg = if node.is_suspicious {
+                    pal.warning.fg
+                } else if node.is_target {
+                    pal.fg_primary
+                } else {
+                    pal.fg_secondary
+                };
+                let mut rt = egui::RichText::new(label).font(fonts::mono_caption()).color(fg);
+                if node.is_target || is_sel {
+                    rt = rt.strong();
+                }
+                let resp = ui.add(egui::Label::new(rt).sense(egui::Sense::click()));
+                if resp.clicked() {
+                    clicked_node = Some(orig_idx);
+                }
+                if node.is_suspicious {
+                    if let Some(ref reason) = node.suspicious_reason {
+                        widgets::badge(ui, reason, pal.warning.fg, pal.warning.bg, pal.warning.border);
+                    }
+                }
+            });
+        }
+        if let Some(idx) = clicked_node {
+            self.selected_chain_node = if self.selected_chain_node == Some(idx) {
+                None
+            } else {
+                Some(idx)
+            };
+        }
+
+        if let Some(idx) = self.selected_chain_node {
+            if let Some(node) = chain.nodes.get(idx) {
+                ui.add_space(4.0);
+                widgets::panel_frame(pal, egui::Margin::same(8)).show(ui, |ui| {
+                    let proc_str = format!("{} ({})", node.name, node.pid);
+                    detail_row(
+                        ui,
+                        t!("log-collector.detail.process").as_ref(),
+                        Some(&proc_str),
+                        false,
+                        copy_hint,
+                    );
+                    detail_row(
+                        ui,
+                        t!("log-collector.detail.path").as_ref(),
+                        node.exe.as_deref(),
+                        true,
+                        copy_hint,
+                    );
+                    detail_row(
+                        ui,
+                        t!("log-collector.detail.command-line").as_ref(),
+                        node.cmdline.as_deref(),
+                        true,
+                        copy_hint,
+                    );
+                    detail_row(
+                        ui,
+                        t!("log-collector.detail.create-time").as_ref(),
+                        node.create_time.as_deref(),
+                        true,
+                        copy_hint,
+                    );
+                    if node.is_suspicious {
+                        detail_row(
+                            ui,
+                            t!("log-collector.detail.suspicious").as_ref(),
+                            node.suspicious_reason.as_deref(),
+                            false,
+                            copy_hint,
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    // ── 底部统计栏（对齐 React LogCollectorStatsBar.tsx）───────
 
     pub fn render_stats_bar(&self, ui: &mut egui::Ui) {
+        let pal = dtheme::palette();
         ui.horizontal(|ui| {
-            // Collecting status
+            ui.spacing_mut().item_spacing.x = 8.0;
+
             if self.collecting {
-                badge::badge(ui, "采集中", BadgeVariant::Success);
+                let lbl = t!("log-collector.stats.collecting");
+                widgets::badge(ui, lbl.as_ref(), pal.success.fg, pal.success.bg, pal.success.border);
             } else {
-                badge::badge(ui, "已停止", BadgeVariant::Default);
+                let lbl = t!("log-collector.stats.stopped");
+                widgets::badge(ui, lbl.as_ref(), pal.neutral.fg, pal.neutral.bg, pal.neutral.border);
             }
 
-            ui.separator();
+            widgets::vsep(ui, &pal);
 
             ui.label(
-                egui::RichText::new(format!("事件: {}", self.events.len()))
-                    .color(theme::fg_secondary())
-                    .size(11.0),
+                egui::RichText::new(format!("{}: {}", t!("log-collector.stats.events"), self.events.len()))
+                    .font(fonts::caption())
+                    .color(pal.fg_secondary),
             );
 
-            // Event type counts (top 4)
-            let counts = self.event_type_counts();
-            for (t, c) in counts.iter().take(4) {
+            for (ty, cnt) in self.event_type_counts().iter().take(5) {
                 ui.label(
-                    egui::RichText::new(format!("{}: {}", t.label(), c))
-                        .color(theme::fg_tertiary())
-                        .size(11.0),
+                    egui::RichText::new(format!("{}: {}", ty.label(), cnt))
+                        .font(fonts::caption())
+                        .color(pal.fg_tertiary),
                 );
             }
 
-            ui.separator();
-
-            // Collection duration
             if self.collecting {
-                if let Some(t) = self.start_time {
-                    let d = t.elapsed().as_secs();
+                if let Some(t0) = self.start_time {
+                    widgets::vsep(ui, &pal);
                     ui.label(
-                        egui::RichText::new(format!("时长: {}", format_hms(d)))
-                            .color(theme::accent())
-                            .size(11.0),
+                        egui::RichText::new(format!(
+                            "{}: {}",
+                            t!("log-collector.stats.duration"),
+                            format_hms(t0.elapsed().as_secs())
+                        ))
+                        .font(fonts::mono_caption())
+                        .color(pal.accent),
                     );
                 }
             }
 
-            ui.separator();
-
-            // Sysmon running status
-            if let Some(ref s) = self.sysmon_status {
-                if s.running {
-                    badge::badge(ui, "Sysmon 运行", BadgeVariant::Success);
-                } else if s.installed {
-                    badge::badge(ui, "Sysmon 已停", BadgeVariant::Warning);
-                } else {
-                    badge::badge(ui, "Sysmon 未安装", BadgeVariant::Default);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if self.log_max_size_mb > 0 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}: {} {}",
+                            t!("log-collector.config-dialog.log-size"),
+                            self.log_max_size_mb,
+                            t!("log-collector.config-dialog.log-size-unit")
+                        ))
+                        .font(fonts::caption())
+                        .color(pal.fg_tertiary),
+                    );
+                    widgets::vsep(ui, &pal);
                 }
-            }
 
-            ui.label(
-                egui::RichText::new(format!("日志上限: {} MB", self.log_max_size_mb))
-                    .color(theme::fg_tertiary())
-                    .size(11.0),
-            );
+                let running = self.sysmon_status.as_ref().is_some_and(|s| s.running);
+                let st_text = if running {
+                    t!("log-collector.stats.running")
+                } else {
+                    t!("log-collector.stats.not-running")
+                };
+                ui.label(
+                    egui::RichText::new(format!("Sysmon: {}", st_text))
+                        .font(fonts::caption())
+                        .color(if running { pal.success.fg } else { pal.fg_tertiary }),
+                );
+            });
         });
     }
 
-    // ── Config Dialog ──────────────────────────────────────
+    // ── 业务动作：采集 / 历史 / 配置 / 清空 / 卸载 / 安装 ──────
+
+    fn start_collecting(&mut self, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        let ids = self.enabled_event_ids();
+        let ctx_clone = ctx.clone();
+        let tx = self.refresh_tx.clone();
+        self.collecting = true;
+        self.start_time = Some(Instant::now());
+        self.last_error = None;
+        rt.spawn(async move {
+            if let Err(e) = (SysmonService { ctx: &ctx_clone })
+                .start_subscription(ids, Some(500))
+                .await
+            {
+                tracing::error!("start subscription: {}", e);
+                if let Some(tx) = tx {
+                    let _ = tx.send(SysmonRefresh {
+                        error: Some(format!("{}: {}", t!("log-collector.start-failed"), e)),
+                        ..Default::default()
+                    });
+                }
+            }
+            // 按 monitor 配置联动启动 pcap（SNI / DNS Raw Socket）
+            let monitor_svc = MonitorService { ctx: &ctx_clone };
+            if let Ok(config) = monitor_svc.get_config().await {
+                if config.enable_sni || config.enable_dns_pcap {
+                    let pcap_svc = PcapService { ctx: &ctx_clone };
+                    let pcap_config = PcapConfig {
+                        enable_sni: config.enable_sni,
+                        enable_dns_pcap: config.enable_dns_pcap,
+                        adapter_ip: config.adapter_ip.clone(),
+                        max_duration_secs: config.max_duration_secs,
+                    };
+                    if let Err(e) = pcap_svc.start(pcap_config).await {
+                        tracing::warn!("pcap start failed: {}", e);
+                    }
+                }
+            }
+        });
+    }
+
+    fn stop_collecting(&mut self, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        self.collecting = false;
+        self.start_time = None;
+        let ctx_clone = ctx.clone();
+        rt.spawn(async move {
+            if let Err(e) = (SysmonService { ctx: &ctx_clone }).stop_subscription().await {
+                tracing::error!("stop subscription: {}", e);
+            }
+            let pcap_svc = PcapService { ctx: &ctx_clone };
+            if let Err(e) = pcap_svc.stop().await {
+                tracing::warn!("pcap stop failed: {}", e);
+            }
+        });
+    }
+
+    fn load_history(&self, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        let ids = self.enabled_event_ids();
+        let ctx_clone = ctx.clone();
+        let tx = self.refresh_tx.clone();
+        rt.spawn(async move {
+            let svc = SysmonService { ctx: &ctx_clone };
+            match svc.get_existing_events(1000, ids).await {
+                Ok(events) => {
+                    if let Some(tx) = tx {
+                        let _ = tx.send(SysmonRefresh {
+                            events: Some(events),
+                            ..Default::default()
+                        });
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("get existing events: {}", e);
+                    if let Some(tx) = tx {
+                        let _ = tx.send(SysmonRefresh {
+                            error: Some(format!("{}: {}", t!("log-collector.load-history-failed"), e)),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    // ── 配置弹窗 ───────────────────────────────────────────────
 
     fn render_config_dialog(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        let pal = dtheme::palette();
         let mut open = self.config_dialog_open;
         let mut apply = false;
         let mut save_log_size = false;
 
-        egui::Window::new("Sysmon 配置")
+        let title = t!("log-collector.config-dialog.title");
+        egui::Window::new(title.as_ref())
             .open(&mut open)
             .resizable(false)
-            .default_width(360.0)
+            .default_width(380.0)
             .show(ui.ctx(), |ui| {
                 ui.label(
-                    egui::RichText::new("事件类型")
-                        .strong()
-                        .color(theme::fg_secondary())
-                        .size(12.0),
+                    egui::RichText::new(t!("log-collector.config-dialog.description").as_ref())
+                        .font(fonts::caption())
+                        .color(pal.fg_tertiary),
                 );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button(t!("log-collector.config-dialog.select-all").as_ref())
+                        .clicked()
+                    {
+                        self.enabled_event_keys = self.event_configs.iter().map(|c| c.key.clone()).collect();
+                    }
+                    if ui
+                        .small_button(t!("log-collector.config-dialog.deselect-all").as_ref())
+                        .clicked()
+                    {
+                        self.enabled_event_keys.clear();
+                    }
+                });
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                     for c in &self.event_configs {
                         let mut checked = self.enabled_event_keys.contains(&c.key);
-                        let resp = ui.checkbox(&mut checked, format!("{} (ID {})", c.name, c.event_id));
-                        if resp.changed() {
+                        if ui
+                            .checkbox(&mut checked, format!("{} (ID {})", c.name, c.event_id))
+                            .changed()
+                        {
                             if checked {
                                 self.enabled_event_keys.push(c.key.clone());
                             } else {
@@ -851,23 +1726,44 @@ impl SysmonPageState {
                     }
                 });
                 ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
+                widgets::separator(ui, pal.border);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label("日志大小上限 (MB):");
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} ({}):",
+                            t!("log-collector.config-dialog.log-size"),
+                            t!("log-collector.config-dialog.log-size-unit")
+                        ))
+                        .font(fonts::table())
+                        .color(pal.fg_secondary),
+                    );
                     let mut size_str = self.log_max_size_mb.to_string();
-                    let resp = ui.add(egui::TextEdit::singleline(&mut size_str).desired_width(80.0));
-                    if resp.changed() {
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut size_str).desired_width(80.0))
+                        .changed()
+                    {
                         if let Ok(v) = size_str.parse::<u64>() {
                             self.log_max_size_mb = v;
                         }
                     }
-                    if ui.button("保存").clicked() {
+                    if ui.button(t!("log-collector.monitor.save").as_ref()).clicked() {
                         save_log_size = true;
                     }
                 });
-                ui.add_space(8.0);
-                if ui.button("应用配置").clicked() {
+                ui.add_space(10.0);
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Check),
+                    t!("log-collector.config-dialog.apply").as_ref(),
+                    pal.accent,
+                    pal.accent_hover(),
+                    pal.on_accent,
+                    None,
+                    true,
+                )
+                .clicked()
+                {
                     apply = true;
                 }
             });
@@ -912,28 +1808,31 @@ impl SysmonPageState {
         }
     }
 
-    // ── Clear Confirmation Dialog (DESIGN.md 4.10) ────────
+    // ── 清空确认弹窗 ───────────────────────────────────────────
 
     fn render_clear_confirm(&mut self, ui: &mut egui::Ui) {
+        let pal = dtheme::palette();
         let mut open = self.clear_confirm_open;
         let mut confirmed = false;
         let mut cancelled = false;
 
-        egui::Window::new("确认清除事件")
+        let title = t!("log-collector.clear-confirm.title");
+        egui::Window::new(title.as_ref())
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ui.ctx(), |ui| {
                 ui.add_space(4.0);
-                ui.label("将清除当前所有已采集的事件。此操作不可撤销。");
+                ui.label(t!("log-collector.clear-confirm.message").as_ref());
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("取消").clicked() {
+                    if ui.button(t!("common.cancel").as_ref()).clicked() {
                         cancelled = true;
                     }
                     if ui
                         .add(egui::Button::new(
-                            egui::RichText::new("清除").color(theme::semantic_danger()),
+                            egui::RichText::new(t!("log-collector.clear-confirm.confirm").as_ref())
+                                .color(pal.danger.fg),
                         ))
                         .clicked()
                     {
@@ -944,12 +1843,10 @@ impl SysmonPageState {
 
         if confirmed {
             self.events.clear();
-            self.selected_event = None;
-            self.selected_record_id = None;
-            self.detail_visible = false;
-            self.process_chain = None;
-            self.chain_pid = None;
-            self.cache_dirty = true;
+            self.rows.clear();
+            self.view.clear();
+            self.close_detail();
+            self.view_dirty = true;
             open = false;
         }
         if cancelled {
@@ -959,28 +1856,31 @@ impl SysmonPageState {
         self.clear_confirm_open = open;
     }
 
-    // ── Uninstall Confirmation Dialog (DESIGN.md 4.10) ────
+    // ── 卸载确认弹窗 ───────────────────────────────────────────
 
     fn render_uninstall_confirm(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        let pal = dtheme::palette();
         let mut open = self.uninstall_confirm_open;
         let mut confirmed = false;
         let mut cancelled = false;
 
-        egui::Window::new("确认卸载 Sysmon")
+        let title = t!("log-collector.uninstall-confirm.title");
+        egui::Window::new(title.as_ref())
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ui.ctx(), |ui| {
                 ui.add_space(4.0);
-                ui.label("将卸载 Sysmon 驱动并停止事件采集。此操作不可撤销。");
+                ui.label(t!("log-collector.uninstall-confirm.message").as_ref());
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("取消").clicked() {
+                    if ui.button(t!("common.cancel").as_ref()).clicked() {
                         cancelled = true;
                     }
                     if ui
                         .add(egui::Button::new(
-                            egui::RichText::new("卸载").color(theme::semantic_danger()),
+                            egui::RichText::new(t!("log-collector.uninstall-confirm.confirm").as_ref())
+                                .color(pal.danger.fg),
                         ))
                         .clicked()
                     {
@@ -1018,46 +1918,53 @@ impl SysmonPageState {
         self.uninstall_confirm_open = open;
     }
 
-    /// 安装 Sysmon 确认对话框。
-    /// 触发场景：(1) 点击「安装 Sysmon」按钮；(2) 点击「开始采集」时检测到 Sysmon 未安装。
-    /// 若 `pending_start_collect` 为 true，安装完成后自动开始采集。
+    // ── 安装 Sysmon 确认弹窗 ──────────────────────────────────
+
     fn render_install_confirm(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        let pal = dtheme::palette();
         let mut open = self.install_confirm_open;
         let mut confirmed = false;
         let mut cancelled = false;
-        let pending_start = self.pending_start_collect;
 
-        let title = if pending_start {
-            "确认安装 Sysmon 并开始采集"
-        } else {
-            "确认安装 Sysmon"
-        };
-        let confirm_label = if pending_start {
-            "安装并开始采集"
-        } else {
-            "安装"
-        };
-
-        egui::Window::new(title)
+        let title = t!("log-collector.install.title");
+        egui::Window::new(title.as_ref())
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ui.ctx(), |ui| {
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(
-                        "将安装 Sysmon 驱动以启用系统事件采集。\n\
-                         Sysmon 是 Microsoft Sysinternals 提供的免费系统监控工具，安装后会在后台运行。",
-                    )
-                    .size(12.0)
-                    .color(theme::fg_secondary()),
+                    egui::RichText::new(t!("log-collector.install.description").as_ref())
+                        .font(fonts::table())
+                        .color(pal.fg_secondary),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "• {}\n• {}",
+                        t!("log-collector.install.warning-admin"),
+                        t!("log-collector.install.warning-driver")
+                    ))
+                    .font(fonts::caption())
+                    .color(pal.fg_tertiary),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("取消").clicked() {
+                    if ui.button(t!("common.cancel").as_ref()).clicked() {
                         cancelled = true;
                     }
-                    if ui.button(confirm_label).clicked() {
+                    if widgets::flat_button(
+                        ui,
+                        None,
+                        t!("log-collector.install.accept-and-install").as_ref(),
+                        pal.accent,
+                        pal.accent_hover(),
+                        pal.on_accent,
+                        None,
+                        true,
+                    )
+                    .clicked()
+                    {
                         confirmed = true;
                     }
                 });
@@ -1093,7 +2000,29 @@ impl SysmonPageState {
         self.install_confirm_open = open;
     }
 
-    // ── Helpers ────────────────────────────────────────────
+    // ── 内部工具方法 ──────────────────────────────────────────
+
+    fn resolve_selected_idx(&self) -> Option<u32> {
+        let key = self.selected.as_ref()?;
+        if let Some(i) = self.sel_store_idx {
+            if let Some(r) = self.rows.get(i as usize) {
+                if key.matches(r) {
+                    return Some(i);
+                }
+            }
+        }
+        self.rows.iter().position(|r| key.matches(r)).map(|p| p as u32)
+    }
+
+    fn close_detail(&mut self) {
+        self.detail_visible = false;
+        self.selected = None;
+        self.sel_store_idx = None;
+        self.shell.selected = None;
+        self.process_chain = None;
+        self.chain_pid = None;
+        self.selected_chain_node = None;
+    }
 
     fn enabled_event_ids(&self) -> Vec<u32> {
         self.event_configs
@@ -1106,9 +2035,9 @@ impl SysmonPageState {
     fn collect_event_types(&self) -> Vec<SysmonEventType> {
         let mut seen: HashSet<SysmonEventType> = HashSet::new();
         let mut out = Vec::new();
-        for e in &self.events {
-            if seen.insert(e.event_type.clone()) {
-                out.push(e.event_type.clone());
+        for r in &self.rows {
+            if r.event_type != SysmonEventType::Unknown && seen.insert(r.event_type.clone()) {
+                out.push(r.event_type.clone());
             }
         }
         out.sort_by_key(|t| t.label());
@@ -1117,8 +2046,8 @@ impl SysmonPageState {
 
     fn event_type_counts(&self) -> Vec<(SysmonEventType, usize)> {
         let mut map: HashMap<SysmonEventType, usize> = HashMap::new();
-        for e in &self.events {
-            *map.entry(e.event_type.clone()).or_insert(0) += 1;
+        for r in &self.rows {
+            *map.entry(r.event_type.clone()).or_insert(0) += 1;
         }
         let mut v: Vec<_> = map.into_iter().collect();
         v.sort_by_key(|b| std::cmp::Reverse(b.1));
@@ -1127,6 +2056,9 @@ impl SysmonPageState {
 
     fn export_csv(&self, ctx: &AppContext, rt: &tokio::runtime::Handle) {
         let events: Vec<SysmonEvent> = self.events.iter().cloned().collect();
+        if events.is_empty() {
+            return;
+        }
         let dir = ctx.app_dirs.root().to_path_buf();
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1134,64 +2066,165 @@ impl SysmonPageState {
             .unwrap_or(0);
         let path = dir.join(format!("sysmon_export_{}.csv", secs));
         rt.spawn_blocking(move || match write_csv(&path, &events) {
-            Ok(()) => {
-                tracing::info!("exported {} events to {}", events.len(), path.display())
-            }
+            Ok(()) => tracing::info!("exported {} events to {}", events.len(), path.display()),
             Err(e) => tracing::error!("csv export failed: {}", e),
         });
     }
+}
 
-    fn get_filtered_sorted(&mut self) -> &[SysmonEvent] {
-        if self.cache_dirty {
-            self.cached_filtered = self.compute_filtered_sorted();
-            self.cache_dirty = false;
+// ── 表格行绘制（零分配热路径）──────────────────────────────────
+
+fn paint_row(
+    row: &mut egui_extras::TableRow<'_, '_>,
+    rctx: RowCtx,
+    rows: &VecDeque<EventRow>,
+    view: &[u32],
+    selected: Option<&EventKey>,
+    ext_badge_text: &str,
+    pal: &Palette,
+) {
+    let item = &rows[view[rctx.index] as usize];
+    let is_sel = selected.is_some_and(|k| k.matches(item));
+
+    let bg = if is_sel {
+        Some(pal.selected.bg)
+    } else if item.is_suspicious {
+        Some(pal.danger.bg)
+    } else {
+        None
+    };
+    let focus_bg = if rctx.focused && !is_sel { Some(pal.hover) } else { None };
+    let fill = bg.or(focus_bg);
+
+    // 1. timestamp（等宽，fg-secondary）
+    row.col(|ui| {
+        if let Some(c) = fill {
+            table::paint_row_bg(ui, c);
         }
-        &self.cached_filtered
-    }
+        table::cell_pad(ui);
+        table::cell_mono_label(ui, &item.d_time, pal.fg_secondary);
+    });
 
-    fn compute_filtered_sorted(&self) -> Vec<SysmonEvent> {
-        let q = self.search.trim().to_lowercase();
-        let mut out: Vec<SysmonEvent> = self
-            .events
-            .iter()
-            .filter(|e| self.event_type_filter.is_empty() || self.event_type_filter.contains(&e.event_type))
-            .filter(|e| {
-                if !self.external_only {
-                    return true;
-                }
-                match e.event_type {
-                    SysmonEventType::NetworkConnect => e.is_external,
-                    _ => true,
-                }
-            })
-            .filter(|e| {
-                if q.is_empty() {
-                    return true;
-                }
-                let blob = format!(
-                    "{} {} {} {} {} {} {} {} {}",
-                    e.process_name,
-                    e.process_path,
-                    e.user,
-                    e.query_name,
-                    e.destination_ip,
-                    e.destination_port,
-                    e.source_ip,
-                    e.target_filename,
-                    e.event_type.label()
-                );
-                blob.to_lowercase().contains(&q)
-            })
-            .cloned()
-            .collect();
+    // 2. event_type（语义角色软色徽章 + 外连 info 徽章）
+    row.col(|ui| {
+        if let Some(c) = fill {
+            table::paint_row_bg(ui, c);
+        }
+        table::cell_pad(ui);
+        let role = event_role(&item.event_type, pal);
+        widgets::badge(ui, item.d_type_label, role.fg, role.bg, role.border);
+        if item.is_external {
+            ui.add_space(4.0);
+            widgets::badge(ui, ext_badge_text, pal.info.fg, pal.info.bg, pal.info.border);
+        }
+    });
 
-        out.sort_by(|a, b| {
-            b.timestamp_epoch
-                .partial_cmp(&a.timestamp_epoch)
-                .unwrap_or(std::cmp::Ordering::Equal)
+    // 3. destination（等宽截断 + 悬停全文）
+    {
+        let (_, resp) = row.col(|ui| {
+            if let Some(c) = fill {
+                table::paint_row_bg(ui, c);
+            }
+            table::cell_pad(ui);
+            table::cell_mono_label(ui, &item.d_dest, pal.fg_primary);
         });
-        out
+        table::row_hover(resp, &item.d_dest);
     }
+
+    // 4. path（等宽截断 + 悬停全文）
+    {
+        let (_, resp) = row.col(|ui| {
+            if let Some(c) = fill {
+                table::paint_row_bg(ui, c);
+            }
+            table::cell_pad(ui);
+            table::cell_mono_label(ui, &item.d_path, pal.fg_secondary);
+        });
+        table::row_hover(resp, &item.d_path);
+    }
+}
+
+fn build_context_menu(
+    ui: &mut egui::Ui,
+    rows: &VecDeque<EventRow>,
+    view: &[u32],
+    vidx: usize,
+    action: &Cell<MenuAction>,
+) {
+    let item = &rows[view[vidx] as usize];
+    ui.set_min_width(160.0);
+    ui.style_mut().spacing.button_padding = egui::vec2(8.0, 4.0);
+
+    let has_dest = !item.d_dest.is_empty() && item.d_dest != "-";
+    if ui
+        .add_enabled(
+            has_dest,
+            egui::Button::new(t!("log-collector.detail.destination").as_ref()),
+        )
+        .clicked()
+    {
+        action.set(MenuAction::CopyDest);
+        ui.close();
+    }
+
+    if ui.button(t!("network.context-menu.copy-row").as_ref()).clicked() {
+        action.set(MenuAction::CopyRow);
+        ui.close();
+    }
+}
+
+// ── 语义角色映射（严格对齐 React types.ts EVENT_TYPE_SEVERITY + spec §2.2）──
+
+fn event_role(t: &SysmonEventType, pal: &Palette) -> RoleColors {
+    match t {
+        SysmonEventType::ProcessTampering => pal.critical,
+        SysmonEventType::DriverLoad
+        | SysmonEventType::CreateRemoteThread
+        | SysmonEventType::RawAccessRead
+        | SysmonEventType::WmiEvent
+        | SysmonEventType::FileDelete
+        | SysmonEventType::FileDeleteDetected => pal.danger,
+        SysmonEventType::FileCreateTime
+        | SysmonEventType::ImageLoad
+        | SysmonEventType::ProcessAccess
+        | SysmonEventType::FileCreate
+        | SysmonEventType::RegistryEvent
+        | SysmonEventType::FileCreateStreamHash => pal.warning,
+        SysmonEventType::NetworkConnect => pal.success,
+        SysmonEventType::ProcessCreate
+        | SysmonEventType::PipeEvent
+        | SysmonEventType::Dns
+        | SysmonEventType::DnsClient
+        | SysmonEventType::ClipboardChange
+        | SysmonEventType::TlsSni
+        | SysmonEventType::DnsPcap => pal.info,
+        SysmonEventType::ProcessTerminate | SysmonEventType::Unknown => pal.neutral,
+    }
+}
+
+/// 明细行：caption/fg-tertiary 标签 + 可点击复制值（与 network.rs 一致）。
+fn detail_row(ui: &mut egui::Ui, label: &str, value: Option<&str>, mono: bool, hint: &str) {
+    let Some(value) = value else { return };
+    if value.is_empty() {
+        return;
+    }
+    let pal = dtheme::palette();
+    ui.label(egui::RichText::new(label).font(fonts::caption()).color(pal.fg_tertiary));
+    let text = if mono {
+        egui::RichText::new(value)
+            .font(fonts::mono_caption())
+            .color(pal.fg_primary)
+    } else {
+        egui::RichText::new(value).font(fonts::body()).color(pal.fg_primary)
+    };
+    let resp = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+    if resp.clicked() {
+        ui.ctx().copy_text(value.to_string());
+    }
+    if resp.hovered() {
+        resp.on_hover_text(hint);
+    }
+    ui.add_space(2.0);
 }
 
 // ── Free helpers ──────────────────────────────────────────
@@ -1240,36 +2273,53 @@ fn pcap_to_sysmon_event(event: PcapEvent, synthetic_id: u64) -> SysmonEvent {
     }
 }
 
+/// 对齐 React `EventTable.tsx::getDestination`。
 fn destination_for(e: &SysmonEvent) -> String {
     match e.event_type {
         SysmonEventType::NetworkConnect => {
             if e.destination_ip.is_empty() && e.destination_port == 0 {
-                String::new()
+                "-".to_string()
             } else {
                 format!("{}:{}", e.destination_ip, e.destination_port)
             }
         }
-        SysmonEventType::Dns | SysmonEventType::DnsClient => e.query_name.clone(),
-        SysmonEventType::CreateRemoteThread => {
-            if e.source_process_name.is_empty() && e.target_process_name.is_empty() {
-                String::new()
+        SysmonEventType::Dns | SysmonEventType::DnsClient | SysmonEventType::TlsSni | SysmonEventType::DnsPcap => {
+            if e.query_name.is_empty() {
+                "-".to_string()
             } else {
-                format!("{} → {}", e.source_process_name, e.target_process_name)
+                e.query_name.clone()
             }
         }
-        SysmonEventType::FileCreate => e.target_filename.clone(),
+        SysmonEventType::CreateRemoteThread => {
+            if e.source_process_name.is_empty() && e.target_process_name.is_empty() {
+                "-".to_string()
+            } else {
+                format!("{} -> {}", e.source_process_name, e.target_process_name)
+            }
+        }
+        SysmonEventType::FileCreate => {
+            if e.target_filename.is_empty() {
+                "-".to_string()
+            } else {
+                e.target_filename.clone()
+            }
+        }
         _ => {
             if !e.query_name.is_empty() {
                 e.query_name.clone()
-            } else {
+            } else if !e.process_name.is_empty() {
                 e.process_name.clone()
+            } else {
+                "-".to_string()
             }
         }
     }
 }
 
+/// 对齐 React `EventTable.tsx::getPath`。
 fn path_for(e: &SysmonEvent) -> String {
     match e.event_type {
+        SysmonEventType::TlsSni | SysmonEventType::DnsPcap => String::new(),
         SysmonEventType::CreateRemoteThread => {
             if !e.source_process_path.is_empty() {
                 e.source_process_path.clone()
@@ -1281,26 +2331,6 @@ fn path_for(e: &SysmonEvent) -> String {
     }
 }
 
-fn event_badge_variant(t: &SysmonEventType) -> BadgeVariant {
-    match t {
-        SysmonEventType::NetworkConnect => BadgeVariant::Info,
-        SysmonEventType::Dns | SysmonEventType::DnsClient => BadgeVariant::Success,
-        SysmonEventType::CreateRemoteThread => BadgeVariant::Danger,
-        SysmonEventType::FileCreate | SysmonEventType::FileDelete | SysmonEventType::FileDeleteDetected => {
-            BadgeVariant::Warning
-        }
-        _ => BadgeVariant::Default,
-    }
-}
-
-fn format_dns_status(status: u32) -> String {
-    if status == 0 {
-        "成功 (0)".to_string()
-    } else {
-        format!("错误 ({})", status)
-    }
-}
-
 fn format_hms(secs: u64) -> String {
     let h = secs / 3600;
     let m = (secs % 3600) / 60;
@@ -1308,17 +2338,16 @@ fn format_hms(secs: u64) -> String {
     format!("{:02}:{:02}:{:02}", h, m, s)
 }
 
-/// Format event timestamp as UTC+8 (DESIGN.md 4.8).
-/// Uses `timestamp_epoch` when valid, otherwise falls back to the raw string.
 fn fmt_event_time(e: &SysmonEvent) -> String {
     if e.timestamp_valid && e.timestamp_epoch > 0.0 {
         theme::fmt_time(e.timestamp_epoch as u64)
+    } else if e.timestamp.is_empty() {
+        "-".to_string()
     } else {
         e.timestamp.clone()
     }
 }
 
-/// Return Some(value) only when the string is non-empty.
 fn nonempty(s: &str) -> Option<&str> {
     if s.is_empty() {
         None

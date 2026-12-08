@@ -77,7 +77,7 @@ impl Language {
 /// `tables` 是各表格（design/table.rs）的持久化段：table_id → 组件自定义 JSON
 /// （schema 由 table.rs 自管，本模块只负责存取，保持解耦）。缺字段由
 /// `#[serde(default)]` 兜底，旧文件向后兼容。
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UiState {
     #[serde(default)]
     pub theme: ThemeMode,
@@ -85,16 +85,6 @@ pub struct UiState {
     pub language: Language,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub tables: std::collections::BTreeMap<String, serde_json::Value>,
-}
-
-impl Default for UiState {
-    fn default() -> Self {
-        UiState {
-            theme: ThemeMode::default(),
-            language: Language::default(),
-            tables: std::collections::BTreeMap::new(),
-        }
-    }
 }
 
 /// Windows 系统应用主题是否偏好深色（AppsUseLightTheme=0 → 深色）。

@@ -332,7 +332,7 @@ enum MenuAction {
 // ── 页面状态 ───────────────────────────────────────────────────
 
 /// 详情面板停靠位（session 内记忆；对齐 React 版可切换右/下）。
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DetailDock {
     Right,
     Bottom,
@@ -723,7 +723,7 @@ impl NetworkPageState {
             if widgets::flat_button(
                 ui,
                 Some(Icon::X),
-                &t!("network.toolbar.kill-process").to_string(),
+                t!("network.toolbar.kill-process").as_ref(),
                 pal.danger.fg,
                 pal.danger_hover(),
                 pal.on_accent,
@@ -741,7 +741,7 @@ impl NetworkPageState {
             if widgets::flat_button(
                 ui,
                 Some(Icon::Download),
-                &t!("network.toolbar.export-csv").to_string(),
+                t!("network.toolbar.export-csv").as_ref(),
                 pal.bg_elev1,
                 pal.hover,
                 pal.fg_primary,
@@ -757,7 +757,7 @@ impl NetworkPageState {
             if widgets::flat_button(
                 ui,
                 Some(Icon::Trash),
-                &t!("network.toolbar.clear-history").to_string(),
+                t!("network.toolbar.clear-history").as_ref(),
                 pal.bg_elev1,
                 pal.hover,
                 pal.fg_primary,

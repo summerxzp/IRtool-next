@@ -137,6 +137,7 @@ impl IrtoolApp {
 
         let mut sysmon = SysmonPageState::default();
         sysmon.refresh_tx = Some(sysmon_refresh_tx);
+        sysmon.load_table_state(&ctx.app_dirs.config_dir());
         // Kick off initial status / config fetch.
         sysmon.refresh_status(&ctx, rt.handle());
 
@@ -1013,13 +1014,29 @@ impl IrtoolApp {
                     self.autoruns.render_detail_panel(ui, &self.ctx, self.rt.handle());
                 });
         } else if self.current_page == Page::Sysmon && self.sysmon.detail_visible {
-            egui::Panel::bottom("sysmon_detail_panel")
-                .default_size(theme::DETAIL_PANEL_HEIGHT)
-                .resizable(true)
-                .frame(theme::panel_frame(egui::Margin::symmetric(8, 4)))
-                .show(ui, |ui| {
-                    self.sysmon.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                });
+            let frame = theme::panel_frame(egui::Margin::symmetric(8, 4));
+            match self.sysmon.detail_dock {
+                DetailDock::Right => {
+                    egui::Panel::right("sysmon_detail_panel_right")
+                        .default_size(420.0)
+                        .size_range(320.0..=680.0)
+                        .resizable(true)
+                        .frame(frame)
+                        .show(ui, |ui| {
+                            self.sysmon.render_detail_panel(ui, &self.ctx, self.rt.handle());
+                        });
+                }
+                DetailDock::Bottom => {
+                    egui::Panel::bottom("sysmon_detail_panel_bottom")
+                        .default_size(280.0)
+                        .size_range(160.0..=520.0)
+                        .resizable(true)
+                        .frame(frame)
+                        .show(ui, |ui| {
+                            self.sysmon.render_detail_panel(ui, &self.ctx, self.rt.handle());
+                        });
+                }
+            }
         } else if self.current_page == Page::Database && self.database.detail_visible {
             egui::Panel::bottom("database_detail_panel")
                 .default_size(theme::DETAIL_PANEL_HEIGHT)
@@ -1039,38 +1056,42 @@ impl IrtoolApp {
         }
 
         // 5. Content area
-        egui::CentralPanel::default()
-            .frame(theme::panel_frame(egui::Margin::ZERO))
-            .show(ui, |ui| match self.current_page {
-                Page::Network => {
-                    self.network.render(ui, &self.ctx, self.rt.handle());
-                }
-                Page::Process => {
-                    self.process
-                        .render(ui, &self.ctx, self.rt.handle(), &self.sysmon.events);
-                }
-                Page::Autoruns => {
-                    self.autoruns.render(ui, &self.ctx, self.rt.handle());
-                }
-                Page::BrowserForensics => {
-                    self.browser_forensics.show(ui, &self.ctx, self.rt.handle());
-                }
-                Page::Sysmon => {
-                    self.sysmon.render(ui, &self.ctx, self.rt.handle());
-                }
-                Page::Monitor => {
-                    self.monitor.render(ui, &self.ctx, self.rt.handle());
-                }
-                Page::Database => {
-                    self.database.render(ui, &self.ctx, self.rt.handle());
-                }
-                Page::Workspace => {
-                    self.workspace.render(ui, &self.ctx, self.rt.handle());
-                }
-                Page::Settings => {
-                    self.settings.render(ui, &self.ctx, self.rt.handle());
-                }
-            });
+        // 固定 id_salt：egui 0.36 的 CentralPanel 走 ui.new_child()（auto_id），
+        // 前方动态增删详情 Panel 会导致 CentralPanel 子树 ID 跳变（右键菜单瞬关/滚动重置）。
+        ui.scope_builder(egui::UiBuilder::new().id_salt("central_panel_root"), |ui| {
+            egui::CentralPanel::default()
+                .frame(theme::panel_frame(egui::Margin::ZERO))
+                .show(ui, |ui| match self.current_page {
+                    Page::Network => {
+                        self.network.render(ui, &self.ctx, self.rt.handle());
+                    }
+                    Page::Process => {
+                        self.process
+                            .render(ui, &self.ctx, self.rt.handle(), &self.sysmon.events);
+                    }
+                    Page::Autoruns => {
+                        self.autoruns.render(ui, &self.ctx, self.rt.handle());
+                    }
+                    Page::BrowserForensics => {
+                        self.browser_forensics.show(ui, &self.ctx, self.rt.handle());
+                    }
+                    Page::Sysmon => {
+                        self.sysmon.render(ui, &self.ctx, self.rt.handle());
+                    }
+                    Page::Monitor => {
+                        self.monitor.render(ui, &self.ctx, self.rt.handle());
+                    }
+                    Page::Database => {
+                        self.database.render(ui, &self.ctx, self.rt.handle());
+                    }
+                    Page::Workspace => {
+                        self.workspace.render(ui, &self.ctx, self.rt.handle());
+                    }
+                    Page::Settings => {
+                        self.settings.render(ui, &self.ctx, self.rt.handle());
+                    }
+                });
+        });
 
         // 6. Startup dialogs (fallback notice + tools check)
         self.render_fallback_notice(&ctx);
@@ -1112,9 +1133,10 @@ impl IrtoolApp {
     /// 退出前清理（由 `eframe::App::on_exit` 与纯 CPU 后端共享）。
     pub fn shutdown(&mut self) {
         tracing::info!("egui frontend exiting");
-        // 持久化 network 表格状态（列宽/密度/排序；P5 范式）
-        self.network
-            .save_table_state(&self.ctx.app_dirs.config_dir());
+        // 持久化已迁移表格状态（列宽/密度/排序）
+        let config_dir = self.ctx.app_dirs.config_dir();
+        self.network.save_table_state(&config_dir);
+        self.sysmon.save_table_state(&config_dir);
         // 重置后台模式，防止下次启动时状态不一致
         let ctx = self.ctx.clone();
         self.rt.block_on(async move {
@@ -1209,8 +1231,8 @@ fn create_tray() -> (Option<tray_icon::TrayIcon>, muda::MenuId, muda::MenuId) {
     use tray_icon::{Icon, TrayIconBuilder};
 
     let menu = Menu::new();
-    let show_item = MenuItem::new(rust_i18n::t!("shell.tray.show").to_string(), true, None);
-    let quit_item = MenuItem::new(rust_i18n::t!("shell.tray.quit").to_string(), true, None);
+    let show_item = MenuItem::new(rust_i18n::t!("shell.tray.show").as_ref(), true, None);
+    let quit_item = MenuItem::new(rust_i18n::t!("shell.tray.quit").as_ref(), true, None);
     let sep = PredefinedMenuItem::separator();
     let _ = menu.append(&show_item);
     let _ = menu.append(&sep);

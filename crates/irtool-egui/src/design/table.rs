@@ -292,6 +292,7 @@ impl TableShell {
         let mut frame_widths: Vec<f32> = Vec::new();
         let mut clicked_col: Option<&'static str> = None;
         let header_click: Option<&'static str> = egui::ScrollArea::horizontal()
+            .id_salt((self.id, "hscroll"))
             .auto_shrink([false, false])
             .show(ui, |ui| {
         // 行/列间距全归零：egui_extras 的行距与列间缝都来自 item_spacing，
@@ -355,7 +356,11 @@ impl TableShell {
                         out.secondary_clicked = Some(index);
                         self.focused = Some(index);
                     }
-                    rresp.context_menu(|ui| menu_hook(ui, index));
+                    // 固定菜单 ID（table_id + 行号）：egui_extras 0.36 的 row.response().id
+                    // 在选中态/前景面板变化时尾部 auto-id 可能跳变，导致右键菜单下一帧瞬关。
+                    egui::Popup::context_menu(&rresp)
+                        .id(table_id.with(("row_ctx_menu", index)))
+                        .show(|ui| menu_hook(ui, index));
                 });
             });
             clicked_col

@@ -83,7 +83,7 @@ pub fn count_chip(
 
 /// 空态（spec §4 EmptyState）：44px 图标位（icon_text 字符充当，fg_tertiary 60%）
 /// + 主文案（section/strong/fg_secondary）+ 引导文案（body/fg_tertiary），
-/// 回答"为什么空 + 下一步"。
+///   回答"为什么空 + 下一步"。
 pub fn empty_state(ui: &mut egui::Ui, pal: &Palette, icon_text: &str, title: &str, hint: &str) {
     ui.vertical_centered(|ui| {
         ui.add_space(28.0);
@@ -134,6 +134,7 @@ use eframe::egui::{Order, Pos2, Stroke};
 /// 胶囊按钮（spec §4 Button）：30px 高、圆角 6、可选图标 + 文字。
 /// `rest` 常态底色（主按钮传 accent、危险按钮传 danger.fg、描边按钮传 surface），
 /// `outline` 描边色（描边按钮传 border，实底按钮传 None）。
+#[allow(clippy::too_many_arguments)]
 pub fn flat_button(
     ui: &mut egui::Ui,
     icon: Option<Icon>,
@@ -183,6 +184,7 @@ pub fn flat_button(
 
 /// 自绘下拉（demo dropdown）：30px 描边胶囊 + ChevronDown，弹层 Area + 阴影。
 /// `slot` 为互斥开合槽（同屏只开一个下拉），调用方持有 `open: &mut Option<u8>`。
+#[allow(clippy::too_many_arguments)]
 pub fn dropdown<S: AsRef<str>>(
     ui: &mut egui::Ui,
     id: &'static str,
@@ -225,9 +227,7 @@ pub fn dropdown<S: AsRef<str>>(
     let mut selected = None;
     if *open == Some(slot) {
         selected = show_menu(ui.ctx(), id, rect, model, current, pal);
-        if selected.is_some() {
-            *open = None;
-        } else if !clicked && ui.ctx().input(|i| i.pointer.any_click()) {
+        if selected.is_some() || (!clicked && ui.ctx().input(|i| i.pointer.any_click())) {
             *open = None;
         }
     }

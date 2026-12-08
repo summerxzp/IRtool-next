@@ -132,8 +132,8 @@
 
 | 序 | 页面 | 行数 | 备注 |
 |---|---|---|---|
-| 1 | network | 1292 | P5 完成 |
-| 2 | sysmon | 1367 | 对应 React 日志采集页，实时流主战场 |
+| 1 | network | 1292 | P5 完成 ✅ |
+| 2 | sysmon | 1367 | P6-2 完成 ✅（TableShell + EventRow 零分配 store + Sysmon 状态横幅 + 右/底详情停靠 + 22 类事件 role 对齐 + 全量 i18n + `tests/p6_sysmon_table.rs` kittest 全绿） |
 | 3 | autoruns | 1345 | 分类树 |
 | 4 | process | 1365 | 进程树 |
 | 5 | database | 1180 | 修 W11（raw_json 重复解析） |
