@@ -365,6 +365,11 @@ impl AutorunsPageState {
         self.shell.save_table_state(config_dir);
     }
 
+    pub fn set_search(&mut self, query: String) {
+        self.search = query;
+        self.view_dirty = true;
+    }
+
     // ── 数据接入（EventBus / 异步通道 → store）────────────────
 
     /// 全量替换条目并同步重建预格式化行缓存、分类列表与统计数。

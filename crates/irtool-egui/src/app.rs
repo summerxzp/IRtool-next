@@ -18,7 +18,7 @@ use crate::pages::{
     database::{DatabasePageState, DbRefresh},
     monitor::{MonitorPageState, MonitorRefresh},
     network::{DetailDock, NetworkPageState},
-    process::ProcessPageState,
+    process::{ProcessNavTarget, ProcessPageState},
     settings::{SettingsPageState, SettingsRefresh},
     sysmon::{SysmonPageState, SysmonRefresh},
     workspace::{WorkspacePageState, WorkspaceRefresh},
@@ -146,8 +146,9 @@ impl IrtoolApp {
         monitor.refresh_tx = Some(monitor_refresh_tx);
         monitor.trigger_config_load(&ctx, rt.handle());
 
-        // 进程页：首次加载快照
+        // 进程页：首次加载快照 + 恢复表格列宽/密度/排序
         let mut process = ProcessPageState::default();
+        process.load_table_state(&ctx.app_dirs.config_dir());
         process.trigger_refresh(&ctx, rt.handle());
 
         let database = DatabasePageState {
@@ -892,7 +893,7 @@ impl IrtoolApp {
         // 4. Stats bar (bottom, always at the very bottom；壳：elev-1 底 + 顶缘分隔线)
         if matches!(
             self.current_page,
-            Page::Network | Page::Autoruns | Page::Sysmon | Page::Database | Page::Workspace
+            Page::Network | Page::Process | Page::Autoruns | Page::Sysmon | Page::Database | Page::Workspace
         ) {
             egui::Panel::bottom("stats_bar")
                 .frame(dtheme::shell_panel_frame(egui::Margin::symmetric(16, 6)))
@@ -916,6 +917,7 @@ impl IrtoolApp {
                                 .color(dtheme::palette().fg_tertiary),
                         );
                     }
+                    Page::Process => self.process.render_stats_bar(ui),
                     Page::Autoruns => self.autoruns.render_stats_bar(ui),
                     Page::Sysmon => self.sysmon.render_stats_bar(ui),
                     Page::Database => self.database.render_stats_bar(ui),
@@ -956,14 +958,31 @@ impl IrtoolApp {
             && self.process.detail_visible
             && self.process.selected_pid.is_some()
         {
-            egui::Panel::bottom("process_detail_panel")
-                .default_size(theme::DETAIL_PANEL_HEIGHT)
-                .resizable(true)
-                .frame(theme::panel_frame(egui::Margin::symmetric(8, 4)))
-                .show(ui, |ui| {
-                    self.process
-                        .render_detail_panel(ui, &self.ctx, self.rt.handle(), &self.sysmon.events);
-                });
+            let frame = theme::panel_frame(egui::Margin::symmetric(8, 4));
+            match self.process.detail_dock {
+                DetailDock::Right => {
+                    egui::Panel::right("process_detail_panel_right")
+                        .default_size(420.0)
+                        .size_range(320.0..=680.0)
+                        .resizable(true)
+                        .frame(frame)
+                        .show(ui, |ui| {
+                            self.process
+                                .render_detail_panel(ui, &self.ctx, self.rt.handle(), &self.sysmon.events);
+                        });
+                }
+                DetailDock::Bottom => {
+                    egui::Panel::bottom("process_detail_panel_bottom")
+                        .default_size(280.0)
+                        .size_range(160.0..=520.0)
+                        .resizable(true)
+                        .frame(frame)
+                        .show(ui, |ui| {
+                            self.process
+                                .render_detail_panel(ui, &self.ctx, self.rt.handle(), &self.sysmon.events);
+                        });
+                }
+            }
         } else if self.current_page == Page::Autoruns
             && self.autoruns.detail_visible
             && self.autoruns.selected_id.is_some()
@@ -992,7 +1011,7 @@ impl IrtoolApp {
                 }
             }
             if let Some(path) = self.autoruns.take_nav_process_path() {
-                self.process.search = path;
+                self.process.set_search(path);
                 self.current_page = Page::Process;
             }
         } else if self.current_page == Page::Sysmon && self.sysmon.detail_visible {
@@ -1075,6 +1094,27 @@ impl IrtoolApp {
                 });
         });
 
+        // 5b. 消费进程页跨页跳转请求（右键菜单 / 详情 Tab 均可能触发）
+        if let Some(target) = self.process.take_nav_request() {
+            match target {
+                ProcessNavTarget::Network(pid) => {
+                    self.network.set_search(pid.to_string());
+                    self.current_page = Page::Network;
+                }
+                ProcessNavTarget::Sysmon(pid) => {
+                    self.sysmon.set_search(pid.to_string());
+                    self.current_page = Page::Sysmon;
+                }
+                ProcessNavTarget::Autoruns(path) => {
+                    self.autoruns.set_search(path);
+                    self.current_page = Page::Autoruns;
+                }
+                ProcessNavTarget::BrowserForensics => {
+                    self.current_page = Page::BrowserForensics;
+                }
+            }
+        }
+
         // 6. Startup dialogs (fallback notice + tools check)
         self.render_fallback_notice(&ctx);
         self.render_tools_check(&ctx);
@@ -1120,6 +1160,7 @@ impl IrtoolApp {
         self.network.save_table_state(&config_dir);
         self.sysmon.save_table_state(&config_dir);
         self.autoruns.save_table_state(&config_dir);
+        self.process.save_table_state(&config_dir);
         // 重置后台模式，防止下次启动时状态不一致
         let ctx = self.ctx.clone();
         self.rt.block_on(async move {

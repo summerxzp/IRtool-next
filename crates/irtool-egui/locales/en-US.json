@@ -26,6 +26,7 @@
   "process": {
     "toolbar": {
       "refresh": "Refresh",
+      "refreshing": "Refreshing…",
       "view": {
         "list": "List",
         "tree": "Tree"
@@ -38,18 +39,47 @@
       "expand-all": "Expand All",
       "collapse-all": "Collapse All",
       "auto": "Auto",
-      "pause": "Pause"
+      "pause": "Pause",
+      "detail-bottom": "Detail at Bottom",
+      "detail-right": "Detail at Right"
+    },
+    "table": {
+      "pid": "PID",
+      "ppid": "PPID",
+      "name": "Name",
+      "path": "Path",
+      "suspicious": "Suspicious",
+      "waiting-title": "Loading process snapshot",
+      "waiting-hint": "Enumerating running processes…",
+      "no-match-title": "No matching processes",
+      "no-match-hint": "Try adjusting the filter or clearing the search query"
+    },
+    "stats": {
+      "current": "Current",
+      "total": "Total",
+      "suspicious": "Suspicious",
+      "snapshot": "Snapshot %{time}"
+    },
+    "context-menu": {
+      "copy-pid": "Copy PID",
+      "copy-name": "Copy Name",
+      "copy-path": "Copy Path",
+      "view-network": "View Network",
+      "view-autoruns": "View Autoruns"
     },
     "chain": {
       "title": "Process Chain",
-      "empty": "Process exited, chain unavailable"
+      "empty": "Process exited, chain unavailable",
+      "target": "Target",
+      "orphan-tip": "Parent process not in current snapshot"
     },
     "detail": {
       "select-row": "Select a process to view details",
       "path": "Image Path",
       "cmdline": "Command Line",
       "create-time": "Create Time",
-      "snapshot-time": "Snapshot Time"
+      "snapshot-time": "Snapshot Time",
+      "suspicious-reason": "Suspicious Reason"
     },
     "tabs": {
       "chain": "Process Chain",
@@ -60,7 +90,7 @@
     },
     "browser": {
       "not-a-browser": "Selected process is not a browser",
-      "description": "This process is {{browser}}. View browser forensics data including extensions, history, and downloads.",
+      "description": "This process is %{browser}. View browser forensics data including extensions, history, and downloads.",
       "open-forensics": "Open Browser Forensics"
     },
     "association": {
@@ -85,7 +115,7 @@
       "location": "Location"
     },
     "sysmon": {
-      "more": "{{count}} more events"
+      "more": "%{count} more events"
     }
   },
   "status": {

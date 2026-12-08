@@ -135,7 +135,7 @@
 | 1 | network | 1292 | P5 完成 ✅ |
 | 2 | sysmon | 1367 | P6-2 完成 ✅（TableShell + EventRow 零分配 store + Sysmon 状态横幅 + 右/底详情停靠 + 22 类事件 role 对齐 + 全量 i18n + `tests/p6_sysmon_table.rs` kittest 全绿） |
 | 3 | autoruns | 1345 | P6-3 完成 ✅（TableShell + AutorunRow 零分配 store + 分类多选/状态/签名筛选 + 右/底详情停靠 + 批量哈希/Sigcheck/CSV + 进度回传 + 全量 i18n + `tests/p6_autoruns_table.rs` kittest 全绿；同时根治非管理员/非便携模式扫描卡住问题） |
-| 4 | process | 1365 | 进程树 |
+| 4 | process | 1365 | P6-4 完成 ✅（TableShell 列表 + 扁平化 `show_rows` 虚拟树视图 + 持久单通道去竞态 + 右/底详情 5 Tab 关联与跨页直跳 + 全量 i18n + `tests/p6_process_table.rs` kittest 全绿） |
 | 5 | database | 1180 | 修 W11（raw_json 重复解析） |
 | 6 | monitor | 708 | 告警 |
 | 7 | settings | 926 | |

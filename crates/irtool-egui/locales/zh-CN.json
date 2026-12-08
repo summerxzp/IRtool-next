@@ -26,6 +26,7 @@
   "process": {
     "toolbar": {
       "refresh": "刷新",
+      "refreshing": "刷新中…",
       "view": {
         "list": "列表",
         "tree": "树"
@@ -38,18 +39,47 @@
       "expand-all": "展开全部",
       "collapse-all": "收起全部",
       "auto": "自动",
-      "pause": "暂停"
+      "pause": "暂停",
+      "detail-bottom": "详情在下方",
+      "detail-right": "详情在右侧"
+    },
+    "table": {
+      "pid": "PID",
+      "ppid": "PPID",
+      "name": "名称",
+      "path": "路径",
+      "suspicious": "可疑",
+      "waiting-title": "正在加载进程快照",
+      "waiting-hint": "正在枚举系统进程列表，请稍候…",
+      "no-match-title": "没有匹配的进程",
+      "no-match-hint": "尝试调整筛选条件或清空搜索关键词"
+    },
+    "stats": {
+      "current": "当前",
+      "total": "进程总数",
+      "suspicious": "可疑",
+      "snapshot": "快照 %{time}"
+    },
+    "context-menu": {
+      "copy-pid": "复制 PID",
+      "copy-name": "复制进程名",
+      "copy-path": "复制文件路径",
+      "view-network": "查看关联网络",
+      "view-autoruns": "查看关联持久化"
     },
     "chain": {
       "title": "进程链",
-      "empty": "进程已退出，无法追溯"
+      "empty": "进程已退出，无法追溯",
+      "target": "目标",
+      "orphan-tip": "父进程不在当前快照中"
     },
     "detail": {
       "select-row": "选择一个进程查看详情",
       "path": "文件路径",
       "cmdline": "命令行",
       "create-time": "创建时间",
-      "snapshot-time": "快照时间"
+      "snapshot-time": "快照时间",
+      "suspicious-reason": "可疑原因"
     },
     "tabs": {
       "chain": "进程链",
@@ -60,7 +90,7 @@
     },
     "browser": {
       "not-a-browser": "选中的进程不是浏览器",
-      "description": "该进程是 {{browser}}。可查看扩展清单、历史记录、下载记录等浏览器取证数据。",
+      "description": "该进程是 %{browser}。可查看扩展清单、历史记录、下载记录等浏览器取证数据。",
       "open-forensics": "打开浏览器取证"
     },
     "association": {
@@ -85,7 +115,7 @@
       "location": "位置"
     },
     "sysmon": {
-      "more": "还有 {{count}} 条事件"
+      "more": "还有 %{count} 条事件"
     }
   },
   "status": {

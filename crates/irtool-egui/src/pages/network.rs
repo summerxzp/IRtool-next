@@ -423,6 +423,11 @@ impl NetworkPageState {
         self.shell.save_table_state(config_dir);
     }
 
+    pub fn set_search(&mut self, query: String) {
+        self.search = query;
+        self.view_dirty = true;
+    }
+
     // ── 数据接入（EventBus → store，只改数据不碰 UI）────────────
 
     pub fn handle_snapshot(&mut self, payload: NetworkSnapshotPayload) {

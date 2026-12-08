@@ -161,6 +161,7 @@ pub fn table_header_bg() -> Color32 {
 }
 
 /// 行选中底（旧 TABLE_ROW_SELECTED → selected.bg = accent 12% alpha）。
+#[allow(dead_code)]
 pub fn table_row_selected() -> Color32 {
     rt::palette().selected.bg
 }
