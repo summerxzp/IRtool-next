@@ -140,7 +140,95 @@
     "close": "Close"
   },
   "database-search": {
-    "export-csv": "Export CSV"
+    "export-csv": "Export CSV",
+    "toolbar": {
+      "source": "Source",
+      "source-all": "All Sources",
+      "source-sysmon": "Sysmon",
+      "source-dns-client": "DNS Client",
+      "source-pcap": "Pcap",
+      "source-net-monitor": "Net Monitor",
+      "event-type": "Event Type",
+      "type-all": "All Types",
+      "process-name": "Process",
+      "key-field": "IP / Domain",
+      "full-text": "Full Text",
+      "fuzzy-hint": "Fuzzy match",
+      "raw-json-hint": "Search raw_json",
+      "limit": "Limit",
+      "search": "Search",
+      "searching": "Searching…",
+      "reset": "Reset",
+      "load-more": "Load More",
+      "clear": "Clear",
+      "detail-bottom": "Detail at Bottom",
+      "detail-right": "Detail at Right"
+    },
+    "table": {
+      "timestamp": "Time",
+      "type": "Type",
+      "destination": "Destination",
+      "remote-addr": "Remote Addr",
+      "path": "Path",
+      "empty-title": "No database events loaded",
+      "empty-hint": "Adjust filters and click Search to query stored events",
+      "loading-title": "Querying database…",
+      "loading-hint": "Loading and parsing matching events",
+      "no-match-title": "No matching events",
+      "no-match-hint": "Try broadening source, event type, or search filters"
+    },
+    "context-menu": {
+      "copy-dest": "Copy Destination",
+      "copy-remote": "Copy Remote Addr",
+      "copy-path": "Copy Path",
+      "copy-row": "Copy Row"
+    },
+    "detail": {
+      "time": "Time",
+      "process": "Process",
+      "path": "Path",
+      "user": "User",
+      "domain": "Domain",
+      "query-results": "Query Results",
+      "result": "Result",
+      "status": "Status",
+      "source": "Source",
+      "target": "Target",
+      "protocol": "Protocol",
+      "direction": "Direction",
+      "outbound": "Outbound",
+      "inbound": "Inbound",
+      "external": "External",
+      "yes": "Yes",
+      "no": "No",
+      "source-process": "Source Process",
+      "source-path": "Source Path",
+      "target-process": "Target Process",
+      "target-path": "Target Path",
+      "start-address": "Start Address",
+      "start-module": "Start Module",
+      "filename": "Filename",
+      "creation-time": "Creation Time",
+      "dns-ok": "Success (0)",
+      "dns-err": "Error (%{code})",
+      "footer": "Source: %{source} | DB ID: %{id}"
+    },
+    "stats": {
+      "matched": "Matched",
+      "loaded": "Loaded",
+      "total": "Total",
+      "db-size": "DB"
+    },
+    "banner": {
+      "export-success": "Exported %{count} rows to %{path}",
+      "export-failed": "Export failed: %{err}",
+      "clear-success": "Database cleared"
+    },
+    "clear-confirm": {
+      "title": "Confirm Clear Database",
+      "message": "This will delete all stored event records in the database. This action cannot be undone.",
+      "confirm": "Clear"
+    }
   },
   "network": {
     "title": "Network Monitor",

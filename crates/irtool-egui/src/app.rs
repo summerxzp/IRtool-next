@@ -151,10 +151,9 @@ impl IrtoolApp {
         process.load_table_state(&ctx.app_dirs.config_dir());
         process.trigger_refresh(&ctx, rt.handle());
 
-        let database = DatabasePageState {
-            refresh_tx: Some(database_refresh_tx),
-            ..Default::default()
-        };
+        let mut database = DatabasePageState::default();
+        database.refresh_tx = Some(database_refresh_tx);
+        database.load_table_state(&ctx.app_dirs.config_dir());
         database.trigger_initial_load(&ctx, rt.handle());
 
         let workspace = WorkspacePageState {
@@ -1039,13 +1038,29 @@ impl IrtoolApp {
                 }
             }
         } else if self.current_page == Page::Database && self.database.detail_visible {
-            egui::Panel::bottom("database_detail_panel")
-                .default_size(theme::DETAIL_PANEL_HEIGHT)
-                .resizable(true)
-                .frame(theme::panel_frame(egui::Margin::symmetric(8, 4)))
-                .show(ui, |ui| {
-                    self.database.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                });
+            let frame = theme::panel_frame(egui::Margin::symmetric(8, 4));
+            match self.database.detail_dock {
+                DetailDock::Right => {
+                    egui::Panel::right("database_detail_panel_right")
+                        .default_size(420.0)
+                        .size_range(320.0..=680.0)
+                        .resizable(true)
+                        .frame(frame)
+                        .show(ui, |ui| {
+                            self.database.render_detail_panel(ui, &self.ctx, self.rt.handle());
+                        });
+                }
+                DetailDock::Bottom => {
+                    egui::Panel::bottom("database_detail_panel_bottom")
+                        .default_size(280.0)
+                        .size_range(160.0..=520.0)
+                        .resizable(true)
+                        .frame(frame)
+                        .show(ui, |ui| {
+                            self.database.render_detail_panel(ui, &self.ctx, self.rt.handle());
+                        });
+                }
+            }
         } else if self.current_page == Page::Workspace && self.workspace.detail_visible {
             egui::Panel::bottom("workspace_detail_panel")
                 .default_size(theme::DETAIL_PANEL_HEIGHT)
@@ -1161,6 +1176,7 @@ impl IrtoolApp {
         self.sysmon.save_table_state(&config_dir);
         self.autoruns.save_table_state(&config_dir);
         self.process.save_table_state(&config_dir);
+        self.database.save_table_state(&config_dir);
         // 重置后台模式，防止下次启动时状态不一致
         let ctx = self.ctx.clone();
         self.rt.block_on(async move {

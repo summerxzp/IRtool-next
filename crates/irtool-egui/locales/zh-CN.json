@@ -140,7 +140,95 @@
     "close": "关闭"
   },
   "database-search": {
-    "export-csv": "导出 CSV"
+    "export-csv": "导出 CSV",
+    "toolbar": {
+      "source": "来源",
+      "source-all": "全部来源",
+      "source-sysmon": "Sysmon",
+      "source-dns-client": "DNS Client",
+      "source-pcap": "Pcap",
+      "source-net-monitor": "网络监控",
+      "event-type": "事件类型",
+      "type-all": "全部类型",
+      "process-name": "进程名",
+      "key-field": "IP / 域名",
+      "full-text": "全文搜索",
+      "fuzzy-hint": "模糊匹配",
+      "raw-json-hint": "搜索 raw_json",
+      "limit": "数量",
+      "search": "搜索",
+      "searching": "查询中…",
+      "reset": "重置",
+      "load-more": "加载更多",
+      "clear": "清空",
+      "detail-bottom": "详情在下方",
+      "detail-right": "详情在右侧"
+    },
+    "table": {
+      "timestamp": "时间",
+      "type": "类型",
+      "destination": "目标",
+      "remote-addr": "远程地址",
+      "path": "路径",
+      "empty-title": "尚未查询数据库事件",
+      "empty-hint": "设置筛选条件后点击「搜索」加载本地历史事件记录",
+      "loading-title": "正在查询数据库…",
+      "loading-hint": "正在检索并解析匹配事件",
+      "no-match-title": "没有匹配的事件记录",
+      "no-match-hint": "尝试放宽来源、事件类型或关键词筛选条件"
+    },
+    "context-menu": {
+      "copy-dest": "复制目标",
+      "copy-remote": "复制远程地址",
+      "copy-path": "复制路径",
+      "copy-row": "复制行"
+    },
+    "detail": {
+      "time": "时间",
+      "process": "进程",
+      "path": "路径",
+      "user": "用户",
+      "domain": "域名",
+      "query-results": "解析结果",
+      "result": "结果",
+      "status": "状态",
+      "source": "来源",
+      "target": "目标",
+      "protocol": "协议",
+      "direction": "方向",
+      "outbound": "出站",
+      "inbound": "入站",
+      "external": "外连",
+      "yes": "是",
+      "no": "否",
+      "source-process": "源进程",
+      "source-path": "源路径",
+      "target-process": "目标进程",
+      "target-path": "目标路径",
+      "start-address": "起始地址",
+      "start-module": "起始模块",
+      "filename": "文件名",
+      "creation-time": "创建时间",
+      "dns-ok": "成功 (0)",
+      "dns-err": "错误 (%{code})",
+      "footer": "来源: %{source} | DB ID: %{id}"
+    },
+    "stats": {
+      "matched": "已匹配",
+      "loaded": "已加载",
+      "total": "总计",
+      "db-size": "DB"
+    },
+    "banner": {
+      "export-success": "已导出 %{count} 条记录至 %{path}",
+      "export-failed": "导出失败：%{err}",
+      "clear-success": "数据库已清空"
+    },
+    "clear-confirm": {
+      "title": "确认清空数据库",
+      "message": "将删除数据库中所有事件记录。此操作不可撤销。",
+      "confirm": "清空"
+    }
   },
   "network": {
     "title": "网络监控",
