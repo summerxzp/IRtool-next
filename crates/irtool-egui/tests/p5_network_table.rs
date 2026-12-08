@@ -130,7 +130,9 @@ fn shots_dir() -> PathBuf {
 
 fn save_shot(harness: &mut Harness<Bench>, name: &str) {
     let img = harness.render().expect("kittest render failed");
-    let path = shots_dir().join(name);
+    let dir = shots_dir();
+    std::fs::create_dir_all(&dir).expect("create shots dir failed");
+    let path = dir.join(name);
     img.save(&path).expect("save screenshot failed");
     println!("screenshot: {}", path.display());
 }

@@ -83,7 +83,8 @@
 - [x] RDP 会话实测（2026-08-23 用户实测通过：Win10 VM 未开 VT-x/未开 3D 加速，RDP 远程执行，9 页点击/滚动无闪退）
 - [x] 无 GPU 虚拟机实测（wgpu WARP 软件回退可用，同上环境）
 - [x] 记录 release 体积基线：`irtool-egui.exe`（纯 egui 独立入口）19.7MB ← **P8 目标形态实测锚点**；`irtool-tauri.exe`（双前端含 wgpu）27.5MB；参照系：旧 glow 双前端便携 exe 19.2MB（dist/IRTool-v2.0.3-portable），wgpu 增重约 7MB，P8 删 tauri 后预计 ~20MB（方案早期"8–14MB"预期偏乐观，以实测为准）
-- 已验收：release 双目标构建零警告、diff review 无行为/样式变更、运行冒烟 8s 无 panic、RDP/VM 实测通过 ✅（2026-08-23 P1 完结）
+- [x] 纯 CPU 兜底后端 POC 与三级渲染降级（2026-12-08）：新增 `cpu_backend/`（`winit 0.30` + `egui-winit 0.36` + `softbuffer 0.4` 纯 GDI 绘屏 + 自研 MIT CPU 光栅化器），实现 `wgpu 硬件 → wgpu WARP → 纯 CPU softbuffer` 三级自动降级（支持 `--renderer=auto|wgpu|warp|cpu` / `IRTOOL_RENDERER`）；补全 `design/fonts.rs` 便携目录与多 CJK 字体候选链+命中日志；`event_bridge.rs` 接入软件渲染 66ms 合并节流。实测 `--renderer=cpu` 可用（零 DirectX/OpenGL/Vulkan 依赖），满足老 Win Server / 极端无 GPU 环境保底。
+- 已验收：release 双目标构建零警告、diff review 无行为/样式变更、运行冒烟 8s 无 panic、RDP/VM 实测通过 ✅（2026-08-23 P1 完结；2026-12-08 增补纯 CPU 兜底 POC 通过 ✅）
 - 已知行为差异（0.31→0.36，观察即可）：默认字号 12.5→13.0（未补偿，P2 字号阶梯统一处理）；面板出现动画；pixels_per_point→zoom 映射基准微差
 - P1 实测发现的功能问题（转 P7）：① autoruns 采集"扫描中"卡住（VM 普通权限复现，疑似无提权相关，UAC 落地后复测）；② egui 独立入口无 UAC manifest（requireAdministrator 仅嵌在 tauri exe）
 
@@ -224,8 +225,8 @@ Button / IconButton / Badge(severity 五级，对齐主项目 severity 规范) /
 
 | 风险 | 对策 |
 |---|---|
-| wgpu 在老 GPU / RDP / VM 失败 | P1 阶段专项实测清单（RDP 会话、无 GPU VM、60Hz/高刷屏）；wgpu 失败时尝试 WARP 软件适配器；极端情况保留 glow 作为编译期备选（不进常规发布） |
-| CJK 字体缺失（LTSC 精简系统） | 字体候选链（msyh → msyhbd → simhei → egui 默认），启动日志记录实际命中字体 |
+| wgpu 在老 GPU / RDP / VM / 无 D3D12 服务器失败 | 三级自动降级：`wgpu` 预检硬件适配器 → 显式 `WARP` 软件适配器 → 纯 CPU `softbuffer`（GDI/DIB，零 DirectX/OpenGL 依赖）；支持 `--renderer=auto\|wgpu\|warp\|cpu` 与 `IRTOOL_RENDERER`；软件模式下 `EventBridge` 自动 66ms 合并节流 |
+| CJK 字体缺失（LTSC / 英文 Win Server） | 便携 `<exe>/fonts/` 优先 + 系统候选链（msyh → msyhbd → simhei → simsun → msjh → msgothic → egui 默认），启动日志记录实际命中字体（已在 `design/fonts.rs` 落地） |
 | AV / EDR 误报 | 不加壳（禁 UPX）、不嵌可疑资源、终验 VT 抽查；如条件允许申请代码签名证书 |
 | 0.31→0.36 升级 breaking 面超预期 | demo 已在 0.36 验证核心 API；P1 独立 PR，可整体回退 |
 | 单人迁移疲劳（9 页 × 范式执行） | 每页独立 PR、React 保底可随时停；P5 范式固化后机械执行 |

@@ -16,6 +16,9 @@ irtool-browser-forensics = { path = "../irtool-browser-forensics" }
 eframe = { version = "0.36", default-features = false, features = ["default_fonts", "wgpu", "accesskit"] }
 egui_extras = { version = "0.36", features = ["svg"] }
 egui = "0.36"
+egui-winit = { version = "0.36", default-features = false, features = ["arboard", "links"] }
+winit = "0.30"
+softbuffer = "0.4"
 
 arboard = "3"
 regex = { workspace = true }

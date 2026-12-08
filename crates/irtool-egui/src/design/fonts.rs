@@ -71,37 +71,101 @@ pub fn table_style() -> TextStyle {
     TextStyle::Name("design-table".into())
 }
 
-/// 安装字族兜底链（spec §3.1，逻辑自 demo main.rs 验证版搬运）：
-/// - Proportional：msyh.ttc 置首，内置 Ubuntu-Light 留链尾兜底；不引 simsun/simhei。
-/// - Monospace：consola.ttf 置首，缺字回落雅黑。
+/// 便携目录自定义字体查找（`<exe_dir>/fonts/` 下优先匹配）。
+fn find_bundled_font(names: &[&str]) -> Option<(std::path::PathBuf, Vec<u8>)> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let fonts_dir = exe_dir.join("fonts");
+    if !fonts_dir.is_dir() {
+        return None;
+    }
+    for name in names {
+        let path = fonts_dir.join(name);
+        if let Ok(bytes) = std::fs::read(&path) {
+            return Some((path, bytes));
+        }
+    }
+    None
+}
+
+/// 按候选路径顺序读取首个可用字体。
+fn load_first_font(bundled_names: &[&str], system_paths: &[&str]) -> Option<(String, Vec<u8>)> {
+    if let Some((path, bytes)) = find_bundled_font(bundled_names) {
+        return Some((path.display().to_string(), bytes));
+    }
+    for path in system_paths {
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some(((*path).to_string(), bytes));
+        }
+    }
+    None
+}
+
+/// 安装字族兜底链（spec §3.1 + 风险对策 §7）：
+/// - Proportional：优先 `<exe>/fonts/` 便携字体，其次系统 CJK 候选链
+///   （msyh → msyhbd → simhei → simsun → msjh → msgothic），内置字体留链尾兜底。
+/// - Monospace：consola → cour → lucon，缺字回落已命中的 CJK 字体。
+/// - 启动日志记录实际命中路径，便于精简 LTSC / 英文 Win Server 排障。
 pub fn install_fonts(ctx: &Context) {
     let mut defs = FontDefinitions::default();
 
-    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\msyh.ttc") {
+    const CJK_BUNDLED: &[&str] = &[
+        "msyh.ttc",
+        "NotoSansSC-Regular.otf",
+        "NotoSansSC-Regular.ttf",
+        "cjk.ttf",
+    ];
+    const CJK_SYSTEM: &[&str] = &[
+        r"C:\Windows\Fonts\msyh.ttc",     // Microsoft YaHei
+        r"C:\Windows\Fonts\msyhbd.ttc",   // Microsoft YaHei Bold
+        r"C:\Windows\Fonts\simhei.ttf",   // SimHei
+        r"C:\Windows\Fonts\simsun.ttc",   // SimSun
+        r"C:\Windows\Fonts\msjh.ttc",     // Microsoft JhengHei
+        r"C:\Windows\Fonts\msgothic.ttc", // MS Gothic
+    ];
+
+    let mut has_cjk = false;
+    if let Some((path, bytes)) = load_first_font(CJK_BUNDLED, CJK_SYSTEM) {
+        tracing::info!(font = %path, "loaded CJK proportional font");
         defs.font_data.insert(
-            "yahei".into(),
+            "cjk_primary".into(),
             std::sync::Arc::new(egui::FontData::from_owned(bytes)),
         );
         defs.families
             .entry(egui::FontFamily::Proportional)
             .or_default()
-            .insert(0, "yahei".into());
+            .insert(0, "cjk_primary".into());
+        has_cjk = true;
+    } else {
+        tracing::warn!("no CJK font found in portable fonts/ or C:\\Windows\\Fonts; falling back to egui default");
     }
 
-    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\consola.ttf") {
+    const MONO_BUNDLED: &[&str] = &["consola.ttf", "JetBrainsMono-Regular.ttf", "mono.ttf"];
+    const MONO_SYSTEM: &[&str] = &[
+        r"C:\Windows\Fonts\consola.ttf", // Consolas
+        r"C:\Windows\Fonts\cour.ttf",    // Courier New
+        r"C:\Windows\Fonts\lucon.ttf",   // Lucida Console
+    ];
+
+    if let Some((path, bytes)) = load_first_font(MONO_BUNDLED, MONO_SYSTEM) {
+        tracing::info!(font = %path, "loaded monospace font");
         defs.font_data.insert(
-            "consolas".into(),
+            "mono_primary".into(),
             std::sync::Arc::new(egui::FontData::from_owned(bytes)),
         );
         defs.families
             .entry(egui::FontFamily::Monospace)
             .or_default()
-            .insert(0, "consolas".into());
+            .insert(0, "mono_primary".into());
+    } else {
+        tracing::warn!("no system monospace font found; falling back to egui default");
     }
-    defs.families
-        .entry(egui::FontFamily::Monospace)
-        .or_default()
-        .push("yahei".into());
+
+    if has_cjk {
+        defs.families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push("cjk_primary".into());
+    }
 
     ctx.set_fonts(defs);
 }

@@ -695,6 +695,16 @@ impl IrtoolApp {
         self.tools_check_open = open;
     }
 
+    /// 标记当前处于软件渲染（WARP / 纯 CPU），降低高频事件流重绘密度。
+    pub fn set_software_renderer(&mut self, is_software: bool) {
+        let ms = if is_software {
+            crate::event_bridge::SOFTWARE_REPAINT_INTERVAL_MS
+        } else {
+            crate::event_bridge::HARDWARE_REPAINT_INTERVAL_MS
+        };
+        self.event_bridge.set_min_repaint_interval_ms(ms);
+    }
+
     /// 请求退出：异步检查后台监控模式，根据结果决定隐藏到托盘或直接退出。
     pub fn request_exit(&mut self) {
         if self.exit_check_pending {
@@ -721,8 +731,9 @@ fn tool_label(id: &str) -> &str {
     }
 }
 
-impl eframe::App for IrtoolApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl IrtoolApp {
+    /// 主 UI 帧渲染逻辑（由 `eframe::App::ui` 与纯 CPU `softbuffer` 兜底后端共享）。
+    pub fn render_ui(&mut self, ui: &mut egui::Ui) {
         // eframe 0.36: App::update(ctx) -> App::ui(&mut Ui)，Context 从 Ui 取。
         let ctx = ui.ctx().clone();
 
@@ -1098,7 +1109,8 @@ impl eframe::App for IrtoolApp {
         ctx.request_repaint_after(Duration::from_millis(1000));
     }
 
-    fn on_exit(&mut self) {
+    /// 退出前清理（由 `eframe::App::on_exit` 与纯 CPU 后端共享）。
+    pub fn shutdown(&mut self) {
         tracing::info!("egui frontend exiting");
         // 持久化 network 表格状态（列宽/密度/排序；P5 范式）
         self.network
@@ -1109,6 +1121,16 @@ impl eframe::App for IrtoolApp {
             let svc = MonitorService { ctx: &ctx };
             let _ = svc.exit_background().await;
         });
+    }
+}
+
+impl eframe::App for IrtoolApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_ui(ui);
+    }
+
+    fn on_exit(&mut self) {
+        self.shutdown();
     }
 }
 
