@@ -137,7 +137,7 @@
 | 3 | autoruns | 1345 | P6-3 完成 ✅（TableShell + AutorunRow 零分配 store + 分类多选/状态/签名筛选 + 右/底详情停靠 + 批量哈希/Sigcheck/CSV + 进度回传 + 全量 i18n + `tests/p6_autoruns_table.rs` kittest 全绿；同时根治非管理员/非便携模式扫描卡住问题） |
 | 4 | process | 1365 | P6-4 完成 ✅（TableShell 列表 + 扁平化 `show_rows` 虚拟树视图 + 持久单通道去竞态 + 右/底详情 5 Tab 关联与跨页直跳 + 全量 i18n + `tests/p6_process_table.rs` kittest 全绿） |
 | 5 | database | 1180 | P6-5 完成 ✅（清零 W11：`spawn_blocking` 一次性解析 `raw_json` + `DbRow` 零分配预格式化；`TableShell` + 两行胶囊筛选栏 + 修正 `has_more` 分页双计 + 语义色对齐 §7 + 右/底详情停靠 + 全量 i18n + `tests/p6_database_table.rs` kittest 全绿） |
-| 6 | monitor | 708 | 告警 |
+| 6 | monitor | 1365 | P6-6 完成 ✅（7 卡片仪表盘 + 4×2 遥测格 + `AppEvent::MonitorAlert` 实时告警 200 环形缓冲 + 持久化草稿输入 + 事件胶囊开关 + 居中 DNS/SNI 弹窗与进入后台确认框 + 规则直跳设置 + 3 列快速预设 + 全量 i18n + `tests/p6_monitor_page.rs` kittest 全绿） |
 | 7 | settings | 926 | |
 | 8 | workspace | 2366 | 修 S8（规则持久化）、S7（恶意 IP 配置化） |
 | 9 | browser_forensics | 1672 | React 侧 3963 行差距最大，最后攻坚（CDP 捕获控制、扩展归因等） |

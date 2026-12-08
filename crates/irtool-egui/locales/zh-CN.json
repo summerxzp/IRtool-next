@@ -230,6 +230,101 @@
       "confirm": "清空"
     }
   },
+  "monitor-page": {
+    "status": {
+      "title": "运行状态",
+      "enter-bg": "进入后台模式",
+      "exit-bg": "退出后台模式",
+      "mode": "模式",
+      "mode-bg": "后台运行",
+      "mode-fg": "前台",
+      "uptime": "运行时长",
+      "events-written": "事件写入",
+      "events-dropped": "事件丢弃",
+      "last-event": "最后事件",
+      "db-records": "数据库记录",
+      "db-size": "数据库大小",
+      "last-error": "最后错误"
+    },
+    "alerts": {
+      "title": "实时告警",
+      "clear": "清空告警",
+      "empty": "暂无触发的告警记录"
+    },
+    "storage": {
+      "title": "存储配置",
+      "retention-days": "保留天数",
+      "retention-hint": "0 = 永久保留",
+      "max-size": "大小限制",
+      "max-size-hint": "MB，0 = 不限制",
+      "db-path": "存储路径",
+      "db-path-hint": "留空使用默认路径",
+      "save": "保存配置",
+      "saving": "保存中…"
+    },
+    "events": {
+      "title": "日志采集事件",
+      "configure": "配置",
+      "persist-label": "持久化事件类型：",
+      "dns": "DNS 查询",
+      "network_connect": "网络连接",
+      "create_remote_thread": "远程线程",
+      "file_create": "文件创建",
+      "tls_sni": "TLS SNI",
+      "dns_pcap": "DNS 抓包"
+    },
+    "network": {
+      "title": "网络监控",
+      "capture-duration": "抓包时长",
+      "duration-hint": "秒，0 = 不限制",
+      "cmdline-enrich": "命令行富化",
+      "enrich-off": "关闭",
+      "enrich-bg": "后台"
+    },
+    "rules": {
+      "title": "规则与通知",
+      "empty": "暂无监控规则，请在 设置 → 告警规则 中添加",
+      "go-settings": "前往设置",
+      "unnamed": "未命名规则",
+      "enabled": "启用",
+      "disabled": "禁用",
+      "popup": "弹窗",
+      "feishu": "飞书",
+      "popup-duration": "弹窗时长",
+      "popup-duration-hint": "秒，0 = 不自动关闭"
+    },
+    "presets": {
+      "title": "快速预设",
+      "low": "低开销",
+      "low-desc": "Sysmon DNS + 网络连接，PCAP 关闭，仅持久化核心外连/DNS",
+      "balanced": "均衡",
+      "balanced-desc": "DNS + 网络连接 + 远程线程 + 文件创建，PCAP DNS/SNI 关闭",
+      "deep": "深度捕获",
+      "deep-desc": "全量持久化事件 + 开启 PCAP DNS 抓包与 TLS SNI 提取",
+      "apply-save": "应用并保存",
+      "hint": "预设仅修改配置草稿，点击「应用并保存」后生效"
+    },
+    "bg-dialog": {
+      "title": "进入后台监控模式",
+      "desc": "进入后台模式后，主窗口将隐藏到系统托盘，前端不再实时渲染新事件，但数据采集、持久化入库和告警检测会持续运行。\n\n点击托盘图标可随时恢复窗口查看数据。",
+      "confirm": "确认进入"
+    },
+    "dns-sni-dialog": {
+      "title": "DNS / SNI 配置",
+      "desc": "额外的网络层采集选项，开销较高，请按需开启",
+      "pcap-dns": "PCAP DNS 抓包",
+      "pcap-dns-desc": "从网卡层捕获 UDP:53 DNS 报文，覆盖 Go/dig 等不走系统 API 的工具",
+      "tls-sni": "TLS SNI 提取",
+      "tls-sni-desc": "从 TLS 握手中提取域名，覆盖浏览器 DoH 等场景",
+      "high-cost": "较高开销"
+    },
+    "banner": {
+      "save-success": "监控配置已保存",
+      "preset-applied": "已应用预设：%{name}",
+      "bg-entered": "已进入后台监控模式",
+      "bg-exited": "已退出后台监控模式"
+    }
+  },
   "network": {
     "title": "网络监控",
     "toolbar": {

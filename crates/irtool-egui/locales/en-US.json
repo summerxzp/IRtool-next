@@ -230,6 +230,101 @@
       "confirm": "Clear"
     }
   },
+  "monitor-page": {
+    "status": {
+      "title": "Runtime Status",
+      "enter-bg": "Enter Background",
+      "exit-bg": "Exit Background",
+      "mode": "Mode",
+      "mode-bg": "Background",
+      "mode-fg": "Foreground",
+      "uptime": "Uptime",
+      "events-written": "Events Written",
+      "events-dropped": "Events Dropped",
+      "last-event": "Last Event",
+      "db-records": "DB Records",
+      "db-size": "DB Size",
+      "last-error": "Last Error"
+    },
+    "alerts": {
+      "title": "Live Alerts",
+      "clear": "Clear Alerts",
+      "empty": "No alerts triggered yet"
+    },
+    "storage": {
+      "title": "Storage Settings",
+      "retention-days": "Retention Days",
+      "retention-hint": "0 = keep forever",
+      "max-size": "Size Limit",
+      "max-size-hint": "MB, 0 = unlimited",
+      "db-path": "DB Path",
+      "db-path-hint": "Leave empty for default path",
+      "save": "Save Config",
+      "saving": "Saving…"
+    },
+    "events": {
+      "title": "Log Collection Events",
+      "configure": "Configure",
+      "persist-label": "Persisted event types:",
+      "dns": "DNS Query",
+      "network_connect": "Network Connect",
+      "create_remote_thread": "Remote Thread",
+      "file_create": "File Create",
+      "tls_sni": "TLS SNI",
+      "dns_pcap": "DNS Capture"
+    },
+    "network": {
+      "title": "Network Monitor",
+      "capture-duration": "Capture Duration",
+      "duration-hint": "sec, 0 = unlimited",
+      "cmdline-enrich": "Cmdline Enrich",
+      "enrich-off": "Off",
+      "enrich-bg": "Background"
+    },
+    "rules": {
+      "title": "Rules & Notifications",
+      "empty": "No monitor rules configured. Add rules in Settings -> Alert Rules.",
+      "go-settings": "Open Settings",
+      "unnamed": "Unnamed Rule",
+      "enabled": "Enabled",
+      "disabled": "Disabled",
+      "popup": "Popup",
+      "feishu": "Feishu",
+      "popup-duration": "Popup Duration",
+      "popup-duration-hint": "sec, 0 = manual close"
+    },
+    "presets": {
+      "title": "Quick Presets",
+      "low": "Low Overhead",
+      "low-desc": "Sysmon DNS + Network Connect, PCAP disabled, minimal persistence",
+      "balanced": "Balanced",
+      "balanced-desc": "DNS + Network Connect + Remote Thread + File Create, PCAP off",
+      "deep": "Deep Capture",
+      "deep-desc": "All persisted events + PCAP DNS capture and TLS SNI extraction",
+      "apply-save": "Apply & Save",
+      "hint": "Presets update draft settings; click Apply & Save to persist"
+    },
+    "bg-dialog": {
+      "title": "Enter Background Mode",
+      "desc": "The main window will hide to the system tray while collection, SQLite persistence, and alert rules keep running.\n\nClick the tray icon anytime to restore the window.",
+      "confirm": "Confirm"
+    },
+    "dns-sni-dialog": {
+      "title": "DNS / SNI Configuration",
+      "desc": "Additional network-layer capture options with higher CPU overhead",
+      "pcap-dns": "PCAP DNS Capture",
+      "pcap-dns-desc": "Capture UDP:53 packets directly at NIC level (covers Go/dig bypassing OS DNS API)",
+      "tls-sni": "TLS SNI Extraction",
+      "tls-sni-desc": "Extract hostnames from TLS ClientHello handshakes (covers browser DoH)",
+      "high-cost": "High Overhead"
+    },
+    "banner": {
+      "save-success": "Monitor configuration saved",
+      "preset-applied": "Preset applied: %{name}",
+      "bg-entered": "Entered background monitoring mode",
+      "bg-exited": "Exited background monitoring mode"
+    }
+  },
   "network": {
     "title": "Network Monitor",
     "toolbar": {

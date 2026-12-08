@@ -17,7 +17,8 @@ pub use irtool_sysmon::{EventConfigEntry, SysmonEvent, SysmonEventType, SysmonSt
 
 // ── Monitor ──
 pub use irtool_monitor::{
-    Alert, EventPage, EventQuery, EventSource, MonitorConfig, MonitorEvent, MonitorRule, NotifyConfig, RuntimeTelemetry,
+    Alert, EventPage, EventQuery, EventSource, MonitorConfig, MonitorEvent, MonitorRule, NotifyConfig, RuntimeMode,
+    RuntimeTelemetry,
 };
 
 // ── Pcap ──

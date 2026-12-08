@@ -253,6 +253,7 @@ impl IrtoolApp {
                     alert.event_type,
                     alert.key_field
                 );
+                self.monitor.push_alert(&alert);
             }
             AppEvent::BrowserMaliciousConnection(payload) => {
                 tracing::info!(
@@ -1096,6 +1097,9 @@ impl IrtoolApp {
                     }
                     Page::Monitor => {
                         self.monitor.render(ui, &self.ctx, self.rt.handle());
+                        if self.monitor.take_nav_settings() {
+                            self.current_page = Page::Settings;
+                        }
                     }
                     Page::Database => {
                         self.database.render(ui, &self.ctx, self.rt.handle());
