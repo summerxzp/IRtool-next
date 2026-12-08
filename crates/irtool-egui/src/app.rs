@@ -161,10 +161,8 @@ impl IrtoolApp {
             ..Default::default()
         };
 
-        let settings = SettingsPageState {
-            refresh_tx: Some(settings_refresh_tx),
-            ..Default::default()
-        };
+        let mut settings = SettingsPageState::default();
+        settings.refresh_tx = Some(settings_refresh_tx);
 
         // network 页（P5 范式页）：启动时恢复表格持久化状态（列宽/密度/排序）
         let mut network = NetworkPageState::default();
