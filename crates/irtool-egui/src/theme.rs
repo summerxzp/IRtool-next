@@ -108,6 +108,7 @@ pub fn bg_elevated() -> Color32 {
 }
 
 /// 主文字（旧 FG_PRIMARY → --fg-primary）。
+#[allow(dead_code)]
 pub fn fg_primary() -> Color32 {
     rt::palette().fg_primary
 }

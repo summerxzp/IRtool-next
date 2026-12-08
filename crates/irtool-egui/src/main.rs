@@ -4,5 +4,5 @@ fn main() {
     if irtool_egui::uac::maybe_relaunch_elevated() {
         return;
     }
-    irtool_egui::run(irtool_egui::StartupMode::Normal);
+    irtool_egui::run();
 }

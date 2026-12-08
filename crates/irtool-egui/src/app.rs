@@ -24,11 +24,6 @@ use crate::pages::{
     workspace::{WorkspacePageState, WorkspaceRefresh},
 };
 use crate::theme;
-use crate::StartupMode;
-
-/// WebView2 下载页地址（微软官方）。
-const WEBVIEW2_DOWNLOAD_URL: &str =
-    "https://developer.microsoft.com/zh-cn/microsoft-edge/webview2?form=MA13LH#download";
 
 /// The main egui application struct.
 pub struct IrtoolApp {
@@ -44,11 +39,9 @@ pub struct IrtoolApp {
 
     // Global state
     pub is_admin: bool,
-    pub is_fallback: bool,
     theme_applied: bool,
 
     // Startup dialogs
-    fallback_notice_open: bool,
     tools_check_open: bool,
     tools_status: Vec<ToolStatus>,
     tools_downloading: bool,
@@ -114,7 +107,6 @@ impl IrtoolApp {
         ctx: AppContext,
         event_bridge: EventBridge,
         rt: tokio::runtime::Runtime,
-        mode: StartupMode,
         log_guard: tracing_appender::non_blocking::WorkerGuard,
         single_instance_guard: crate::single_instance::SingleInstanceGuard,
     ) -> Self {
@@ -195,9 +187,7 @@ impl IrtoolApp {
             current_page: Page::Network,
             sidebar_expanded: false,
             is_admin,
-            is_fallback: mode == StartupMode::Fallback,
             theme_applied: false,
-            fallback_notice_open: mode == StartupMode::Fallback,
             tools_check_open: false,
             tools_status: Vec::new(),
             tools_downloading: false,
@@ -362,77 +352,6 @@ impl IrtoolApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
-    }
-
-    /// Fallback 通知弹窗：告知用户因 WebView2 缺失而降级到备用界面。
-    fn render_fallback_notice(&mut self, ctx: &egui::Context) {
-        if !self.fallback_notice_open {
-            return;
-        }
-        let mut open = self.fallback_notice_open;
-        let mut know_clicked = false;
-        let heading = rust_i18n::t!("shell.fallback.heading");
-        let desc = rust_i18n::t!("shell.fallback.desc");
-        let install_hint = rust_i18n::t!("shell.fallback.install-hint");
-        let rec_title = rust_i18n::t!("shell.fallback.rec-title");
-        let rec_detail = rust_i18n::t!("shell.fallback.rec-detail");
-        let open_dl = rust_i18n::t!("shell.fallback.open-download-page");
-        egui::Window::new(rust_i18n::t!("shell.fallback.title"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .min_width(420.0)
-            .max_width(520.0)
-            .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("ℹ").size(20.0).color(theme::semantic_warning()));
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new(heading.as_ref()).strong().size(14.0));
-                    });
-                    ui.add_space(8.0);
-
-                    ui.label(egui::RichText::new(desc.as_ref()).size(12.0).color(theme::fg_secondary()));
-                    ui.add_space(10.0);
-
-                    ui.label(
-                        egui::RichText::new(install_hint.as_ref())
-                            .size(12.0)
-                            .color(theme::fg_primary()),
-                    );
-                    ui.add_space(4.0);
-
-                    // 推荐选项说明
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(rec_title.as_ref())
-                                .size(11.0)
-                                .color(theme::fg_secondary()),
-                        );
-                        ui.label(
-                            egui::RichText::new(rec_detail.as_ref())
-                                .size(11.0)
-                                .color(theme::fg_tertiary()),
-                        );
-                    });
-                    ui.add_space(10.0);
-
-                    ui.horizontal(|ui| {
-                        if ui.button(open_dl.as_ref()).clicked() {
-                            let _ = webbrowser::open(WEBVIEW2_DOWNLOAD_URL);
-                        }
-                        ui.add_space((ui.available_width() - 60.0).max(0.0));
-                        if ui.button(rust_i18n::t!("shell.fallback.ok").as_ref()).clicked() {
-                            know_clicked = true;
-                        }
-                    });
-                });
-            });
-        if know_clicked {
-            open = false;
-        }
-        self.fallback_notice_open = open;
     }
 
     /// 外部工具检测弹窗：参考主 UI ToolsCheckDialog 实现。
@@ -1206,8 +1125,7 @@ impl IrtoolApp {
             }
         }
 
-        // 6. Startup dialogs (fallback notice + tools check)
-        self.render_fallback_notice(&ctx);
+        // 6. Startup dialogs (tools check)
         self.render_tools_check(&ctx);
 
         // 6b. Exit confirmation dialog (background monitoring running)
@@ -1360,7 +1278,7 @@ fn create_tray() -> (Option<tray_icon::TrayIcon>, muda::MenuId, muda::MenuId) {
     let quit_id = quit_item.id().clone();
 
     // 加载图标（与窗口图标相同的 PNG）
-    let icon_bytes = include_bytes!("../../irtool-tauri/icons/icon.png");
+    let icon_bytes = include_bytes!("../assets/icon.png");
     let icon = image::load_from_memory(icon_bytes).ok().and_then(|img| {
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();

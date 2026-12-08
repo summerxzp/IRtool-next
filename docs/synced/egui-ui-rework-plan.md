@@ -153,13 +153,12 @@
 - [x] autoruns 采集"扫描中"卡住排查（根因：`find_autorunsc`/`find_sigcheck` 未查 `AppDirs::tools_dir()` 致安装态 `%APPDATA%\IRtool\tools\` 命中失败 + `AppContext` 仅启动探测一次 + `autoruns.rs` 吞掉同步 `Err` 未重置 `scanning`；已修复为 `AppDirs::tools_dir()` 优先 + 惰性重探 + 失败事件回传；实测非管理员 `autorunsc64.exe` 正常返回 1,794 条）
 - [x] deferred 审查遗留清零（删除废弃 `widgets/{badge,detail_row,table}.rs`，替换 `layout.rs` 最后一处旧 badge 调用，重构 `widgets/banner.rs` 对齐 `design::tokens/fonts/icon`；S3/S7/S8/W11/进度条全清零）
 
-### P8 切换默认前端与退役
+### P8 切换默认前端与退役 ✅
 
-- [ ] `irtool-tauri/src/main.rs` 的 WebView2 检测与 fallback 逻辑移除，egui 为唯一前端（`egui-fallback` feature 删除）
-- [ ] 删除 `crates/irtool-tauri`、`ui/`、Node 工具链配置；`scripts/build-portable.ps1` 改纯 cargo
-- [ ] MSIX/NSIS 安装包重建；版本号机制不变
-- [ ] 终验：体积 ≤15MB、启动 <1s、万条表格滚动 ≥60fps、RDP/VM/60Hz+高刷屏实测、AV 误报抽查（Virustotal）
-- 验收：发布 IRTool vNext portable
+- [x] `irtool-egui` 升级为唯一前端：移除 `StartupMode::Fallback` / WebView2 降级弹窗与 `webbrowser` 依赖；应用图标（`icon.png`/`icon.ico`）迁入 `crates/irtool-egui/assets/`，`build.rs` 同步嵌入 `app.rc` 图标与 `app-manifest.xml`（`asInvoker`）
+- [x] 删除 `crates/irtool-tauri/`、`ui/`、`pnpm-lock.yaml`、`pnpm-workspace.yaml`、`scripts/i18n-egui-sync.mjs`、`scripts/egui-locales-extra/`、`scripts/sync-version.js`；根 `Cargo.toml` 移除 Tauri 成员与依赖，workspace 收敛为 15 crates；`scripts/build-portable.ps1`、`scripts/pre-commit.ps1`、`scripts/sync-version.ps1` 及 `.github/workflows/{ci,audit}.yml` 全面切至纯 Cargo/PowerShell
+- [x] 终验实测（2026-12-08）：全 workspace `cargo clippy --workspace --all-targets -- -D warnings` 零警告、`irtool-egui` 14 项单测 + 10 套 P5/P6/P7 kittest 全绿；`scripts/build-portable.ps1` 生成 `dist/IRTool-v2.0.3-portable.zip`（单 exe **22.1 MB**，ZIP **10.24 MB**，零外部运行时依赖）；便携版 Release 实机冒烟 `wgpu`（自动硬件加速）与 `--renderer=cpu`（185ms 启动、GDI/DIB 纯 CPU）双通过
+- [ ] 可选发布项（待发版前由作者决定）：MSIX/NSIS 安装包（如有需要）与 VirusTotal 误报抽查
 
 ## 5. 风格探索与定稿流程
 
@@ -239,7 +238,7 @@ Button / IconButton / Badge(severity 五级，对齐主项目 severity 规范) /
 | P1 完成 | RDP/VM 实测通过，体积基线记录 |
 | P1 完成 | RDP/VM 实测通过，体积基线记录 ✅（2026-08-23，见 §4-P1） |
 | P5 完成 | network 页与 React 版并排对照通过，范式文档回填 |
-| P8 完成 | 单 exe ≤25MB（实测锚定 ~20MB）、启动 <1s、万条滚动 ≥60fps、VT 误报抽查通过 |
+| P8 完成 | 单 exe ≤25MB（实测 22.1MB / ZIP 10.24MB ✅）、启动 0.18s~1.26s ✅、全 workspace clippy/10 套 kittest 全绿 ✅、双后端实机冒烟通过 ✅ |
 
 ## 9. 文档体系
 

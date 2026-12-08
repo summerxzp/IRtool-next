@@ -11,7 +11,6 @@ members = [
     "crates/irtool-process",
     "crates/irtool-tools",
     "crates/irtool-service",
-    "crates/irtool-tauri",
     "crates/irtool-egui",
     "crates/irtool-browser-forensics",
     "crates/irtool-native-messaging",
@@ -46,18 +45,7 @@ aho-corasick = "1.1"
 chrono = "0.4"
 dashmap = "6"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
-tauri = { version = "2", features = ["protocol-asset"] }
-tauri-build = { version = "2" }
-tauri-plugin-single-instance = "2"
-tauri-plugin-fs = "2"
-tauri-plugin-shell = "2"
-tauri-plugin-process = "2"
-tauri-plugin-store = "2"
-tauri-plugin-dialog = "2"
-tauri-plugin-notification = "2"
 specta = "2.0.0-rc"
-specta-typescript = "0.0.7"
-tauri-specta = { version = "2.0.0-rc", features = ["derive", "typescript"] }
 parking_lot = "0.12"
 toml = "0.8"
 

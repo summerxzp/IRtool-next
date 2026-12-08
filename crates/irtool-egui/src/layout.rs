@@ -152,18 +152,6 @@ impl IrtoolApp {
             let (admin_text_ref, admin_dot) = (&admin_text, if self.is_admin { pal.success.fg } else { pal.warning.fg });
             Self::dot_chip(ui, &pal, admin_text_ref, admin_dot);
 
-            // Fallback mode badge
-            if self.is_fallback {
-                let fallback_badge = rust_i18n::t!("shell.topbar.fallback-badge");
-                crate::design::widgets::badge(
-                    ui,
-                    &fallback_badge,
-                    pal.warning.fg,
-                    pal.warning.bg,
-                    pal.warning.border,
-                );
-            }
-
             // ── 窗口控制（右到左：关闭/最大化/最小化/主题）──
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;

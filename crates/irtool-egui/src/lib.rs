@@ -28,15 +28,6 @@ use irtool_service::context::AppContext;
 use irtool_service::services::network::NetworkService;
 use tracing::{error, info, warn};
 
-/// 启动模式：区分独立运行与 WebView2 缺失时的 fallback。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum StartupMode {
-    /// 独立运行（irtool-egui 二进制直接启动）
-    Normal,
-    /// 作为 WebView2 缺失的 fallback 启动
-    Fallback,
-}
-
 /// 渲染后端偏好（可通过 CLI `--renderer=auto|wgpu|warp|cpu` 或环境变量 `IRTOOL_RENDERER` 指定）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RendererPreference {
@@ -205,19 +196,18 @@ fn run_eframe_wgpu(
     )
 }
 
-/// Entry point for the egui frontend.
-/// Called directly from `main()` or from `irtool-tauri` as a WebView2 fallback.
-pub fn run(mode: StartupMode) {
+/// Entry point for the IRtool desktop application (pure egui frontend).
+pub fn run() {
     let app_dirs = AppDirs::detect();
 
-    // Initialize logger (reuse irtool-tauri's logger pattern)
+    // Initialize rolling file logger
     let log_guard = init_logger(app_dirs.logs_dir());
     let pref = RendererPreference::from_args_and_env();
 
     info!("============================================");
     info!("IRtool v{} starting (egui frontend)", env!("CARGO_PKG_VERSION"));
     info!("Root: {}", app_dirs.root().display());
-    info!("Startup mode: {:?}, Renderer preference: {:?}", mode, pref);
+    info!("Renderer preference: {:?}", pref);
 
     // Check for existing instance (guard must be held for process lifetime)
     let single_instance_guard = match single_instance::check_and_acquire() {
@@ -253,7 +243,7 @@ pub fn run(mode: StartupMode) {
 
     // Build egui app
     let app_ctx = ctx.clone();
-    let app = app::IrtoolApp::new(app_ctx, bridge, rt, mode, log_guard, single_instance_guard);
+    let app = app::IrtoolApp::new(app_ctx, bridge, rt, log_guard, single_instance_guard);
     let icon = load_icon();
 
     // 1) 直接走纯 CPU 兜底（用户指定 --renderer=cpu 或系统无可用 wgpu 适配器，如 Server 2012 R2）
@@ -360,7 +350,7 @@ fn init_logger(log_dir: std::path::PathBuf) -> tracing_appender::non_blocking::W
 
 /// 加载窗口图标：编译时嵌入 icon.png，运行时解码为 RGBA 像素数据。
 fn load_icon() -> egui::IconData {
-    const ICON_BYTES: &[u8] = include_bytes!("../../irtool-tauri/icons/icon.png");
+    const ICON_BYTES: &[u8] = include_bytes!("../assets/icon.png");
     match image::load_from_memory(ICON_BYTES) {
         Ok(img) => {
             let rgba = img.to_rgba8();

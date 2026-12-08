@@ -4,7 +4,7 @@
 
 ## 项目是什么
 
-IRtool：Windows 应急响应工具（Rust workspace，16 crates）。网络监控、Sysmon 事件、持久化检测、浏览器取证、后台监控。当前双前端（Tauri/React 主 + egui 降级），正按 [docs/synced/egui-ui-rework-plan.md](docs/synced/egui-ui-rework-plan.md) 统一到 egui（分支 `dev` 进行中）。
+IRtool：Windows 应急响应工具（Rust workspace，15 crates）。网络监控、Sysmon 事件、持久化检测、进程监控、浏览器取证、后台监控、应急工作台。已按 [docs/synced/egui-ui-rework-plan.md](docs/synced/egui-ui-rework-plan.md) 统一为纯 egui 原生前端（零 WebView2 / Node 依赖，三级渲染降级 `wgpu → WARP → CPU softbuffer`）。
 
 **改架构前必读**：[CONTEXT.md](CONTEXT.md)（crate 关系/EventBus 数据流/构建发布）。
 **找任何文档**：[docs/synced/INDEX.md](docs/synced/INDEX.md)。
@@ -33,8 +33,8 @@ IRtool：Windows 应急响应工具（Rust workspace，16 crates）。网络监�
 ## 常用命令
 
 ```bash
-cargo build --release                                    # 全量构建
-cargo tauri build --no-bundle --features irtool-tauri/egui-fallback   # 发布构建（含前端）
+cargo build --release -p irtool-egui                     # 发布构建（纯 Rust/egui）
+powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1  # 便携版 ZIP 打包
 # egui 快速迭代：E:\Code\solo\ir-ui-demos\egui-demo（独立秒级编译）
 ```
 
