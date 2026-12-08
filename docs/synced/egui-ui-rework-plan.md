@@ -139,7 +139,7 @@
 | 5 | database | 1180 | P6-5 完成 ✅（清零 W11：`spawn_blocking` 一次性解析 `raw_json` + `DbRow` 零分配预格式化；`TableShell` + 两行胶囊筛选栏 + 修正 `has_more` 分页双计 + 语义色对齐 §7 + 右/底详情停靠 + 全量 i18n + `tests/p6_database_table.rs` kittest 全绿） |
 | 6 | monitor | 1365 | P6-6 完成 ✅（7 卡片仪表盘 + 4×2 遥测格 + `AppEvent::MonitorAlert` 实时告警 200 环形缓冲 + 持久化草稿输入 + 事件胶囊开关 + 居中 DNS/SNI 弹窗与进入后台确认框 + 规则直跳设置 + 3 列快速预设 + 全量 i18n + `tests/p6_monitor_page.rs` kittest 全绿） |
 | 7 | settings | 730 | P6-7 完成 ✅（左侧 176px Lucide 导航栏 + 底部 `widgets::dropdown` 语言切换 + 4 Tab 卡片表单重构 + 唯一规则 ID 防碰撞 + React/egui 双格式 JSON 兼容导入 + 持久草稿输入与飞书 Webhook 显隐聚焦编辑 + 全量 i18n + `tests/p6_settings_page.rs` kittest 全绿） |
-| 8 | workspace | 2366 | 修 S8（规则持久化）、S7（恶意 IP 配置化） |
+| 8 | workspace | 1245 + 485 | P6-8 完成 ✅（清零 S7 恶意 IP 硬编码 → `malicious-ips.txt` 外置配置 + 规则管理器内置 IOC 编辑；清零 S8 规则不持久化 → `workspace-rules.json` 自动落盘 + 兼容 React/旧 IOC 双格式导入；三源全迁 `TableShell` 零分配行闭包 + 右/底详情停靠 + 跨源关联分析联动切 Tab + 全量 i18n + `workspace_rules` 单测 & `tests/p6_workspace_page.rs` kittest 全绿） |
 | 9 | browser_forensics | 1672 | React 侧 3963 行差距最大，最后攻坚（CDP 捕获控制、扩展归因等） |
 
 - 验收（每页相同）：功能对齐清单 + 截图对照 + 该页 i18n 接线完成
@@ -262,4 +262,4 @@ Button / IconButton / Badge(severity 五级，对齐主项目 severity 规范) /
 - egui 侧：`crates/irtool-egui/` 24 文件 14,240 行；theme.rs 204 行（硬编码浅色）；widgets ~160 行；DESIGN.md 功能矩阵全 ✅
 - React 侧（基准）：`ui/src` 19,250 行；tokens.css 72 行；DataTable.tsx 379 行（能力基准）；locales 817 键 ×2；浏览器取证 3,963 行为最大差距页
 - 桥接：`event_bus.rs`（broadcast 1024）、`event_bridge.rs`（mpsc + request_repaint）
-- 已知遗留（迁移时清零）：S3 每帧 format!、S7 恶意 IP 硬编码、S8 规则不持久化、W11 raw_json 重复解析、签名/哈希扫描进度条未实现（app.rs 空分支）
+- 已知遗留（迁移时清零）：S3 每帧 format!（前 8 页已清零，余 browser_forensics）、~~S7 恶意 IP 硬编码~~ ✅、~~S8 规则不持久化~~ ✅、~~W11 raw_json 重复解析~~ ✅、~~签名/哈希扫描进度条未实现~~ ✅

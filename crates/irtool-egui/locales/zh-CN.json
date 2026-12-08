@@ -1039,7 +1039,9 @@
       "scan": "规则扫描",
       "refresh": "刷新",
       "rules": "规则管理",
-      "export-csv": "导出 CSV"
+      "export-csv": "导出 CSV",
+      "detail-bottom": "详情在下方",
+      "detail-right": "详情在右侧"
     },
     "tabs": {
       "autoruns": "持久化项",
@@ -1061,35 +1063,66 @@
       "destination": "目的地址"
     },
     "stats": {
-      "autoruns": "持久化 {{filtered}}/{{total}}",
-      "network": "网络 {{filtered}}/{{total}}",
-      "events": "事件 {{filtered}}/{{total}}"
+      "autoruns": "持久化 %{filtered}/%{total}",
+      "network": "网络 %{filtered}/%{total}",
+      "events": "事件 %{filtered}/%{total}",
+      "matched": "命中 %{count}",
+      "scanning": "扫描中…",
+      "loading": "加载中…"
     },
     "empty": {
       "message": "请先在各专题页面完成扫描/采集",
-      "refresh": "刷新数据"
+      "refresh": "刷新数据",
+      "autoruns": "点击「刷新」加载持久化项",
+      "network": "点击「刷新」加载网络连接",
+      "events": "无事件数据，请在 Sysmon 页面开始采集"
     },
     "table": {
-      "no-results": "无匹配结果"
+      "no-results": "无匹配结果",
+      "no-results-hint": "尝试调整搜索关键词或点击重置"
+    },
+    "context-menu": {
+      "copy-entry": "复制条目名",
+      "copy-path": "复制文件路径",
+      "copy-remote": "复制远程地址",
+      "copy-pid": "复制 PID",
+      "copy-dest": "复制目标",
+      "delete-entry": "删除持久化项",
+      "kill-process": "终止进程"
     },
     "detail": {
       "select-row": "请选择一条记录查看详情",
+      "category": "类别",
+      "enabled-state": "启用状态",
+      "enabled": "已启用",
+      "disabled": "已禁用",
       "image-path": "文件路径",
       "launch-string": "启动命令",
       "location": "注册表位置",
       "publisher": "发布者",
+      "description": "描述",
+      "risk": "风险",
+      "proto": "协议",
       "local": "本地地址",
       "remote": "远程地址",
+      "state": "状态",
+      "pid": "PID",
       "process": "进程名",
       "path": "路径",
+      "cmdline": "命令行",
+      "first-seen": "首次出现",
+      "last-seen": "最近出现",
+      "user": "用户",
       "domain": "域名",
       "destination-ip": "目标 IP",
       "type": "事件类型",
       "time": "时间",
+      "suspicious": "可疑",
+      "unknown-process": "未知进程",
       "matched-rules": "匹配规则",
       "delete": "删除",
       "jump-registry": "跳转注册表",
-      "open-explorer": "在资源管理器中打开",
+      "open-explorer": "打开文件位置",
       "more-operations": "更多操作",
       "remove-hidden": "移除隐藏属性",
       "take-ownership": "获取所有权",
@@ -1098,11 +1131,19 @@
       "association": "关联分析",
       "deleted": "已删除",
       "killed": "已终止",
-      "command-success": "{{command}} 执行成功",
+      "command-success": "%{command} 执行成功",
       "sample-success": "取样打包完成"
     },
+    "confirm": {
+      "delete-title": "确认删除",
+      "delete-desc": "确定要删除此持久化条目吗？此操作不可撤销。",
+      "delete-ok": "确认删除",
+      "kill-title": "确认终止进程",
+      "kill-desc": "确定要终止进程 PID %{pid} 吗？此操作不可撤销。",
+      "kill-ok": "确认终止"
+    },
     "association": {
-      "no-results": "无关联结果",
+      "no-results": "无跨源关联结果",
       "key": "关联键"
     },
     "rules": {
@@ -1118,15 +1159,37 @@
       "edit-rule": "编辑规则",
       "rule-name": "规则名称",
       "target": "目标",
+      "target-autorun": "持久化",
+      "target-network": "网络",
+      "target-event": "事件",
       "severity": "严重级别",
+      "sev-critical": "严重",
+      "sev-high": "高",
+      "sev-medium": "中",
+      "sev-low": "低",
       "family": "家族",
+      "enabled": "启用",
+      "logic": "逻辑",
+      "logic-and": "AND (全部满足)",
+      "logic-or": "OR (任一满足)",
+      "description": "描述",
       "conditions": "匹配条件",
+      "cond-count": "%{count} 条件",
       "add-condition": "添加条件",
       "field": "字段",
-      "value-placeholder": "匹配值",
-      "ioc-placeholder": "每行一个 IP/域名",
-      "apply": "应用",
-      "import-failed": "导入失败：格式无效"
+      "cond-contains": "包含",
+      "cond-regex": "正则",
+      "cond-equals": "等于",
+      "value-placeholder": "每行一个匹配值",
+      "ioc-title": "恶意 IP / IOC 清单（malicious-ips.txt）",
+      "ioc-placeholder": "每行一个恶意 IP 或域名（# 开头为注释）",
+      "ioc-save": "保存 IOC 清单",
+      "ioc-saved": "恶意 IP 清单已保存（%{count} 条）并同步至规则",
+      "apply": "保存",
+      "imported": "已导入 %{count} 条规则",
+      "exported": "规则已导出到：%{path}",
+      "import-failed": "导入失败：%{e}",
+      "csv-exported": "已导出 %{count} 条到 %{path}"
     }
   },
   "shell": {

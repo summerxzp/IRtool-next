@@ -156,10 +156,9 @@ impl IrtoolApp {
         database.load_table_state(&ctx.app_dirs.config_dir());
         database.trigger_initial_load(&ctx, rt.handle());
 
-        let workspace = WorkspacePageState {
-            refresh_tx: Some(workspace_refresh_tx),
-            ..Default::default()
-        };
+        let mut workspace = WorkspacePageState::default();
+        workspace.refresh_tx = Some(workspace_refresh_tx);
+        workspace.load_persisted(&ctx.app_dirs.config_dir());
 
         let mut settings = SettingsPageState::default();
         settings.refresh_tx = Some(settings_refresh_tx);
@@ -1061,13 +1060,29 @@ impl IrtoolApp {
                 }
             }
         } else if self.current_page == Page::Workspace && self.workspace.detail_visible {
-            egui::Panel::bottom("workspace_detail_panel")
-                .default_size(theme::DETAIL_PANEL_HEIGHT)
-                .resizable(true)
-                .frame(theme::panel_frame(egui::Margin::symmetric(8, 4)))
-                .show(ui, |ui| {
-                    self.workspace.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                });
+            let frame = theme::panel_frame(egui::Margin::symmetric(8, 4));
+            match self.workspace.detail_dock {
+                DetailDock::Right => {
+                    egui::Panel::right("workspace_detail_panel_right")
+                        .default_size(400.0)
+                        .size_range(300.0..=660.0)
+                        .resizable(true)
+                        .frame(frame)
+                        .show(ui, |ui| {
+                            self.workspace.render_detail_panel(ui, &self.ctx, self.rt.handle());
+                        });
+                }
+                DetailDock::Bottom => {
+                    egui::Panel::bottom("workspace_detail_panel_bottom")
+                        .default_size(280.0)
+                        .size_range(160.0..=520.0)
+                        .resizable(true)
+                        .frame(frame)
+                        .show(ui, |ui| {
+                            self.workspace.render_detail_panel(ui, &self.ctx, self.rt.handle());
+                        });
+                }
+            }
         }
 
         // 5. Content area
@@ -1179,6 +1194,7 @@ impl IrtoolApp {
         self.autoruns.save_table_state(&config_dir);
         self.process.save_table_state(&config_dir);
         self.database.save_table_state(&config_dir);
+        self.workspace.save_table_state(&config_dir);
         // 重置后台模式，防止下次启动时状态不一致
         let ctx = self.ctx.clone();
         self.rt.block_on(async move {

@@ -1039,7 +1039,9 @@
       "scan": "Rule Scan",
       "refresh": "Refresh",
       "rules": "Rule Manager",
-      "export-csv": "Export CSV"
+      "export-csv": "Export CSV",
+      "detail-bottom": "Detail at Bottom",
+      "detail-right": "Detail at Right"
     },
     "tabs": {
       "autoruns": "Autoruns",
@@ -1061,31 +1063,62 @@
       "destination": "Destination"
     },
     "stats": {
-      "autoruns": "Autoruns {{filtered}}/{{total}}",
-      "network": "Network {{filtered}}/{{total}}",
-      "events": "Events {{filtered}}/{{total}}"
+      "autoruns": "Autoruns %{filtered}/%{total}",
+      "network": "Network %{filtered}/%{total}",
+      "events": "Events %{filtered}/%{total}",
+      "matched": "Matched %{count}",
+      "scanning": "Scanning…",
+      "loading": "Loading…"
     },
     "empty": {
       "message": "Please complete a scan or collection on the feature pages first",
-      "refresh": "Refresh Data"
+      "refresh": "Refresh Data",
+      "autoruns": "Click Refresh to load autorun entries",
+      "network": "Click Refresh to load network connections",
+      "events": "No events yet; start collection on the Sysmon page"
     },
     "table": {
-      "no-results": "No matching results"
+      "no-results": "No matching results",
+      "no-results-hint": "Try adjusting your search query or click Reset"
+    },
+    "context-menu": {
+      "copy-entry": "Copy Entry",
+      "copy-path": "Copy Image Path",
+      "copy-remote": "Copy Remote Address",
+      "copy-pid": "Copy PID",
+      "copy-dest": "Copy Destination",
+      "delete-entry": "Delete Autorun Entry",
+      "kill-process": "Kill Process"
     },
     "detail": {
       "select-row": "Select a record to view details",
+      "category": "Category",
+      "enabled-state": "Status",
+      "enabled": "Enabled",
+      "disabled": "Disabled",
       "image-path": "Image Path",
       "launch-string": "Launch String",
       "location": "Registry Location",
       "publisher": "Publisher",
+      "description": "Description",
+      "risk": "Risk",
+      "proto": "Protocol",
       "local": "Local Address",
       "remote": "Remote Address",
+      "state": "State",
+      "pid": "PID",
       "process": "Process",
       "path": "Path",
+      "cmdline": "Command Line",
+      "first-seen": "First Seen",
+      "last-seen": "Last Seen",
+      "user": "User",
       "domain": "Domain",
       "destination-ip": "Destination IP",
       "type": "Event Type",
       "time": "Time",
+      "suspicious": "Suspicious",
+      "unknown-process": "Unknown Process",
       "matched-rules": "Matched Rules",
       "delete": "Delete",
       "jump-registry": "Jump to Registry",
@@ -1098,11 +1131,19 @@
       "association": "Association Analysis",
       "deleted": "Deleted",
       "killed": "Killed",
-      "command-success": "{{command}} executed successfully",
+      "command-success": "%{command} executed successfully",
       "sample-success": "Sample packaged successfully"
     },
+    "confirm": {
+      "delete-title": "Confirm Delete",
+      "delete-desc": "Delete this autorun entry? This action cannot be undone.",
+      "delete-ok": "Confirm Delete",
+      "kill-title": "Confirm Kill Process",
+      "kill-desc": "Terminate process PID %{pid}? This action cannot be undone.",
+      "kill-ok": "Confirm Kill"
+    },
     "association": {
-      "no-results": "No associations found",
+      "no-results": "No cross-source associations found",
       "key": "Association Key"
     },
     "rules": {
@@ -1118,15 +1159,37 @@
       "edit-rule": "Edit Rule",
       "rule-name": "Rule Name",
       "target": "Target",
+      "target-autorun": "Autoruns",
+      "target-network": "Network",
+      "target-event": "Events",
       "severity": "Severity",
+      "sev-critical": "Critical",
+      "sev-high": "High",
+      "sev-medium": "Medium",
+      "sev-low": "Low",
       "family": "Family",
+      "enabled": "Enabled",
+      "logic": "Logic",
+      "logic-and": "AND (all match)",
+      "logic-or": "OR (any match)",
+      "description": "Description",
       "conditions": "Conditions",
+      "cond-count": "%{count} conditions",
       "add-condition": "Add Condition",
       "field": "Field",
-      "value-placeholder": "Match value",
-      "ioc-placeholder": "One IP/domain per line",
-      "apply": "Apply",
-      "import-failed": "Import failed: invalid format"
+      "cond-contains": "Contains",
+      "cond-regex": "Regex",
+      "cond-equals": "Equals",
+      "value-placeholder": "One match value per line",
+      "ioc-title": "Malicious IP / IOC List (malicious-ips.txt)",
+      "ioc-placeholder": "One malicious IP or domain per line (# for comments)",
+      "ioc-save": "Save IOC List",
+      "ioc-saved": "Saved %{count} malicious IOCs and synced to rules",
+      "apply": "Save",
+      "imported": "Imported %{count} rules",
+      "exported": "Rules exported to: %{path}",
+      "import-failed": "Import failed: %{e}",
+      "csv-exported": "Exported %{count} rows to %{path}"
     }
   },
   "shell": {
