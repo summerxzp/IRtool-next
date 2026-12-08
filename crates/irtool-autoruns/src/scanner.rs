@@ -15,7 +15,17 @@ pub struct AutorunsScanner {
 
 impl AutorunsScanner {
     pub fn new() -> Result<Self, IrError> {
-        let exe_path = find_autorunsc()?;
+        let exe_path = find_autorunsc(None)?;
+        tracing::info!("autorunsc found at: {}", exe_path.display());
+        Ok(Self {
+            exe_path,
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    /// 优先在指定 `tools_dir`（如 `AppDirs::tools_dir()`）中定位 `autorunsc64.exe`。
+    pub fn with_tools_dir(tools_dir: &Path) -> Result<Self, IrError> {
+        let exe_path = find_autorunsc(Some(tools_dir))?;
         tracing::info!("autorunsc found at: {}", exe_path.display());
         Ok(Self {
             exe_path,
@@ -334,69 +344,18 @@ impl AutorunsScanner {
 
 /// Find sigcheck64.exe using the same search strategy as find_autorunsc
 pub fn find_sigcheck() -> Result<PathBuf, IrError> {
-    let exe_name = "sigcheck64.exe";
+    find_sigcheck_opt(None)
+}
 
-    if let Ok(exe_dir) = std::env::current_exe() {
-        if let Some(parent) = exe_dir.parent() {
-            let tools = parent.join("tools");
-            let managed = tools.join("sigcheck").join(exe_name);
-            if managed.exists() {
-                return Ok(managed);
-            }
-            let flat = tools.join(exe_name);
-            if flat.exists() {
-                return Ok(flat);
-            }
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        let tools = cwd.join("tools");
-        let managed = tools.join("sigcheck").join(exe_name);
-        if managed.exists() {
-            return Ok(managed);
-        }
-        let flat = tools.join(exe_name);
-        if flat.exists() {
-            return Ok(flat);
-        }
-    }
-    if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
-        let mut dir = PathBuf::from(&manifest_dir);
-        loop {
-            let tools = dir.join("tools");
-            let managed = tools.join("sigcheck").join(exe_name);
-            if managed.exists() {
-                return Ok(managed);
-            }
-            let flat = tools.join(exe_name);
-            if flat.exists() {
-                return Ok(flat);
-            }
-            if !dir.pop() {
-                break;
-            }
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        let mut dir = cwd;
-        loop {
-            let tools = dir.join("tools");
-            let managed = tools.join("sigcheck").join(exe_name);
-            if managed.exists() {
-                return Ok(managed);
-            }
-            let flat = tools.join(exe_name);
-            if flat.exists() {
-                return Ok(flat);
-            }
-            if !dir.pop() {
-                break;
-            }
-        }
-    }
-    Err(IrError::Io(
-        "sigcheck64.exe not found. 请在设置中下载或手动导入工具。".into(),
-    ))
+/// 优先在指定 `tools_dir`（如 `AppDirs::tools_dir()`）中定位 `sigcheck64.exe`。
+pub fn find_sigcheck_in(tools_dir: &Path) -> Result<PathBuf, IrError> {
+    find_sigcheck_opt(Some(tools_dir))
+}
+
+fn find_sigcheck_opt(preferred_tools_dir: Option<&Path>) -> Result<PathBuf, IrError> {
+    find_tool_exe("sigcheck", "sigcheck64.exe", preferred_tools_dir).ok_or_else(|| {
+        IrError::Io("sigcheck64.exe not found. 请在设置中下载或手动导入工具。".into())
+    })
 }
 
 /// Open file in Windows Explorer (select the file)
@@ -476,52 +435,62 @@ pub fn open_services_msc() -> Result<(), IrError> {
     Ok(())
 }
 
-fn find_autorunsc() -> Result<PathBuf, IrError> {
-    let exe_name = "autorunsc64.exe";
+fn find_autorunsc(preferred_tools_dir: Option<&Path>) -> Result<PathBuf, IrError> {
+    find_tool_exe("autoruns", "autorunsc64.exe", preferred_tools_dir).ok_or_else(|| {
+        IrError::Io("autorunsc64.exe not found. 请在设置中下载或手动导入工具。".into())
+    })
+}
 
-    // Search paths in priority order:
-    // 1. <exe_dir>/tools/autoruns/autorunsc64.exe  (new managed layout)
-    // 2. <exe_dir>/tools/autorunsc64.exe           (legacy flat layout)
-    // 3. Walk up from CARGO_MANIFEST_DIR
-    // 4. Walk up from CWD
+/// 统一外部工具定位（支持 portable 与 installed `%APPDATA%\IRtool\tools\` 两种布局）：
+/// 1. 显式传入的 `preferred_tools_dir`（`AppDirs::tools_dir()`）
+/// 2. `<exe_dir>/tools/`（便携目录）
+/// 3. `AppDirs::detect().tools_dir()`（当未显式传参时兜底检查 `%APPDATA%/IRtool/tools/`）
+/// 4. `<cwd>/tools/`、`CARGO_MANIFEST_DIR` 及 `CWD` 向上追溯（开发态）
+fn find_tool_exe(sub_dir: &str, exe_name: &str, preferred_tools_dir: Option<&Path>) -> Option<PathBuf> {
+    let check_tools_dir = |tools: &Path| -> Option<PathBuf> {
+        let managed = tools.join(sub_dir).join(exe_name);
+        if managed.exists() {
+            return Some(managed);
+        }
+        let flat = tools.join(exe_name);
+        if flat.exists() {
+            return Some(flat);
+        }
+        None
+    };
+
+    if let Some(dir) = preferred_tools_dir {
+        if let Some(found) = check_tools_dir(dir) {
+            return Some(found);
+        }
+    }
 
     if let Ok(exe_dir) = std::env::current_exe() {
         if let Some(parent) = exe_dir.parent() {
-            let tools = parent.join("tools");
-            let managed = tools.join("autoruns").join(exe_name);
-            if managed.exists() {
-                return Ok(managed);
-            }
-            let flat = tools.join(exe_name);
-            if flat.exists() {
-                return Ok(flat);
+            if let Some(found) = check_tools_dir(&parent.join("tools")) {
+                return Some(found);
             }
         }
     }
 
-    if let Ok(cwd) = std::env::current_dir() {
-        let tools = cwd.join("tools");
-        let managed = tools.join("autoruns").join(exe_name);
-        if managed.exists() {
-            return Ok(managed);
+    if preferred_tools_dir.is_none() {
+        let detected = irtool_core::AppDirs::detect().tools_dir();
+        if let Some(found) = check_tools_dir(&detected) {
+            return Some(found);
         }
-        let flat = tools.join(exe_name);
-        if flat.exists() {
-            return Ok(flat);
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(found) = check_tools_dir(&cwd.join("tools")) {
+            return Some(found);
         }
     }
 
     if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
         let mut dir = PathBuf::from(&manifest_dir);
         loop {
-            let tools = dir.join("tools");
-            let managed = tools.join("autoruns").join(exe_name);
-            if managed.exists() {
-                return Ok(managed);
-            }
-            let flat = tools.join(exe_name);
-            if flat.exists() {
-                return Ok(flat);
+            if let Some(found) = check_tools_dir(&dir.join("tools")) {
+                return Some(found);
             }
             if !dir.pop() {
                 break;
@@ -532,14 +501,8 @@ fn find_autorunsc() -> Result<PathBuf, IrError> {
     if let Ok(cwd) = std::env::current_dir() {
         let mut dir = cwd;
         loop {
-            let tools = dir.join("tools");
-            let managed = tools.join("autoruns").join(exe_name);
-            if managed.exists() {
-                return Ok(managed);
-            }
-            let flat = tools.join(exe_name);
-            if flat.exists() {
-                return Ok(flat);
+            if let Some(found) = check_tools_dir(&dir.join("tools")) {
+                return Some(found);
             }
             if !dir.pop() {
                 break;
@@ -547,9 +510,7 @@ fn find_autorunsc() -> Result<PathBuf, IrError> {
         }
     }
 
-    Err(IrError::Io(
-        "autorunsc64.exe not found. 请在设置中下载或手动导入工具。".into(),
-    ))
+    None
 }
 
 fn check_files_batch(entries: &[RawEntry]) -> std::collections::HashMap<String, FileInfo> {
@@ -670,5 +631,32 @@ mod tests {
     fn extract_service_name_unquoted_with_args() {
         let name = extract_service_name_from_path(r"C:\Program Files\MyApp\service.exe --daemon");
         assert_eq!(name, Some("service".into()));
+    }
+
+    #[test]
+    fn find_tool_prefers_managed_and_flat_in_tools_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "irtool_autoruns_find_test_{}",
+            std::process::id()
+        ));
+        let managed_dir = base.join("autoruns");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&managed_dir).unwrap();
+
+        let flat_exe = base.join("autorunsc64.exe");
+        std::fs::write(&flat_exe, b"flat").unwrap();
+        assert_eq!(find_autorunsc(Some(&base)).unwrap(), flat_exe);
+
+        let managed_exe = managed_dir.join("autorunsc64.exe");
+        std::fs::write(&managed_exe, b"managed").unwrap();
+        assert_eq!(find_autorunsc(Some(&base)).unwrap(), managed_exe);
+
+        let sig_dir = base.join("sigcheck");
+        std::fs::create_dir_all(&sig_dir).unwrap();
+        let sig_exe = sig_dir.join("sigcheck64.exe");
+        std::fs::write(&sig_exe, b"sig").unwrap();
+        assert_eq!(find_sigcheck_in(&base).unwrap(), sig_exe);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

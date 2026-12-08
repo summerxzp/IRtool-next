@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
-use irtool_autoruns::{AutorunItem, DeleteResult, ScanOptions, ScanPhase, ScanProgress};
+use irtool_autoruns::{AutorunItem, AutorunsScanner, DeleteResult, ScanOptions, ScanPhase, ScanProgress};
 use irtool_core::{IrError, TaskId};
 
 use crate::context::AppContext;
@@ -12,14 +13,32 @@ pub struct AutorunsService<'a> {
 }
 
 impl<'a> AutorunsService<'a> {
+    /// 获取已初始化的扫描器；若此前工具缺失，则按当前 `AppDirs::tools_dir()` 惰性重试定位（支持下载/导入工具后免重启生效）。
+    fn get_or_init_scanner(&self) -> Result<Arc<AutorunsScanner>, IrError> {
+        let mut guard = self.ctx.autoruns_scanner.lock();
+        if let Some(ref s) = *guard {
+            return Ok(s.clone());
+        }
+        let s = AutorunsScanner::with_tools_dir(&self.ctx.app_dirs.tools_dir())?;
+        let arc = Arc::new(s);
+        *guard = Some(arc.clone());
+        Ok(arc)
+    }
+
     /// Start an autoruns scan. Returns the task ID.
     /// Progress and completion events are published via the EventBus.
     pub async fn scan(&self, options: ScanOptions) -> Result<TaskId, IrError> {
-        let scanner = self.ctx.autoruns_scanner.clone();
-        if scanner.is_none() {
-            tracing::error!("autoruns scan requested but scanner is not available");
-            return Err(IrError::FeatureDisabled("autoruns scanner not available".into()));
-        }
+        let scanner = match self.get_or_init_scanner() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!("autoruns scan requested but scanner is not available: {}", e);
+                self.ctx.event_bus.publish(AppEvent::AutorunsScanFailed {
+                    task_id: 0,
+                    error: e.to_string(),
+                });
+                return Err(e);
+            }
+        };
 
         let store = self.ctx.autoruns_store.clone();
         let scanning_flag = self.ctx.autoruns_scanning.clone();
@@ -39,10 +58,7 @@ impl<'a> AutorunsService<'a> {
                 event_bus_for_progress.publish(AppEvent::AutorunsProgress(p));
             };
 
-            let result = match scanner.as_ref() {
-                Some(s) => s.scan(options, progress, token).await,
-                None => Err(IrError::FeatureDisabled("autoruns scanner not available".into())),
-            };
+            let result = scanner.scan(options, progress, token).await;
 
             scanning_flag.store(false, Ordering::SeqCst);
 
@@ -99,10 +115,7 @@ impl<'a> AutorunsService<'a> {
 
     /// Verify signatures for the given paths. Returns task ID.
     pub async fn verify_signatures(&self, paths: Vec<String>) -> Result<TaskId, IrError> {
-        let scanner = self.ctx.autoruns_scanner.clone();
-        if scanner.is_none() {
-            return Err(IrError::FeatureDisabled("autoruns scanner not available".into()));
-        }
+        let scanner = self.get_or_init_scanner()?;
 
         let store = self.ctx.autoruns_store.clone();
         let tasks = self.ctx.tasks.clone();
@@ -113,24 +126,22 @@ impl<'a> AutorunsService<'a> {
             let path_bufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
             let task_id = id;
 
-            if let Some(s) = scanner.as_ref() {
-                let results = s.verify_signatures_batch(&path_bufs, |current, total| {
-                    if token.is_cancelled() {
-                        return;
-                    }
-                    event_bus.publish(AppEvent::AutorunsSignatureProgress(
-                        irtool_autoruns::SignatureProgress {
-                            task_id,
-                            current,
-                            total,
-                        },
-                    ));
-                });
+            let results = scanner.verify_signatures_batch(&path_bufs, |current, total| {
+                if token.is_cancelled() {
+                    return;
+                }
+                event_bus.publish(AppEvent::AutorunsSignatureProgress(
+                    irtool_autoruns::SignatureProgress {
+                        task_id,
+                        current,
+                        total,
+                    },
+                ));
+            });
 
-                if !token.is_cancelled() {
-                    for (path, status) in results {
-                        store.update_signature(&path.to_string_lossy(), status);
-                    }
+            if !token.is_cancelled() {
+                for (path, status) in results {
+                    store.update_signature(&path.to_string_lossy(), status);
                 }
             }
 
@@ -143,7 +154,7 @@ impl<'a> AutorunsService<'a> {
     pub async fn delete_entry(&self, entry_id: u64) -> Result<DeleteResult, IrError> {
         tracing::info!("delete entry requested: entry_id={}", entry_id);
 
-        let scanner_clone = self.ctx.autoruns_scanner.clone();
+        let scanner_clone = self.get_or_init_scanner()?;
         let item = self.ctx.autoruns_store.get(entry_id).ok_or_else(|| {
             tracing::error!("delete entry: entry not found, entry_id={}", entry_id);
             IrError::Internal("entry not found".into())
@@ -158,12 +169,9 @@ impl<'a> AutorunsService<'a> {
 
         // Clone item for logging after spawn_blocking consumes it
         let item_for_log = item.clone();
-        let result = tokio::task::spawn_blocking(move || match scanner_clone.as_ref() {
-            Some(s) => s.delete_entry(&item),
-            None => Err(IrError::FeatureDisabled("autoruns scanner not available".into())),
-        })
-        .await
-        .map_err(|e| IrError::Internal(format!("join error: {}", e)))??;
+        let result = tokio::task::spawn_blocking(move || scanner_clone.delete_entry(&item))
+            .await
+            .map_err(|e| IrError::Internal(format!("join error: {}", e)))??;
 
         tracing::info!(
             "delete entry result: success={}, message={}",
@@ -300,7 +308,17 @@ impl<'a> AutorunsService<'a> {
     pub async fn sigcheck(image_path: String) -> Result<String, IrError> {
         let sigcheck_path = irtool_autoruns::find_sigcheck()?;
         let file_path = PathBuf::from(&image_path);
-        irtool_autoruns::AutorunsScanner::sigcheck_file(&sigcheck_path, &file_path)
+        tokio::task::spawn_blocking(move || irtool_autoruns::AutorunsScanner::sigcheck_file(&sigcheck_path, &file_path))
+            .await
+            .map_err(|e| IrError::Internal(format!("join error: {}", e)))?
+    }
+
+    pub async fn sigcheck_with_ctx(&self, image_path: String) -> Result<String, IrError> {
+        let sigcheck_path = irtool_autoruns::find_sigcheck_in(&self.ctx.app_dirs.tools_dir())?;
+        let file_path = PathBuf::from(&image_path);
+        tokio::task::spawn_blocking(move || irtool_autoruns::AutorunsScanner::sigcheck_file(&sigcheck_path, &file_path))
+            .await
+            .map_err(|e| IrError::Internal(format!("join error: {}", e)))?
     }
 
     pub fn open_explorer(path: String) -> Result<(), IrError> {

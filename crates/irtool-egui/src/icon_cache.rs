@@ -3,7 +3,7 @@ use std::sync::mpsc;
 
 use eframe::egui;
 
-use crate::theme;
+use crate::design::theme as dtheme;
 
 /// 可执行文件图标缓存：路径 -> 已加载的 egui 纹理。
 ///
@@ -85,7 +85,7 @@ impl IconCache {
             }
         }
         let rect = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover()).0;
-        ui.painter().rect_filled(rect, 2.0, theme::bg_elevated());
+        ui.painter().rect_filled(rect, 2.0, dtheme::palette().bg_elev2);
     }
 }
 

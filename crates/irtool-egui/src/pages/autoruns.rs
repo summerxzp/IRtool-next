@@ -1,39 +1,72 @@
+//! 持久化检测页（Autoruns）—— P6-3 范式页迁移。
+//!
+//! 严格遵循 P5（`network.rs`）与 P6-2（`sysmon.rs`）定稿范式：
+//! - 数据层：`items: Vec<AutorunItem>` 与 `rows: Vec<AutorunRow>` 1:1 平行维护，
+//!   入表前预格式化全部列文本与检索串；`categories` / `stats` 随数据变更一次性重算。
+//! - 视图层：`view: Vec<usize>` 缓存过滤 + 排序后的下标，`view_dirty` 时才重建；
+//!   行渲染闭包 `paint_row` 零分配（禁止 `format!`/`clone`/`to_string`）。
+//! - 表格：`design::table::TableShell`（列宽/排序/密度持久化到 `ui-state.json`，
+//!   schema key = `"autoruns"`，对齐 React `AutorunsTable.tsx` / `columns.tsx`）。
+//! - 视觉与交互：全量 `design::tokens` + `design::fonts` + `design::widgets` + `rust_i18n::t!`，
+//!   支持 `DetailDock::Right` / `Bottom` 切换、批量哈希确认框、Sigcheck 弹窗、CSV 导出、
+//!   跳转进程/注册表/服务/资源管理器。
+
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::path::Path;
+use std::sync::mpsc;
 use std::time::Instant;
 
 use eframe::egui;
-use egui_extras::{Column, TableBuilder};
 use irtool_service::context::AppContext;
 use irtool_service::services::autoruns::AutorunsService;
-use irtool_service::types::{AutorunItem, DeleteResult, ScanOptions, ScanPhase, ScanProgress, SignatureStatus};
+use irtool_service::types::{
+    AutorunItem, DeleteResult, ScanOptions, ScanPhase, ScanProgress, SignatureProgress, SignatureStatus,
+};
+use rust_i18n::t;
 
+use crate::design::icon::{self, Icon};
+use crate::design::table::{self, RowCtx, TableColumn, TableDensity, TableShell};
+use crate::design::tokens::{Palette, RoleColors};
+use crate::design::{fonts, theme as dtheme, widgets};
 use crate::icon_cache::IconCache;
-use crate::theme;
-use crate::widgets::badge::{self, BadgeVariant};
-use crate::widgets::detail_row::detail_row;
-use crate::widgets::table::{self, SortDir};
+use crate::pages::network::DetailDock;
+use crate::widgets::banner;
 
-// ── Sort Column ────────────────────────────────────────────
+// ── 筛选枚举 ───────────────────────────────────────────────
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SortColumn {
-    Enabled,
-    Category,
-    Signature,
-    Entry,
-    ImagePath,
-    LaunchString,
-    Publisher,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StatusFilter {
     All,
     Enabled,
     Disabled,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+impl StatusFilter {
+    const ALL: [Self; 3] = [Self::All, Self::Enabled, Self::Disabled];
+
+    fn idx(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Enabled => 1,
+            Self::Disabled => 2,
+        }
+    }
+
+    fn from_idx(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or(Self::All)
+    }
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::All => "autoruns.toolbar.status-all",
+            Self::Enabled => "autoruns.toolbar.status-enabled",
+            Self::Disabled => "autoruns.toolbar.status-disabled",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SignatureFilter {
     All,
     Valid,
@@ -41,116 +74,325 @@ pub enum SignatureFilter {
     Unsigned,
 }
 
+impl SignatureFilter {
+    const ALL: [Self; 4] = [Self::All, Self::Valid, Self::Invalid, Self::Unsigned];
+
+    fn idx(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Valid => 1,
+            Self::Invalid => 2,
+            Self::Unsigned => 3,
+        }
+    }
+
+    fn from_idx(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or(Self::All)
+    }
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::All => "autoruns.toolbar.signature-all",
+            Self::Valid => "autoruns.toolbar.signature-valid",
+            Self::Invalid => "autoruns.toolbar.signature-invalid",
+            Self::Unsigned => "autoruns.toolbar.signature-unsigned",
+        }
+    }
+}
+
+// ── 预格式化行缓存（热路径零分配）───────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SigKind {
+    Valid,
+    Invalid,
+    Unsigned,
+    NotVerified,
+}
+
+struct AutorunRow {
+    id: u64,
+    enabled: bool,
+    file_exists: bool,
+    sig_kind: SigKind,
+    sig_sort_key: u8,
+    has_image_path: bool,
+    can_open_registry: bool,
+    is_service: bool,
+
+    // 预格式化列串（行闭包只借用 &str）
+    d_category: String,
+    d_signer: String,
+    d_entry: String,
+    d_image_path: String,
+    d_launch_string: String,
+    d_publisher: String,
+    search_blob: String,
+}
+
+impl AutorunRow {
+    fn from_item(item: &AutorunItem) -> Self {
+        let (sig_kind, sig_sort_key, d_signer) = match &item.signature {
+            SignatureStatus::Valid { signer } => (SigKind::Valid, 0, signer.clone()),
+            SignatureStatus::NotVerified => (SigKind::NotVerified, 1, String::new()),
+            SignatureStatus::Unsigned => (SigKind::Unsigned, 2, String::new()),
+            SignatureStatus::Invalid { .. } => (SigKind::Invalid, 3, String::new()),
+        };
+
+        let d_image_path = item.image_path.clone().unwrap_or_default();
+        let d_launch_string = item.launch_string.clone().unwrap_or_default();
+        let search_blob = format!(
+            "{} {} {} {} {} {}",
+            item.entry, d_image_path, d_launch_string, item.publisher, item.location, item.category
+        )
+        .to_lowercase();
+
+        let can_open_registry = item.location.contains("HKLM") || item.location.contains("HKCU");
+        let is_service = item.category == "Services";
+
+        Self {
+            id: item.id,
+            enabled: item.enabled,
+            file_exists: item.file_exists,
+            sig_kind,
+            sig_sort_key,
+            has_image_path: !d_image_path.is_empty(),
+            can_open_registry,
+            is_service,
+            d_category: item.category.clone(),
+            d_signer,
+            d_entry: item.entry.clone(),
+            d_image_path,
+            d_launch_string,
+            d_publisher: item.publisher.clone(),
+            search_blob,
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct AutorunsStats {
+    total: usize,
+    signed: usize,
+    disabled: usize,
+}
+
+/// 顶部反馈横幅（删除/导出/批量哈希结果）。
+struct FeedbackBanner {
+    is_success: bool,
+    message: String,
+}
+
+/// 异步后台回传消息（删除/Sigcheck/CSV 导出/错误/哈希完成）。
+enum AsyncMsg {
+    DeleteResult { id: u64, result: DeleteResult },
+    SigcheckResult { name: String, output: String },
+    Feedback(FeedbackBanner),
+    ScanError(String),
+    HashFinished,
+}
+
+// ── 表格列定义（对齐 React columns.tsx）──────────────────────
+
+fn columns_def() -> Vec<TableColumn> {
+    vec![
+        TableColumn {
+            id: "enabled",
+            title_key: "autoruns.table.enabled",
+            width: 52.0,
+            min_width: 44.0,
+            max_width: 80.0,
+        },
+        TableColumn {
+            id: "category",
+            title_key: "autoruns.table.category",
+            width: 112.0,
+            min_width: 72.0,
+            max_width: 220.0,
+        },
+        TableColumn {
+            id: "signature",
+            title_key: "autoruns.table.signature",
+            width: 120.0,
+            min_width: 76.0,
+            max_width: 260.0,
+        },
+        TableColumn {
+            id: "entry",
+            title_key: "autoruns.table.entry",
+            width: 200.0,
+            min_width: 110.0,
+            max_width: 420.0,
+        },
+        TableColumn {
+            id: "image_path",
+            title_key: "autoruns.table.image-path",
+            width: 290.0,
+            min_width: 120.0,
+            max_width: 680.0,
+        },
+        TableColumn {
+            id: "launch_string",
+            title_key: "autoruns.table.launch-string",
+            width: 240.0,
+            min_width: 110.0,
+            max_width: 640.0,
+        },
+        TableColumn {
+            id: "publisher",
+            title_key: "autoruns.table.publisher",
+            width: 160.0,
+            min_width: 90.0,
+            max_width: 340.0,
+        },
+    ]
+}
+
 // ── AutorunsPageState ─────────────────────────────────────
 
 pub struct AutorunsPageState {
-    // Data
+    // 数据层（items 与 rows 1:1 平行维护）
     pub items: Vec<AutorunItem>,
+    rows: Vec<AutorunRow>,
+    categories: Vec<String>,
+    stats: AutorunsStats,
     pub last_error: Option<String>,
+    feedback: Option<FeedbackBanner>,
 
-    // Scan state
+    // 扫描 / 签名验证 / 批量哈希进度
     pub scanning: bool,
     pub scan_progress: Option<ScanProgress>,
     pub last_scan_count: Option<usize>,
-    pub scan_start_time: Option<Instant>,
+    scan_start_time: Option<Instant>,
     pub last_scan_duration: Option<std::time::Duration>,
+    verifying_signatures: bool,
+    signature_progress: Option<SignatureProgress>,
+    calculating_hash: bool,
+    hash_progress: Option<SignatureProgress>,
 
-    // Filters
+    // 筛选与下拉互斥槽（0=分类多选, 1=状态, 2=签名）
     pub search: String,
     pub status_filter: StatusFilter,
     pub sig_filter: SignatureFilter,
     pub category_filter: HashSet<String>,
-    pub category_dropdown_open: bool,
+    open_menu: Option<u8>,
 
-    // Table
-    pub sort_column: SortColumn,
-    pub sort_dir: SortDir,
+    // 视图与表格（TableShell + view 索引缓存）
+    shell: TableShell,
+    view: Vec<usize>,
+    view_dirty: bool,
     pub selected_id: Option<u64>,
-    pub selected_item: Option<AutorunItem>,
+    sel_store_idx: Option<usize>,
     pub detail_visible: bool,
+    pub detail_dock: DetailDock,
 
-    // Context menu
-    pub ctx_menu_visible: bool,
-    pub ctx_menu_pos: Option<egui::Pos2>,
-    /// 标记菜单刚在本帧打开，跳过点击外部关闭检查。
-    pub ctx_menu_just_opened: bool,
+    // 弹窗状态
+    delete_confirm_open: bool,
+    pending_delete_id: Option<u64>,
+    batch_hash_confirm_open: bool,
+    sigcheck_result: Option<(String, String)>,
+    sigcheck_dialog_open: bool,
 
-    // Delete confirmation dialog (DESIGN.md 4.10)
-    pub delete_confirm_open: bool,
-    pub pending_delete_id: Option<u64>,
+    // 异步回传通道
+    async_tx: mpsc::Sender<AsyncMsg>,
+    async_rx: mpsc::Receiver<AsyncMsg>,
+    pub refresh_tx: Option<mpsc::Sender<Vec<AutorunItem>>>,
 
-    // Delete result feedback
-    delete_result_rx: std::sync::mpsc::Receiver<DeleteResult>,
-    delete_result_tx: std::sync::mpsc::Sender<DeleteResult>,
-    pub delete_banner: Option<DeleteResult>,
+    // 跨页跳转请求（点击「查看运行状态」时跳转进程页并带入搜索词）
+    pending_nav_process: Option<String>,
 
-    // Refresh channel (set by app to allow async data refresh after hash calc etc.)
-    pub refresh_tx: Option<std::sync::mpsc::Sender<Vec<AutorunItem>>>,
-
-    // Sigcheck result dialog
-    pub sigcheck_result: Option<(String, String)>,
-    pub sigcheck_dialog_open: bool,
-    sigcheck_tx: std::sync::mpsc::Sender<(String, String)>,
-    sigcheck_rx: std::sync::mpsc::Receiver<(String, String)>,
-
-    // 图标缓存（复用主 UI 的 extract_icon_base64）
+    // 可执行文件图标缓存
     icon_cache: IconCache,
-    last_items_len: usize,
-
-    // Cache (B2 pattern)
-    cached_items: Vec<AutorunItem>,
-    cache_dirty: bool,
+    icons_need_preload: bool,
 }
 
 impl Default for AutorunsPageState {
     fn default() -> Self {
-        let (sigcheck_tx, sigcheck_rx) = std::sync::mpsc::channel();
-        let (delete_result_tx, delete_result_rx) = std::sync::mpsc::channel();
+        let (async_tx, async_rx) = mpsc::channel();
+        let mut shell = TableShell::new_with_schema("autoruns", 1, columns_def());
+        shell.sort = Some(("category", true));
         Self {
             items: Vec::new(),
+            rows: Vec::new(),
+            categories: Vec::new(),
+            stats: AutorunsStats::default(),
             last_error: None,
+            feedback: None,
             scanning: false,
             scan_progress: None,
             last_scan_count: None,
             scan_start_time: None,
             last_scan_duration: None,
+            verifying_signatures: false,
+            signature_progress: None,
+            calculating_hash: false,
+            hash_progress: None,
             search: String::new(),
             status_filter: StatusFilter::All,
             sig_filter: SignatureFilter::All,
             category_filter: HashSet::new(),
-            category_dropdown_open: false,
-            sort_column: SortColumn::Category,
-            sort_dir: SortDir::Asc,
+            open_menu: None,
+            shell,
+            view: Vec::new(),
+            view_dirty: true,
             selected_id: None,
-            selected_item: None,
+            sel_store_idx: None,
             detail_visible: false,
-            ctx_menu_visible: false,
-            ctx_menu_pos: None,
-            ctx_menu_just_opened: false,
+            detail_dock: DetailDock::Right,
             delete_confirm_open: false,
             pending_delete_id: None,
-            delete_result_rx,
-            delete_result_tx,
-            delete_banner: None,
-            refresh_tx: None,
+            batch_hash_confirm_open: false,
             sigcheck_result: None,
             sigcheck_dialog_open: false,
-            sigcheck_tx,
-            sigcheck_rx,
+            async_tx,
+            async_rx,
+            refresh_tx: None,
+            pending_nav_process: None,
             icon_cache: IconCache::default(),
-            last_items_len: 0,
-            cached_items: Vec::new(),
-            cache_dirty: true,
+            icons_need_preload: false,
         }
     }
 }
 
 impl AutorunsPageState {
-    // ── Event handling ─────────────────────────────────────
+    // ── 持久化（列宽 / 密度 / 排序）────────────────────────────
+
+    pub fn load_table_state(&mut self, config_dir: &Path) {
+        self.shell.load_table_state(config_dir);
+    }
+
+    pub fn save_table_state(&self, config_dir: &Path) {
+        self.shell.save_table_state(config_dir);
+    }
+
+    // ── 数据接入（EventBus / 异步通道 → store）────────────────
+
+    /// 全量替换条目并同步重建预格式化行缓存、分类列表与统计数。
+    pub fn replace_items(&mut self, items: Vec<AutorunItem>) {
+        self.rows = items.iter().map(AutorunRow::from_item).collect();
+        self.items = items;
+        self.rebuild_derived_meta();
+        self.reconcile_selection();
+        self.view_dirty = true;
+        self.icons_need_preload = true;
+    }
 
     pub fn handle_scan_progress(&mut self, progress: ScanProgress) {
+        let is_complete = matches!(progress.phase, ScanPhase::Complete);
         self.scan_progress = Some(progress);
-        self.scanning = !matches!(self.scan_progress.as_ref().map(|p| &p.phase), Some(ScanPhase::Complete));
+        self.scanning = !is_complete;
+    }
+
+    pub fn handle_signature_progress(&mut self, progress: SignatureProgress) {
+        let done = progress.total > 0 && progress.current >= progress.total;
+        self.verifying_signatures = !done;
+        self.signature_progress = if done { None } else { Some(progress) };
+    }
+
+    pub fn handle_hash_progress(&mut self, progress: SignatureProgress) {
+        let done = progress.total > 0 && progress.current >= progress.total;
+        self.calculating_hash = !done;
+        self.hash_progress = if done { None } else { Some(progress) };
     }
 
     pub fn handle_scan_complete(&mut self, count: usize) {
@@ -159,683 +401,670 @@ impl AutorunsPageState {
         self.last_scan_count = Some(count);
         self.last_scan_duration = self.scan_start_time.map(|t| t.elapsed());
         self.scan_start_time = None;
-        self.cache_dirty = true;
+        self.view_dirty = true;
     }
 
     pub fn handle_scan_cancelled(&mut self, _task_id: u64) {
         self.scanning = false;
         self.scan_progress = None;
+        self.scan_start_time = None;
     }
 
     pub fn handle_scan_failed(&mut self, _task_id: u64, error: String) {
         self.scanning = false;
         self.scan_progress = None;
+        self.scan_start_time = None;
         self.last_error = Some(error);
     }
 
-    #[allow(dead_code)]
-    pub fn handle_error(&mut self, error: String) {
-        self.last_error = Some(error);
+    /// 供 `app.rs` 消费跨页跳转进程页的请求（带入进程名或镜像路径）。
+    pub fn take_nav_process_path(&mut self) -> Option<String> {
+        self.pending_nav_process.take()
     }
 
-    /// Mark the filtered/sorted cache as dirty. Called externally when items change.
-    pub fn mark_cache_dirty(&mut self) {
-        self.cache_dirty = true;
+    fn rebuild_derived_meta(&mut self) {
+        let mut cat_set: HashSet<&str> = HashSet::new();
+        let mut cats = Vec::new();
+        let mut signed = 0usize;
+        let mut disabled = 0usize;
+        for row in &self.rows {
+            if cat_set.insert(row.d_category.as_str()) {
+                cats.push(row.d_category.clone());
+            }
+            if row.sig_kind == SigKind::Valid {
+                signed += 1;
+            }
+            if !row.enabled {
+                disabled += 1;
+            }
+        }
+        cats.sort();
+        self.categories = cats;
+        // 清理已不存在的分类勾选项
+        self.category_filter.retain(|c| cat_set.contains(c.as_str()));
+        self.stats = AutorunsStats {
+            total: self.rows.len(),
+            signed,
+            disabled,
+        };
     }
 
-    // ── Rendering ──────────────────────────────────────────
+    fn reconcile_selection(&mut self) {
+        if let Some(id) = self.selected_id {
+            if let Some(idx) = self.items.iter().position(|i| i.id == id) {
+                self.sel_store_idx = Some(idx);
+            } else {
+                self.selected_id = None;
+                self.sel_store_idx = None;
+                self.detail_visible = false;
+                self.shell.selected = None;
+            }
+        } else {
+            self.sel_store_idx = None;
+        }
+    }
+
+    fn rebuild_view(&mut self) {
+        let q = self.search.trim().to_lowercase();
+        let mut out: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| match self.status_filter {
+                StatusFilter::All => true,
+                StatusFilter::Enabled => r.enabled,
+                StatusFilter::Disabled => !r.enabled,
+            })
+            .filter(|(_, r)| match self.sig_filter {
+                SignatureFilter::All => true,
+                SignatureFilter::Valid => r.sig_kind == SigKind::Valid,
+                SignatureFilter::Invalid => r.sig_kind == SigKind::Invalid,
+                SignatureFilter::Unsigned => r.sig_kind == SigKind::Unsigned,
+            })
+            .filter(|(_, r)| self.category_filter.is_empty() || self.category_filter.contains(&r.d_category))
+            .filter(|(_, r)| q.is_empty() || r.search_blob.contains(&q))
+            .map(|(idx, _)| idx)
+            .collect();
+
+        if let Some((col_id, asc)) = self.shell.sort {
+            let rows = &self.rows;
+            out.sort_by(|&a, &b| {
+                let ra = &rows[a];
+                let rb = &rows[b];
+                let ord = match col_id {
+                    "enabled" => ra.enabled.cmp(&rb.enabled),
+                    "category" => ra.d_category.cmp(&rb.d_category),
+                    "signature" => ra.sig_sort_key.cmp(&rb.sig_sort_key),
+                    "entry" => ra.d_entry.cmp(&rb.d_entry),
+                    "image_path" => ra.d_image_path.cmp(&rb.d_image_path),
+                    "launch_string" => ra.d_launch_string.cmp(&rb.d_launch_string),
+                    "publisher" => ra.d_publisher.cmp(&rb.d_publisher),
+                    _ => ra.id.cmp(&rb.id),
+                };
+                if asc { ord } else { ord.reverse() }
+            });
+        }
+
+        self.shell.selected = self
+            .selected_id
+            .and_then(|id| out.iter().position(|&si| self.rows[si].id == id));
+        self.view = out;
+        self.view_dirty = false;
+    }
+
+    fn poll_async(&mut self) {
+        while let Ok(msg) = self.async_rx.try_recv() {
+            match msg {
+                AsyncMsg::DeleteResult { id, result } => {
+                    if result.success {
+                        if let Some(pos) = self.items.iter().position(|i| i.id == id) {
+                            self.items.remove(pos);
+                            self.rows.remove(pos);
+                            self.rebuild_derived_meta();
+                            self.reconcile_selection();
+                            self.view_dirty = true;
+                        }
+                        self.feedback = Some(FeedbackBanner {
+                            is_success: true,
+                            message: t!("autoruns.banner.delete-success", msg = result.message.as_str()).to_string(),
+                        });
+                    } else {
+                        self.feedback = Some(FeedbackBanner {
+                            is_success: false,
+                            message: t!("autoruns.banner.delete-failed", msg = result.message.as_str()).to_string(),
+                        });
+                    }
+                }
+                AsyncMsg::SigcheckResult { name, output } => {
+                    self.sigcheck_result = Some((name, output));
+                    self.sigcheck_dialog_open = true;
+                }
+                AsyncMsg::Feedback(fb) => {
+                    self.feedback = Some(fb);
+                }
+                AsyncMsg::ScanError(err) => {
+                    self.scanning = false;
+                    self.scan_progress = None;
+                    self.scan_start_time = None;
+                    self.last_error = Some(err);
+                }
+                AsyncMsg::HashFinished => {
+                    self.calculating_hash = false;
+                    self.hash_progress = None;
+                    self.feedback = Some(FeedbackBanner {
+                        is_success: true,
+                        message: t!("autoruns.banner.hash-done").to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // ── 主渲染入口 ──────────────────────────────────────────
 
     pub fn render(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
-        // Poll sigcheck results from async tasks
-        if let Ok((name, result)) = self.sigcheck_rx.try_recv() {
-            self.sigcheck_result = Some((name, result));
-            self.sigcheck_dialog_open = true;
-        }
+        let pal = dtheme::palette();
+        self.poll_async();
 
-        // Poll delete results from async tasks
-        if let Ok(result) = self.delete_result_rx.try_recv() {
-            if result.success {
-                // Remove deleted item from list
-                self.items.retain(|item| Some(item.id) != self.pending_delete_id);
-                self.cache_dirty = true;
-            }
-            self.delete_banner = Some(result);
-            self.pending_delete_id = None;
-        }
-
-        self.render_toolbar(ui, ctx, rt);
-        ui.separator();
-
-        // 图标预加载 / 轮询
-        if self.items.len() != self.last_items_len {
-            self.last_items_len = self.items.len();
+        // 图标按需预加载与主线程纹理上传
+        if self.icons_need_preload {
+            self.icons_need_preload = false;
             let paths: Vec<String> = self.items.iter().filter_map(|i| i.image_path.clone()).collect();
             self.icon_cache.preload(rt, paths);
         }
         self.icon_cache.poll(ui.ctx());
 
-        // Delete result banner
-        if let Some(ref result) = self.delete_banner {
-            let result = result.clone();
-            let (bg_color, text_color, prefix) = if result.success {
-                (
-                    theme::semantic_success().linear_multiply(0.15),
-                    theme::semantic_success(),
-                    "删除成功",
-                )
-            } else {
-                (
-                    theme::semantic_danger().linear_multiply(0.15),
-                    theme::semantic_danger(),
-                    "删除失败",
-                )
-            };
-            let mut close = false;
-            egui::Frame::new()
-                .fill(bg_color)
-                .inner_margin(theme::ELEMENT_GAP)
-                .corner_radius(4.0)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{}: {}", prefix, result.message))
-                                .color(text_color)
-                                .size(12.0),
-                        );
-                        ui.add_space((ui.available_width() - 20.0).max(0.0));
-                        if ui.small_button("×").clicked() {
-                            close = true;
-                        }
-                    });
-                });
-            if close {
-                self.delete_banner = None;
-            }
-            ui.add_space(4.0);
+        if self.view_dirty {
+            self.rebuild_view();
         }
 
-        // Error banner
+        // 1. 工具栏（胶囊底 + 底部分隔线，对齐 network.rs / sysmon.rs）
+        egui::Frame::new()
+            .fill(pal.bg_elev1)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                self.render_toolbar(ui, ctx, rt, &pal);
+            });
+        widgets::separator(ui, pal.border);
+
+        // 2. 反馈横幅（删除 / 导出 / 批量哈希）
+        if self.feedback.is_some() {
+            let mut dismiss = false;
+            if let Some(ref fb) = self.feedback {
+                let role = if fb.is_success { pal.success } else { pal.danger };
+                egui::Frame::new()
+                    .fill(role.bg)
+                    .stroke(egui::Stroke::new(1.0, role.border))
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(&fb.message)
+                                    .font(fonts::table())
+                                    .color(role.fg),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, &pal).clicked()
+                                {
+                                    dismiss = true;
+                                }
+                            });
+                        });
+                    });
+            }
+            if dismiss {
+                self.feedback = None;
+            }
+        }
+
+        // 3. 错误横幅
         if let Some(ref err) = self.last_error {
-            let err = err.clone();
-            if crate::widgets::banner::error_banner(ui, &err) {
+            let err_copy = err.clone();
+            if banner::error_banner(ui, &err_copy) {
                 self.last_error = None;
             }
-            ui.add_space(4.0);
         }
 
-        // Table
-        self.render_table(ui);
-
-        // Context menu
-        if self.ctx_menu_visible {
-            self.render_context_menu(ui, ctx, rt);
+        // 4. 表格或空态
+        if self.items.is_empty() {
+            render_empty_state(
+                ui,
+                &pal,
+                Icon::Shield,
+                t!("autoruns.table.empty-title").as_ref(),
+                t!("autoruns.table.empty-hint").as_ref(),
+            );
+        } else if self.view.is_empty() {
+            render_empty_state(
+                ui,
+                &pal,
+                Icon::Search,
+                t!("autoruns.table.no-match-title").as_ref(),
+                t!("autoruns.table.no-match-hint").as_ref(),
+            );
+        } else {
+            self.render_table(ui, ctx, rt);
         }
 
-        // Delete confirmation dialog (DESIGN.md 4.10)
+        // 5. 确认 / 结果弹窗
         if self.delete_confirm_open {
-            self.render_delete_confirm(ui, ctx, rt);
+            self.render_delete_confirm(ui, ctx, rt, &pal);
         }
-
-        // Sigcheck result dialog
+        if self.batch_hash_confirm_open {
+            self.render_batch_hash_confirm(ui, ctx, rt, &pal);
+        }
         if self.sigcheck_dialog_open {
-            self.render_sigcheck_dialog(ui);
+            self.render_sigcheck_dialog(ui, &pal);
         }
     }
 
-    // ── Toolbar ────────────────────────────────────────────
+    // ── 工具栏 ──────────────────────────────────────────────
 
-    fn render_toolbar(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+    fn render_toolbar(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle, pal: &Palette) {
         ui.horizontal(|ui| {
-            // Scan / Cancel button
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            // 1. 扫描 / 取消扫描
             if self.scanning {
-                if ui.button("■ 取消扫描").clicked() {
+                let lbl = t!("autoruns.toolbar.cancel");
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::X),
+                    lbl.as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.danger.fg,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
                     if let Some(ref p) = self.scan_progress {
                         let task_id = p.task_id;
                         let ctx_clone = ctx.clone();
                         rt.spawn(async move {
                             let _ = (AutorunsService { ctx: &ctx_clone }).cancel_scan(task_id).await;
                         });
+                    } else {
+                        self.scanning = false;
                     }
                 }
             } else {
-                if ui.button("▶ 开始扫描").clicked() {
-                    let ctx_clone = ctx.clone();
-                    self.scanning = true;
-                    self.scan_progress = None;
-                    self.last_error = None;
-                    self.scan_start_time = Some(Instant::now());
-                    rt.spawn(async move {
-                        let opts = ScanOptions {
-                            include_hash: false,
-                            category_filter: None,
-                        };
-                        if let Err(e) = (AutorunsService { ctx: &ctx_clone }).scan(opts).await {
-                            tracing::error!("autoruns scan failed: {}", e);
-                        }
-                    });
+                let lbl = t!("autoruns.toolbar.scan");
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Play),
+                    lbl.as_ref(),
+                    pal.accent,
+                    pal.accent_hover(),
+                    pal.on_accent,
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    self.start_scan(ctx, rt);
                 }
             }
 
-            ui.separator();
+            widgets::vsep(ui, pal);
 
-            // Status filter
-            let prev_status = self.status_filter;
-            egui::ComboBox::from_id_salt("autoruns_status_filter")
-                .selected_text(status_filter_label(self.status_filter))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.status_filter, StatusFilter::All, "全部");
-                    ui.selectable_value(&mut self.status_filter, StatusFilter::Enabled, "已启用");
-                    ui.selectable_value(&mut self.status_filter, StatusFilter::Disabled, "已禁用");
-                });
-            if prev_status != self.status_filter {
-                self.cache_dirty = true;
+            // 2. 分类多选下拉（互斥槽 0）
+            self.render_category_dropdown(ui, pal);
+
+            // 3. 状态下拉（互斥槽 1）
+            let status_labels: Vec<String> = StatusFilter::ALL
+                .iter()
+                .map(|s| t!(s.label_key()).to_string())
+                .collect();
+            if let Some(next_i) = widgets::dropdown(
+                ui,
+                "autoruns_status_dd",
+                1,
+                &mut self.open_menu,
+                &status_labels,
+                self.status_filter.idx(),
+                96.0,
+                pal,
+            ) {
+                let next = StatusFilter::from_idx(next_i);
+                if next != self.status_filter {
+                    self.status_filter = next;
+                    self.view_dirty = true;
+                }
             }
 
-            // Signature filter
-            let prev_sig = self.sig_filter;
-            egui::ComboBox::from_id_salt("autoruns_sig_filter")
-                .selected_text(sig_filter_label(self.sig_filter))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.sig_filter, SignatureFilter::All, "全部签名");
-                    ui.selectable_value(&mut self.sig_filter, SignatureFilter::Valid, "已签名");
-                    ui.selectable_value(&mut self.sig_filter, SignatureFilter::Invalid, "无效签名");
-                    ui.selectable_value(&mut self.sig_filter, SignatureFilter::Unsigned, "未签名");
-                });
-            if prev_sig != self.sig_filter {
-                self.cache_dirty = true;
+            // 4. 签名下拉（互斥槽 2）
+            let sig_labels: Vec<String> = SignatureFilter::ALL
+                .iter()
+                .map(|s| t!(s.label_key()).to_string())
+                .collect();
+            if let Some(next_i) = widgets::dropdown(
+                ui,
+                "autoruns_sig_dd",
+                2,
+                &mut self.open_menu,
+                &sig_labels,
+                self.sig_filter.idx(),
+                104.0,
+                pal,
+            ) {
+                let next = SignatureFilter::from_idx(next_i);
+                if next != self.sig_filter {
+                    self.sig_filter = next;
+                    self.view_dirty = true;
+                }
             }
 
-            // Category filter (multi-select dropdown — button + Area popup)
-            let categories = self.collect_categories();
-            let cat_label = if self.category_filter.is_empty() {
-                "全部分类".to_string()
+            // 5. 弹性搜索框（防右详情栏展开时挤掉右侧按钮）
+            {
+                let v = &mut ui.style_mut().visuals;
+                v.extreme_bg_color = pal.bg_elev1;
+                v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, pal.border);
+                v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, pal.border_strong);
+                v.widgets.active.bg_stroke = egui::Stroke::new(1.0, pal.accent);
+            }
+            let placeholder = t!("autoruns.toolbar.search-placeholder");
+            let right_reserve = 300.0;
+            let search_w = (ui.available_width() - right_reserve).clamp(96.0, 260.0);
+            let search_resp = ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(search_w)
+                    .hint_text(placeholder.as_ref()),
+            );
+            if search_resp.changed() {
+                self.view_dirty = true;
+            }
+            if !self.search.is_empty()
+                && widgets::icon_button(ui, Icon::X, t!("autoruns.toolbar.clear").as_ref(), false, pal).clicked()
+            {
+                self.search.clear();
+                self.view_dirty = true;
+            }
+
+            widgets::vsep(ui, pal);
+
+            // 6. 批量计算 Hash（弹确认框，对齐 React）
+            let has_data = !self.items.is_empty();
+            let hash_lbl = if self.calculating_hash {
+                t!("autoruns.toolbar.calculating-hash")
             } else {
-                format!("分类 ({})", self.category_filter.len())
+                t!("autoruns.toolbar.batch-hash")
             };
-            let cat_btn = ui.add(egui::Button::new(
-                egui::RichText::new(&cat_label).color(theme::fg_primary()),
-            ));
-            if cat_btn.clicked() {
-                self.category_dropdown_open = !self.category_dropdown_open;
+            if widgets::flat_button(
+                ui,
+                Some(Icon::Shield),
+                hash_lbl.as_ref(),
+                pal.bg_elev1,
+                pal.hover,
+                pal.fg_primary,
+                Some(pal.border),
+                has_data && !self.calculating_hash,
+            )
+            .clicked()
+                && has_data
+                && !self.calculating_hash
+            {
+                self.batch_hash_confirm_open = true;
             }
-            let cat_btn_rect = cat_btn.rect;
 
-            if self.category_dropdown_open {
-                let popup_id = egui::Id::new("autoruns_cat_popup");
-                let popup_pos = egui::pos2(cat_btn_rect.left(), cat_btn_rect.bottom() + 2.0);
+            // 7. 导出 CSV
+            let exp_lbl = t!("autoruns.toolbar.export-csv");
+            if widgets::flat_button(
+                ui,
+                Some(Icon::Download),
+                exp_lbl.as_ref(),
+                pal.bg_elev1,
+                pal.hover,
+                pal.fg_primary,
+                Some(pal.border),
+                has_data,
+            )
+            .clicked()
+                && has_data
+            {
+                self.export_csv(ctx, rt);
+            }
 
-                let response = egui::Area::new(popup_id)
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(popup_pos)
-                    .constrain(true)
-                    .show(ui.ctx(), |ui| {
-                        egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.set_min_width(cat_btn_rect.width().max(150.0));
-                            ui.set_max_height(280.0);
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                // Select All / Deselect All
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("全选").clicked() {
-                                        for cat in &categories {
-                                            self.category_filter.insert(cat.clone());
-                                        }
-                                        self.cache_dirty = true;
+            // 8. 密度切换（持久化）
+            let density_label = t!(self.shell.density.title_key());
+            let density_tip = t!("design.table.density");
+            let density_resp = widgets::flat_button(
+                ui,
+                None,
+                density_label.as_ref(),
+                pal.bg_elev1,
+                pal.hover,
+                pal.fg_primary,
+                Some(pal.border),
+                true,
+            );
+            if density_resp.clicked() {
+                self.shell.density = match self.shell.density {
+                    TableDensity::Compact => TableDensity::Standard,
+                    TableDensity::Standard => TableDensity::Compact,
+                };
+                self.shell.save_table_state(&ctx.app_dirs.config_dir());
+            }
+            density_resp.on_hover_text(density_tip.as_ref());
+        });
+    }
+
+    fn render_category_dropdown(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        const SLOT: u8 = 0;
+        let label = if self.category_filter.is_empty() {
+            t!("autoruns.toolbar.all-categories").to_string()
+        } else {
+            format!(
+                "{} ({})",
+                t!("autoruns.toolbar.category-label"),
+                self.category_filter.len()
+            )
+        };
+
+        let is_open = self.open_menu == Some(SLOT);
+        let galley = ui.painter().layout_no_wrap(label, fonts::table(), pal.fg_primary);
+        let width = (galley.size().x + 36.0).max(98.0);
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
+
+        let p = ui.painter();
+        p.rect_filled(rect, egui::CornerRadius::same(6), pal.bg_elev1);
+        let bc = if resp.hovered() || is_open {
+            pal.border_strong
+        } else {
+            pal.border
+        };
+        p.rect_stroke(
+            rect,
+            egui::CornerRadius::same(6),
+            egui::Stroke::new(1.0, bc),
+            egui::StrokeKind::Inside,
+        );
+        p.galley(
+            egui::Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            pal.fg_primary,
+        );
+        icon::draw(
+            ui,
+            Icon::ChevronDown,
+            egui::Pos2::new(rect.right() - 16.5, rect.center().y),
+            13.0,
+            if resp.hovered() { pal.fg_primary } else { pal.fg_tertiary },
+        );
+        // 稳定无障碍 label（不随选中数量漂移）
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                t!("autoruns.toolbar.category-label").as_ref(),
+            )
+        });
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+        let clicked = resp.clicked();
+        if clicked {
+            self.open_menu = if is_open { None } else { Some(SLOT) };
+        }
+
+        if self.open_menu == Some(SLOT) {
+            let popup_id = egui::Id::new("autoruns_cat_popup");
+            let popup_pos = egui::pos2(rect.left(), rect.bottom() + 6.0);
+            let categories = self.categories.clone();
+            let popup = egui::Area::new(popup_id)
+                .order(egui::Order::Foreground)
+                .fixed_pos(popup_pos)
+                .constrain(true)
+                .show(ui.ctx(), |ui| {
+                    widgets::panel_frame(pal, egui::Margin::same(8)).show(ui, |ui| {
+                        ui.set_min_width(width.max(176.0));
+                        ui.set_max_height(280.0);
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.small_button(t!("autoruns.toolbar.select-all").as_ref()).clicked() {
+                                    for cat in &categories {
+                                        self.category_filter.insert(cat.clone());
                                     }
-                                    if ui.small_button("取消全选").clicked() {
-                                        self.category_filter.clear();
-                                        self.cache_dirty = true;
-                                    }
-                                });
-                                ui.separator();
-                                // Per-category checkboxes
+                                    self.view_dirty = true;
+                                }
+                                if ui
+                                    .small_button(t!("autoruns.toolbar.deselect-all").as_ref())
+                                    .clicked()
+                                {
+                                    self.category_filter.clear();
+                                    self.view_dirty = true;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            widgets::separator(ui, pal.border);
+                            ui.add_space(4.0);
+
+                            if categories.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(t!("autoruns.table.empty-title").as_ref())
+                                        .font(fonts::caption())
+                                        .color(pal.fg_tertiary),
+                                );
+                            } else {
                                 for cat in &categories {
                                     let mut checked = self.category_filter.contains(cat);
-                                    let resp = ui.checkbox(&mut checked, cat);
-                                    if resp.changed() {
+                                    if ui.checkbox(&mut checked, cat).changed() {
                                         if checked {
                                             self.category_filter.insert(cat.clone());
                                         } else {
                                             self.category_filter.remove(cat);
                                         }
-                                        self.cache_dirty = true;
+                                        self.view_dirty = true;
                                     }
                                 }
-                            });
-                        })
+                            }
+                        });
                     });
+                });
 
-                // Close when clicking outside
-                if ui.input(|i| i.pointer.any_click()) && !response.response.hovered() && !cat_btn.hovered() {
-                    self.category_dropdown_open = false;
-                }
+            // 几何矩形命中判断（点击子 checkbox 时绝不误关弹层）
+            let clicked_outside = !clicked
+                && ui.input(|i| i.pointer.any_click())
+                && ui
+                    .input(|i| i.pointer.interact_pos())
+                    .is_some_and(|pos| !popup.response.rect.contains(pos) && !rect.contains(pos));
+            if clicked_outside {
+                self.open_menu = None;
             }
-
-            ui.separator();
-
-            // Search box
-            ui.label(egui::RichText::new("搜索:").size(14.0));
-            let search_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .desired_width(200.0)
-                    .hint_text("条目 / 路径 / 发布者"),
-            );
-            if search_resp.changed() {
-                self.cache_dirty = true;
-            }
-            if !self.search.is_empty() && ui.small_button("×").clicked() {
-                self.search.clear();
-                self.cache_dirty = true;
-            }
-
-            ui.add_space((ui.available_width() - 100.0).max(0.0));
-
-            // Batch hash
-            if ui
-                .add_enabled(!self.items.is_empty(), egui::Button::new("# 批量哈希"))
-                .clicked()
-            {
-                let ctx_clone = ctx.clone();
-                let entry_ids: Vec<u64> = self
-                    .items
-                    .iter()
-                    .filter(|d| d.image_path.is_some() && d.file_exists && d.sha256.is_none())
-                    .map(|d| d.id)
-                    .collect();
-                if !entry_ids.is_empty() {
-                    rt.spawn(async move {
-                        let _ = (AutorunsService { ctx: &ctx_clone })
-                            .batch_calculate_hash(entry_ids)
-                            .await;
-                    });
-                }
-            }
-        });
+        }
     }
 
-    // ── Table ──────────────────────────────────────────────
+    // ── 表格（TableShell 零分配热路径）────────────────────────
 
-    fn render_table(&mut self, ui: &mut egui::Ui) {
-        // Extract Copy fields before borrowing self via get_filtered_sorted_items
-        let sc = self.sort_column;
-        let sd = self.sort_dir;
-        let sel_id = self.selected_id;
-        let items = self.get_filtered_sorted_items().to_vec();
-        let icon_cache = &self.icon_cache;
+    fn render_table(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        let pal = dtheme::palette();
+        let config_dir = ctx.app_dirs.config_dir();
 
-        if items.is_empty() {
-            ui.add_space(80.0);
-            ui.vertical_centered(|ui| {
-                if self.items.is_empty() {
-                    ui.label(egui::RichText::new("点击「开始扫描」检测持久化项").color(theme::fg_secondary()));
-                } else {
-                    ui.label(egui::RichText::new("没有匹配当前过滤条件的条目").color(theme::fg_tertiary()));
-                }
-            });
-            return;
-        }
+        // 在行闭包外部一次性取好 i18n 切片，确保行闭包零分配
+        let sig_valid_lbl = t!("autoruns.sig.valid-short");
+        let sig_invalid_lbl = t!("autoruns.sig.invalid-short");
+        let sig_unsigned_lbl = t!("autoruns.sig.unsigned-short");
+        let sig_labels = SigShortLabels {
+            valid: sig_valid_lbl.as_ref(),
+            invalid: sig_invalid_lbl.as_ref(),
+            unsigned: sig_unsigned_lbl.as_ref(),
+        };
 
-        let mut sort_toggle: Option<SortColumn> = None;
-        let mut row_click: Option<u64> = None;
-        let mut row_right_click: Option<u64> = None;
-        let mut capture_ctx_pos: Option<egui::Pos2> = None;
+        let AutorunsPageState {
+            rows,
+            view,
+            shell,
+            selected_id,
+            sel_store_idx,
+            detail_visible,
+            view_dirty,
+            icon_cache,
+            ..
+        } = self;
 
-        let egui_ctx = ui.ctx().clone();
+        let menu_action = Cell::new(MenuAction::None);
 
-        // Use TableBuilder's built-in scroll (vscroll + hscroll) instead of
-        // wrapping in ScrollArea::both(). This makes the table fill the available
-        // space and keeps the horizontal scrollbar at the bottom of the panel.
-        let available_width = ui.available_width();
-        let table = TableBuilder::new(ui)
-            .striped(false)
-            .resizable(true)
-            .sense(egui::Sense::click())
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .min_scrolled_height(0.0)
-            .column(Column::initial(40.0).clip(true)) // 启用
-            .column(Column::initial(100.0).clip(true)) // 类别
-            .column(Column::initial(80.0).clip(true)) // 签名
-            .column(Column::initial(200.0).clip(true).resizable(true)) // 条目
-            .column(Column::initial(280.0).clip(true).resizable(true)) // 文件路径
-            .column(Column::initial(240.0).clip(true).resizable(true)) // 启动命令
-            .column(Column::initial(140.0).clip(true)); // 发布者
+        let out = shell.show(
+            ui,
+            view.len(),
+            |row, rctx| {
+                paint_row(row, rctx, rows, view, *selected_id, icon_cache, &sig_labels, &pal);
+            },
+            |menu_ui, vidx| build_context_menu(menu_ui, rows, view, vidx, &menu_action, &pal),
+        );
 
-        let _ = available_width; // suppress unused warning
-
-        table
-            .header(theme::TABLE_HEADER_HEIGHT, |mut header| {
-                header.col(|ui| {
-                    if table::sortable_header(ui, "启用", sc == SortColumn::Enabled, sd) {
-                        sort_toggle = Some(SortColumn::Enabled);
-                    }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "类别", sc == SortColumn::Category, sd) {
-                        sort_toggle = Some(SortColumn::Category);
-                    }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "签名", sc == SortColumn::Signature, sd) {
-                        sort_toggle = Some(SortColumn::Signature);
-                    }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "条目", sc == SortColumn::Entry, sd) {
-                        sort_toggle = Some(SortColumn::Entry);
-                    }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "文件路径", sc == SortColumn::ImagePath, sd) {
-                        sort_toggle = Some(SortColumn::ImagePath);
-                    }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "启动命令", sc == SortColumn::LaunchString, sd) {
-                        sort_toggle = Some(SortColumn::LaunchString);
-                    }
-                });
-                header.col(|ui| {
-                    if table::sortable_header(ui, "发布者", sc == SortColumn::Publisher, sd) {
-                        sort_toggle = Some(SortColumn::Publisher);
-                    }
-                });
-            })
-            .body(|body| {
-                body.rows(theme::TABLE_ROW_HEIGHT, items.len(), |mut row| {
-                    let item = &items[row.index()];
-                    let is_selected = sel_id == Some(item.id);
-
-                    // Row background tint (file missing / unsigned / disabled)
-                    if !item.file_exists {
-                        row.col(|ui| {
-                            paint_row_bg(ui, theme::semantic_warning(), 0.08);
-                            cell_enabled(ui, item);
-                        });
-                    } else if matches!(item.signature, SignatureStatus::Unsigned) {
-                        row.col(|ui| {
-                            paint_row_bg(ui, theme::semantic_danger(), 0.06);
-                            cell_enabled(ui, item);
-                        });
-                    } else if !item.enabled {
-                        row.col(|ui| {
-                            paint_row_bg(ui, theme::fg_tertiary(), 0.05);
-                            cell_enabled(ui, item);
-                        });
-                    } else {
-                        row.col(|ui| cell_enabled(ui, item));
-                    }
-
-                    row.col(|ui| {
-                        ui.label(egui::RichText::new(&item.category));
-                    });
-                    row.col(|ui| cell_signature(ui, &item.signature));
-                    row.col(|ui| {
-                        ui.horizontal(|ui| {
-                            icon_cache.icon_or_placeholder(ui, item.image_path.as_deref(), 16.0);
-                            ui.add_space(4.0);
-                            ui.label(egui::RichText::new(&item.entry).color(theme::fg_primary()).strong());
-                        });
-                    });
-                    row.col(|ui| {
-                        let path = item.image_path.as_deref().unwrap_or("");
-                        let resp = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(path)
-                                    .font(egui::FontId::monospace(11.0))
-                                    .color(theme::fg_secondary()),
-                            )
-                            .truncate(),
-                        );
-                        if !path.is_empty() {
-                            resp.on_hover_text(path);
-                        }
-                    });
-                    row.col(|ui| {
-                        let cmd = item.launch_string.as_deref().unwrap_or("");
-                        let resp = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(cmd)
-                                    .font(egui::FontId::monospace(11.0))
-                                    .color(theme::fg_tertiary()),
-                            )
-                            .truncate(),
-                        );
-                        if !cmd.is_empty() {
-                            resp.on_hover_text(cmd);
-                        }
-                    });
-                    row.col(|ui| {
-                        ui.label(egui::RichText::new(&item.publisher));
-                    });
-
-                    // Row interaction
-                    let row_resp = row.response();
-                    if is_selected {
-                        row.set_selected(true);
-                    }
-
-                    if row_resp.clicked() {
-                        if is_selected {
-                            row_click = Some(0);
-                        } else {
-                            row_click = Some(item.id);
-                        }
-                    }
-
-                    if row_resp.secondary_clicked() {
-                        if !is_selected {
-                            row_click = Some(item.id);
-                        }
-                        row_right_click = Some(item.id);
-                        if let Some(pos) = egui_ctx.input(|i| i.pointer.interact_pos()) {
-                            capture_ctx_pos = Some(pos);
-                        }
-                    }
-                });
-            });
-
-        if let Some(pos) = capture_ctx_pos {
-            self.ctx_menu_pos = Some(pos);
-        }
-
-        if let Some(id) = row_click {
-            if id == 0 {
-                self.selected_id = None;
-                self.selected_item = None;
-                self.detail_visible = false;
+        // 单击 / Enter 切换选中与详情面板
+        if let Some(vi) = out.clicked.or(out.activated) {
+            let si = view[vi];
+            let id = rows[si].id;
+            if *selected_id == Some(id) {
+                *selected_id = None;
+                *sel_store_idx = None;
+                *detail_visible = false;
+                shell.selected = None;
             } else {
-                self.selected_item = self.cached_items.iter().find(|c| c.id == id).cloned();
-                self.selected_id = Some(id);
-                self.detail_visible = true;
+                *selected_id = Some(id);
+                *sel_store_idx = Some(si);
+                *detail_visible = true;
             }
         }
 
-        if row_right_click.is_some() {
-            self.ctx_menu_visible = true;
-            self.ctx_menu_just_opened = true;
-        }
-
-        if let Some(col) = sort_toggle {
-            self.toggle_sort(col);
-        }
-    }
-
-    // ── Context Menu ───────────────────────────────────────
-
-    fn render_context_menu(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
-        let Some(pos) = self.ctx_menu_pos else {
-            self.ctx_menu_visible = false;
-            return;
-        };
-        let item = match self.selected_item.clone() {
-            Some(i) => i,
-            None => {
-                self.ctx_menu_visible = false;
-                return;
-            }
-        };
-
-        let mut close_menu = false;
-        let mut action: Option<CtxAction> = None;
-
-        egui::Area::new(egui::Id::new("autoruns_ctx_menu"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(pos)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(200.0);
-                    ui.spacing_mut().button_padding = egui::vec2(12.0, 4.0);
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    if ui.button("复制条目信息").clicked() {
-                        action = Some(CtxAction::Copy);
-                        close_menu = true;
-                    }
-                    if ui
-                        .add_enabled(item.image_path.is_some(), egui::Button::new("计算哈希"))
-                        .clicked()
-                    {
-                        action = Some(CtxAction::CalcHash);
-                        close_menu = true;
-                    }
-                    if ui
-                        .add_enabled(item.image_path.is_some(), egui::Button::new("Sigcheck"))
-                        .clicked()
-                    {
-                        action = Some(CtxAction::Sigcheck);
-                        close_menu = true;
-                    }
-                    if ui
-                        .add(egui::Button::new(
-                            egui::RichText::new("删除条目").color(theme::semantic_danger()),
-                        ))
-                        .clicked()
-                    {
-                        self.pending_delete_id = Some(item.id);
-                        self.delete_confirm_open = true;
-                        close_menu = true;
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(
-                            item.image_path.is_some() && item.file_exists,
-                            egui::Button::new("打开文件位置"),
-                        )
-                        .clicked()
-                    {
-                        action = Some(CtxAction::OpenExplorer);
-                        close_menu = true;
-                    }
-                    if item.category == "Services" && ui.button("打开服务").clicked() {
-                        action = Some(CtxAction::OpenServices);
-                        close_menu = true;
-                    }
-                    if (item.location.contains("HKLM") || item.location.contains("HKCU"))
-                        && ui.button("打开注册表").clicked()
-                    {
-                        action = Some(CtxAction::OpenRegistry);
-                        close_menu = true;
-                    }
-                });
-            });
-
-        // Click outside closes menu.
-        // Skip close check on the frame the menu was just opened, because
-        // the right-click that opened the menu also triggers any_click().
-        if self.ctx_menu_just_opened {
-            self.ctx_menu_just_opened = false;
-        } else if ui.input(|i| i.pointer.any_click() && !close_menu) {
-            if let Some(hover) = ui.ctx().memory(|m| m.area_rect(egui::Id::new("autoruns_ctx_menu"))) {
-                if !hover.contains(ui.input(|i| i.pointer.interact_pos()).unwrap_or(pos)) {
-                    close_menu = true;
-                }
+        // 右键未选行时先选中并打开详情
+        if let Some(vi) = out.secondary_clicked {
+            let si = view[vi];
+            let id = rows[si].id;
+            if *selected_id != Some(id) {
+                *selected_id = Some(id);
+                *sel_store_idx = Some(si);
+                *detail_visible = true;
             }
         }
 
-        if let Some(act) = action {
-            self.execute_ctx_action(act, &item, ctx, rt);
+        if out.sort_changed {
+            *view_dirty = true;
+        }
+        if out.persist_dirty || out.sort_changed {
+            shell.save_table_state(&config_dir);
         }
 
-        if close_menu {
-            self.ctx_menu_visible = false;
-        }
-    }
-
-    fn execute_ctx_action(
-        &mut self,
-        action: CtxAction,
-        item: &AutorunItem,
-        ctx: &AppContext,
-        rt: &tokio::runtime::Handle,
-    ) {
-        match action {
-            CtxAction::Copy => {
-                let text = format!(
-                    "{} {} {}",
-                    item.entry,
-                    item.image_path.as_deref().unwrap_or(""),
-                    item.publisher
-                );
-                ui_copy_to_clipboard(rt, text);
-            }
-            CtxAction::CalcHash => {
-                let ctx_clone = ctx.clone();
-                let entry_id = item.id;
-                let refresh_tx = self.refresh_tx.clone();
-                rt.spawn(async move {
-                    let _ = (AutorunsService { ctx: &ctx_clone }).calculate_hash(entry_id).await;
-                    // Refresh items so the UI shows the newly calculated hash
-                    if let Some(tx) = refresh_tx {
-                        let items = AutorunsService { ctx: &ctx_clone }
-                            .get_result()
-                            .await
-                            .unwrap_or_default();
-                        let _ = tx.send(items);
-                    }
-                });
-            }
-            CtxAction::Sigcheck => {
-                if let Some(ref path) = item.image_path {
-                    let path = path.clone();
-                    let entry_name = item.entry.clone();
-                    let tx = self.sigcheck_tx.clone();
-                    rt.spawn(async move {
-                        match AutorunsService::sigcheck(path).await {
-                            Ok(output) => {
-                                let _ = tx.send((entry_name, output));
-                            }
-                            Err(e) => {
-                                let msg = format!("{}", e);
-                                tracing::error!("sigcheck failed: {}", msg);
-                                let _ = tx.send((entry_name, format!("Error: {}", msg)));
-                            }
-                        }
-                    });
-                }
-            }
-            CtxAction::OpenExplorer => {
-                if let Some(ref path) = item.image_path {
-                    if let Err(e) = AutorunsService::open_explorer(path.clone()) {
-                        self.last_error = Some(e.to_string());
-                    }
-                }
-            }
-            CtxAction::OpenServices => {
-                if let Err(e) = AutorunsService::open_services() {
-                    self.last_error = Some(e.to_string());
-                }
-            }
-            CtxAction::OpenRegistry => {
-                if let Err(e) = AutorunsService::open_regedit(item.location.clone()) {
-                    self.last_error = Some(e.to_string());
+        // 右键菜单动作执行（闭包外执行，避免借用冲突）
+        let act = menu_action.get();
+        if act != MenuAction::None {
+            if let Some(si) = self.sel_store_idx {
+                if let Some(item) = self.items.get(si).cloned() {
+                    self.execute_ctx_action(act, &item, ui.ctx(), ctx, rt);
                 }
             }
         }
     }
 
-    // ── Detail Panel ───────────────────────────────────────
+    // ── 详情面板（支持右/底 DetailDock 切换，对齐 React AutorunsDetail.tsx）──
 
-    pub fn render_detail_panel(&mut self, ui: &mut egui::Ui, _ctx: &AppContext, _rt: &tokio::runtime::Handle) {
-        let item = self.selected_item.clone();
-        let Some(item) = item else {
+    pub fn render_detail_panel(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        let pal = dtheme::palette();
+        let Some(item) = self.sel_store_idx.and_then(|i| self.items.get(i)).cloned() else {
             self.detail_visible = false;
             return;
         };
@@ -845,40 +1074,77 @@ impl AutorunsPageState {
             .show(ui, |ui| {
                 ui.add_space(4.0);
 
-                // Header with close button at top-right (with right margin to avoid scrollbar)
+                // Header：条目标题 + 签名徽章/类别/文件大小 + 停靠切换钮 + 关闭钮
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        // Right margin so close button doesn't overlap with scrollbar
-                        ui.allocate_space(egui::vec2(8.0, 0.0));
-                        // Close button (first in RTL = rightmost)
-                        if ui
-                            .add(egui::Button::new(egui::RichText::new("×").size(16.0)).frame(false))
-                            .clicked()
-                        {
+                        ui.add_space(6.0);
+                        // 关闭按钮（最右）
+                        if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, &pal).clicked() {
                             self.detail_visible = false;
                             self.selected_id = None;
-                            self.selected_item = None;
+                            self.sel_store_idx = None;
+                            self.shell.selected = None;
                         }
-                        // Content fills remaining space to the left
-                        ui.vertical(|ui| {
+                        // 右/底停靠位置切换（对齐 network.rs / sysmon.rs）
+                        let (dock_icon, dock_tip_key) = match self.detail_dock {
+                            DetailDock::Right => (Icon::PanelLeft, "autoruns.toolbar.detail-bottom"),
+                            DetailDock::Bottom => (Icon::PanelLeftOpen, "autoruns.toolbar.detail-right"),
+                        };
+                        let dock_tip = t!(dock_tip_key);
+                        if widgets::icon_button(ui, dock_icon, dock_tip.as_ref(), false, &pal)
+                            .on_hover_text(dock_tip.as_ref())
+                            .clicked()
+                        {
+                            self.detail_dock = match self.detail_dock {
+                                DetailDock::Right => DetailDock::Bottom,
+                                DetailDock::Bottom => DetailDock::Right,
+                            };
+                        }
+
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                             ui.label(
                                 egui::RichText::new(&item.entry)
-                                    .color(theme::fg_primary())
+                                    .font(fonts::section())
                                     .strong()
-                                    .size(13.0),
+                                    .color(pal.fg_primary),
                             );
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                signature_badge(ui, &item.signature);
-                                ui.label(egui::RichText::new("·").color(theme::fg_tertiary()));
-                                ui.label(egui::RichText::new(&item.category).color(theme::fg_tertiary()));
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                render_signature_badge(ui, &item.signature, &pal);
+                                ui.label(
+                                    egui::RichText::new("·")
+                                        .font(fonts::caption())
+                                        .color(pal.fg_tertiary),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&item.category)
+                                        .font(fonts::caption())
+                                        .color(pal.fg_secondary),
+                                );
                                 if let Some(size) = item.file_size {
-                                    ui.label(egui::RichText::new("·").color(theme::fg_tertiary()));
-                                    ui.label(egui::RichText::new(format_size(size)).color(theme::fg_tertiary()));
+                                    ui.label(
+                                        egui::RichText::new("·")
+                                            .font(fonts::caption())
+                                            .color(pal.fg_tertiary),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format_size(size))
+                                            .font(fonts::caption())
+                                            .color(pal.fg_tertiary),
+                                    );
                                 }
                                 if !item.enabled {
-                                    ui.label(egui::RichText::new("·").color(theme::fg_tertiary()));
-                                    ui.label(egui::RichText::new("已禁用").color(theme::fg_tertiary()));
+                                    ui.label(
+                                        egui::RichText::new("·")
+                                            .font(fonts::caption())
+                                            .color(pal.fg_tertiary),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(t!("autoruns.toolbar.status-disabled").as_ref())
+                                            .font(fonts::caption())
+                                            .color(pal.fg_tertiary),
+                                    );
                                 }
                             });
                         });
@@ -886,88 +1152,296 @@ impl AutorunsPageState {
                 });
 
                 ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
+                widgets::separator(ui, pal.border);
+                ui.add_space(8.0);
 
-                // Detail rows
-                detail_row(ui, "文件路径", item.image_path.as_deref(), true);
-                detail_row(ui, "启动命令", item.launch_string.as_deref(), true);
-                detail_row(ui, "位置", Some(&item.location), true);
-                detail_row(ui, "发布者", Some(&item.publisher), false);
-                detail_row(ui, "描述", Some(&item.description), false);
-                detail_row(ui, "时间戳", item.timestamp.as_deref(), false);
+                // 明细字段（全量 i18n + 可点击复制）
+                detail_row(ui, t!("autoruns.detail.image-path").as_ref(), item.image_path.as_deref(), true, &pal);
+                detail_row(
+                    ui,
+                    t!("autoruns.detail.launch-string").as_ref(),
+                    item.launch_string.as_deref(),
+                    true,
+                    &pal,
+                );
+                detail_row(ui, t!("autoruns.detail.location").as_ref(), Some(&item.location), true, &pal);
+                detail_row(ui, t!("autoruns.detail.publisher").as_ref(), Some(&item.publisher), false, &pal);
+                detail_row(ui, t!("autoruns.detail.description").as_ref(), Some(&item.description), false, &pal);
+                detail_row(ui, t!("autoruns.detail.timestamp").as_ref(), item.timestamp.as_deref(), true, &pal);
                 if let Some(ref v) = item.file_version {
-                    detail_row(ui, "版本", Some(v), false);
+                    detail_row(ui, t!("autoruns.detail.version").as_ref(), Some(v), false, &pal);
                 }
                 if let Some(ref s) = item.service_name {
-                    detail_row(ui, "服务名", Some(s), false);
+                    detail_row(ui, t!("autoruns.detail.service-name").as_ref(), Some(s), false, &pal);
                 }
                 if !item.file_exists {
                     ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("! 文件不存在")
-                            .color(theme::semantic_danger())
-                            .strong(),
+                    widgets::badge(
+                        ui,
+                        t!("autoruns.detail.file-not-found").as_ref(),
+                        pal.danger.fg,
+                        pal.danger.bg,
+                        pal.danger.border,
                     );
+                    ui.add_space(4.0);
+                }
+                if let Some(size) = item.file_size {
+                    let sz = format_size(size);
+                    detail_row(ui, t!("autoruns.detail.file-size").as_ref(), Some(&sz), false, &pal);
+                }
+                if !item.risk_reasons.is_empty() {
+                    ui.label(
+                        egui::RichText::new(t!("autoruns.detail.risk-reasons").as_ref())
+                            .font(fonts::caption())
+                            .color(pal.fg_tertiary),
+                    );
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for reason in &item.risk_reasons {
+                            widgets::badge(ui, reason, pal.warning.fg, pal.warning.bg, pal.warning.border);
+                        }
+                    });
+                    ui.add_space(6.0);
                 }
                 if let Some(ref h) = item.sha256 {
-                    detail_row(ui, "SHA-256", Some(h), true);
+                    detail_row(ui, "SHA-256", Some(h), true, &pal);
                 }
                 if let Some(ref h) = item.md5 {
-                    detail_row(ui, "MD5", Some(h), true);
+                    detail_row(ui, "MD5", Some(h), true, &pal);
                 }
 
-                // Actions
                 ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let entry_id = item.id;
-                    if ui
-                        .add(egui::Button::new(
-                            egui::RichText::new("删除").color(theme::semantic_danger()),
-                        ))
-                        .clicked()
+                widgets::separator(ui, pal.border);
+                ui.add_space(8.0);
+
+                // 操作按钮区（对齐 React AutorunsDetail.tsx）
+                let can_reg = item.location.contains("HKLM") || item.location.contains("HKCU");
+                let can_explorer = item.image_path.is_some() && item.file_exists;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+
+                    if widgets::flat_button(
+                        ui,
+                        Some(Icon::Trash),
+                        t!("autoruns.detail.delete").as_ref(),
+                        pal.danger.fg,
+                        pal.danger_hover(),
+                        pal.on_accent,
+                        None,
+                        true,
+                    )
+                    .clicked()
                     {
-                        self.pending_delete_id = Some(entry_id);
+                        self.pending_delete_id = Some(item.id);
                         self.delete_confirm_open = true;
                     }
-                    if (item.location.contains("HKLM") || item.location.contains("HKCU"))
-                        && ui.button("跳转注册表").clicked()
+
+                    if can_reg
+                        && widgets::flat_button(
+                            ui,
+                            None,
+                            t!("autoruns.detail.jump-registry").as_ref(),
+                            pal.bg_elev1,
+                            pal.hover,
+                            pal.fg_primary,
+                            Some(pal.border),
+                            true,
+                        )
+                        .clicked()
                     {
                         if let Err(e) = AutorunsService::open_regedit(item.location.clone()) {
                             self.last_error = Some(e.to_string());
+                        }
+                    }
+
+                    if can_explorer
+                        && widgets::flat_button(
+                            ui,
+                            None,
+                            t!("autoruns.context-menu.open-explorer").as_ref(),
+                            pal.bg_elev1,
+                            pal.hover,
+                            pal.fg_primary,
+                            Some(pal.border),
+                            true,
+                        )
+                        .clicked()
+                    {
+                        if let Some(ref path) = item.image_path {
+                            if let Err(e) = AutorunsService::open_explorer(path.clone()) {
+                                self.last_error = Some(e.to_string());
+                            }
+                        }
+                    }
+
+                    if item.image_path.is_some()
+                        && widgets::flat_button(
+                            ui,
+                            None,
+                            t!("autoruns.context-menu.calculate-hash").as_ref(),
+                            pal.bg_elev1,
+                            pal.hover,
+                            pal.fg_primary,
+                            Some(pal.border),
+                            true,
+                        )
+                        .clicked()
+                    {
+                        self.trigger_single_hash(item.id, ctx, rt);
+                    }
+
+                    if let Some(ref path) = item.image_path {
+                        if widgets::flat_button(
+                            ui,
+                            None,
+                            t!("autoruns.detail.view-process").as_ref(),
+                            pal.bg_elev1,
+                            pal.hover,
+                            pal.fg_primary,
+                            Some(pal.border),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.pending_nav_process = Some(path.clone());
                         }
                     }
                 });
             });
     }
 
-    // ── Delete Confirmation Dialog (DESIGN.md 4.10) ────────
+    // ── 统计栏（底栏）─────────────────────────────────────────
 
-    fn render_delete_confirm(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+    pub fn render_stats_bar(&self, ui: &mut egui::Ui) {
+        let pal = dtheme::palette();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+
+            let filtered = self.view.len();
+            let stats = self.stats;
+
+            stat_kv(ui, t!("autoruns.stats.current").as_ref(), &filtered.to_string(), pal.fg_primary, &pal);
+            stat_kv(ui, t!("autoruns.stats.total").as_ref(), &stats.total.to_string(), pal.fg_primary, &pal);
+            stat_kv(
+                ui,
+                t!("autoruns.stats.signed").as_ref(),
+                &format!("{}/{}", stats.signed, stats.total),
+                pal.success.fg,
+                &pal,
+            );
+            if stats.disabled > 0 {
+                stat_kv(
+                    ui,
+                    t!("autoruns.stats.disabled").as_ref(),
+                    &stats.disabled.to_string(),
+                    pal.fg_tertiary,
+                    &pal,
+                );
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.scanning {
+                    let msg = if let Some(ref p) = self.scan_progress {
+                        let phase_lbl = t!(phase_key(&p.phase));
+                        if p.total > 0 {
+                            format!("{}… {}/{}", phase_lbl, p.current, p.total)
+                        } else {
+                            format!("{}…", phase_lbl)
+                        }
+                    } else {
+                        t!("autoruns.phase.scanning").to_string()
+                    };
+                    ui.label(egui::RichText::new(msg).font(fonts::caption()).color(pal.accent));
+                } else if self.verifying_signatures {
+                    if let Some(ref p) = self.signature_progress {
+                        let msg = format!("{}: {}/{}", t!("autoruns.stats.verifying"), p.current, p.total);
+                        ui.label(egui::RichText::new(msg).font(fonts::caption()).color(pal.accent));
+                    }
+                } else if self.calculating_hash {
+                    if let Some(ref p) = self.hash_progress {
+                        let msg = format!("{}: {}/{}", t!("autoruns.stats.calculating-hash"), p.current, p.total);
+                        ui.label(egui::RichText::new(msg).font(fonts::caption()).color(pal.accent));
+                    } else {
+                        ui.label(
+                            egui::RichText::new(t!("autoruns.toolbar.calculating-hash").as_ref())
+                                .font(fonts::caption())
+                                .color(pal.accent),
+                        );
+                    }
+                } else if let Some(dur) = self.last_scan_duration {
+                    let secs = format!("{:.1}", dur.as_secs_f64());
+                    let msg = t!("autoruns.stats.duration", secs = secs.as_str());
+                    ui.label(
+                        egui::RichText::new(msg.as_ref())
+                            .font(fonts::caption())
+                            .color(pal.fg_tertiary),
+                    );
+                }
+            });
+        });
+    }
+
+    // ── 弹窗：删除确认 / 批量哈希确认 / Sigcheck 结果 ──────────
+
+    fn render_delete_confirm(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &AppContext,
+        rt: &tokio::runtime::Handle,
+        pal: &Palette,
+    ) {
         let mut open = self.delete_confirm_open;
         let mut confirmed = false;
         let mut cancelled = false;
 
-        egui::Window::new("确认删除")
+        let (entry_name, category_name) = self
+            .pending_delete_id
+            .and_then(|id| self.items.iter().find(|i| i.id == id))
+            .map(|i| (i.entry.clone(), i.category.clone()))
+            .unwrap_or_default();
+
+        egui::Window::new(t!("autoruns.delete-confirm.title").as_ref())
+            .id(egui::Id::new("autoruns_delete_confirm_dlg"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .min_width(340.0)
             .show(ui.ctx(), |ui| {
                 ui.add_space(4.0);
-                ui.label("确定要删除此条目吗？此操作不可撤销。");
-                ui.add_space(8.0);
+                let msg = t!(
+                    "autoruns.delete-confirm.message",
+                    entry = entry_name.as_str(),
+                    category = category_name.as_str()
+                );
+                ui.label(egui::RichText::new(msg.as_ref()).font(fonts::body()).color(pal.fg_primary));
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(egui::Button::new(
-                            egui::RichText::new("确认删除").color(theme::semantic_danger()),
-                        ))
-                        .clicked()
+                    if widgets::flat_button(
+                        ui,
+                        Some(Icon::Trash),
+                        t!("autoruns.delete-confirm.confirm").as_ref(),
+                        pal.danger.fg,
+                        pal.danger_hover(),
+                        pal.on_accent,
+                        None,
+                        true,
+                    )
+                    .clicked()
                     {
                         confirmed = true;
                     }
-                    if ui.button("取消").clicked() {
+                    if widgets::flat_button(
+                        ui,
+                        None,
+                        t!("common.cancel").as_ref(),
+                        pal.bg_elev1,
+                        pal.hover,
+                        pal.fg_primary,
+                        Some(pal.border),
+                        true,
+                    )
+                    .clicked()
+                    {
                         cancelled = true;
                     }
                 });
@@ -976,7 +1450,7 @@ impl AutorunsPageState {
         if confirmed {
             if let Some(entry_id) = self.pending_delete_id {
                 let ctx_clone = ctx.clone();
-                let tx = self.delete_result_tx.clone();
+                let tx = self.async_tx.clone();
                 let was_selected = self.selected_id == Some(entry_id);
                 rt.spawn(async move {
                     let result = match (AutorunsService { ctx: &ctx_clone }).delete_entry(entry_id).await {
@@ -986,12 +1460,13 @@ impl AutorunsPageState {
                             message: e.to_string(),
                         },
                     };
-                    let _ = tx.send(result);
+                    let _ = tx.send(AsyncMsg::DeleteResult { id: entry_id, result });
                 });
                 if was_selected {
                     self.selected_id = None;
-                    self.selected_item = None;
+                    self.sel_store_idx = None;
                     self.detail_visible = false;
+                    self.shell.selected = None;
                 }
             }
             open = false;
@@ -1006,273 +1481,678 @@ impl AutorunsPageState {
         }
     }
 
-    // ── Sigcheck Result Dialog ────────────────────────────
+    fn render_batch_hash_confirm(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &AppContext,
+        rt: &tokio::runtime::Handle,
+        pal: &Palette,
+    ) {
+        let mut open = self.batch_hash_confirm_open;
+        let mut confirmed = false;
+        let mut cancelled = false;
 
-    fn render_sigcheck_dialog(&mut self, ui: &mut egui::Ui) {
+        egui::Window::new(t!("autoruns.batch-hash.title").as_ref())
+            .id(egui::Id::new("autoruns_batch_hash_dlg"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .min_width(360.0)
+            .show(ui.ctx(), |ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(t!("autoruns.batch-hash.message").as_ref())
+                        .font(fonts::body())
+                        .color(pal.fg_primary),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if widgets::flat_button(
+                        ui,
+                        None,
+                        t!("common.confirm").as_ref(),
+                        pal.accent,
+                        pal.accent_hover(),
+                        pal.on_accent,
+                        None,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        confirmed = true;
+                    }
+                    if widgets::flat_button(
+                        ui,
+                        None,
+                        t!("common.cancel").as_ref(),
+                        pal.bg_elev1,
+                        pal.hover,
+                        pal.fg_primary,
+                        Some(pal.border),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if confirmed {
+            self.start_batch_hash(ctx, rt);
+            open = false;
+        }
+        if cancelled {
+            open = false;
+        }
+        self.batch_hash_confirm_open = open;
+    }
+
+    fn render_sigcheck_dialog(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let mut open = self.sigcheck_dialog_open;
         let result = self.sigcheck_result.clone();
         let mut close_clicked = false;
 
-        egui::Window::new("Sigcheck 结果")
+        egui::Window::new(t!("autoruns.sigcheck.title").as_ref())
+            .id(egui::Id::new("autoruns_sigcheck_dlg"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(600.0)
-            .default_height(400.0)
+            .default_width(620.0)
+            .default_height(420.0)
             .show(ui.ctx(), |ui| {
                 if let Some((name, text)) = &result {
-                    ui.label(egui::RichText::new(format!("文件: {}", name)).strong());
-                    ui.separator();
-                    egui::ScrollArea::vertical().show(ui, |ui| {
+                    let heading = t!("autoruns.sigcheck.file", name = name.as_str());
+                    ui.label(
+                        egui::RichText::new(heading.as_ref())
+                            .font(fonts::section())
+                            .strong()
+                            .color(pal.fg_primary),
+                    );
+                    ui.add_space(6.0);
+                    widgets::separator(ui, pal.border);
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(text)
-                                    .font(egui::FontId::monospace(11.0))
-                                    .color(theme::fg_primary()),
+                                    .font(fonts::mono_table())
+                                    .color(pal.fg_primary),
                             )
                             .selectable(true),
                         );
                     });
-                }
-                ui.add_space(8.0);
-                if ui.button("关闭").clicked() {
-                    close_clicked = true;
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if widgets::flat_button(
+                            ui,
+                            Some(Icon::Copy),
+                            t!("autoruns.sigcheck.copy").as_ref(),
+                            pal.bg_elev1,
+                            pal.hover,
+                            pal.fg_primary,
+                            Some(pal.border),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            ui.ctx().copy_text(text.clone());
+                        }
+                        if widgets::flat_button(
+                            ui,
+                            None,
+                            t!("autoruns.sigcheck.close").as_ref(),
+                            pal.bg_elev1,
+                            pal.hover,
+                            pal.fg_primary,
+                            Some(pal.border),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            close_clicked = true;
+                        }
+                    });
                 }
             });
 
         if close_clicked {
             open = false;
         }
-
         self.sigcheck_dialog_open = open;
     }
 
-    // ── Stats Bar ──────────────────────────────────────────
+    // ── 动作执行（扫描 / 哈希 / Sigcheck / 导出 / 右键）────────
 
-    pub fn render_stats_bar(&self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let filtered = self.cached_items.len();
-            let total = self.items.len();
-            let signed = self
-                .items
-                .iter()
-                .filter(|d| matches!(d.signature, SignatureStatus::Valid { .. }))
-                .count();
-            let disabled = self.items.iter().filter(|d| !d.enabled).count();
-
-            ui.label(
-                egui::RichText::new(format!("当前: {}", filtered))
-                    .color(theme::fg_secondary())
-                    .size(11.0),
-            );
-            ui.label(
-                egui::RichText::new(format!("总数: {}", total))
-                    .color(theme::fg_secondary())
-                    .size(11.0),
-            );
-            ui.label(
-                egui::RichText::new(format!("已签名: {}/{}", signed, total))
-                    .color(theme::semantic_success())
-                    .size(11.0),
-            );
-            if disabled > 0 {
-                ui.label(
-                    egui::RichText::new(format!("已禁用: {}", disabled))
-                        .color(theme::fg_tertiary())
-                        .size(11.0),
-                );
-            }
-
-            ui.add_space((ui.available_width() - 200.0).max(0.0));
-
-            // Scan progress / duration
-            if self.scanning {
-                if let Some(ref p) = self.scan_progress {
-                    let phase_label = phase_label(&p.phase);
-                    ui.label(
-                        egui::RichText::new(format!("{}… {}/{}", phase_label, p.current, p.total))
-                            .color(theme::accent())
-                            .size(11.0),
-                    );
-                } else {
-                    ui.label(egui::RichText::new("扫描中…").color(theme::accent()).size(11.0));
-                }
-            } else if let Some(count) = self.last_scan_count {
-                let mut text = format!("上次扫描: {} 项", count);
-                if let Some(dur) = self.last_scan_duration {
-                    let secs = dur.as_secs();
-                    text.push_str(&format!("  耗时: {}", format_duration(secs)));
-                }
-                ui.label(egui::RichText::new(text).color(theme::fg_tertiary()).size(11.0));
+    fn start_scan(&mut self, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        let ctx_clone = ctx.clone();
+        let tx = self.async_tx.clone();
+        self.scanning = true;
+        self.scan_progress = None;
+        self.last_error = None;
+        self.scan_start_time = Some(Instant::now());
+        rt.spawn(async move {
+            let opts = ScanOptions {
+                include_hash: false,
+                category_filter: None,
+            };
+            if let Err(e) = (AutorunsService { ctx: &ctx_clone }).scan(opts).await {
+                tracing::error!("autoruns scan failed: {}", e);
+                let _ = tx.send(AsyncMsg::ScanError(e.to_string()));
             }
         });
     }
 
-    // ── Helpers ────────────────────────────────────────────
-
-    fn collect_categories(&self) -> Vec<String> {
-        let mut set: HashSet<&String> = HashSet::new();
-        let mut out = Vec::new();
-        for item in &self.items {
-            if set.insert(&item.category) {
-                out.push(item.category.clone());
+    fn trigger_single_hash(&self, entry_id: u64, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        let ctx_clone = ctx.clone();
+        let refresh_tx = self.refresh_tx.clone();
+        let async_tx = self.async_tx.clone();
+        rt.spawn(async move {
+            if let Err(e) = (AutorunsService { ctx: &ctx_clone }).calculate_hash(entry_id).await {
+                let _ = async_tx.send(AsyncMsg::Feedback(FeedbackBanner {
+                    is_success: false,
+                    message: e.to_string(),
+                }));
+                return;
             }
-        }
-        out.sort();
-        out
+            if let Some(tx) = refresh_tx {
+                let items = AutorunsService { ctx: &ctx_clone }
+                    .get_result()
+                    .await
+                    .unwrap_or_default();
+                let _ = tx.send(items);
+            }
+        });
     }
 
-    fn toggle_sort(&mut self, col: SortColumn) {
-        if self.sort_column == col {
-            self.sort_dir = self.sort_dir.toggle();
-        } else {
-            self.sort_column = col;
-            self.sort_dir = SortDir::Asc;
-        }
-        self.cache_dirty = true;
-    }
-
-    fn get_filtered_sorted_items(&mut self) -> &[AutorunItem] {
-        if self.cache_dirty {
-            self.cached_items = self.compute_filtered_sorted();
-            self.cache_dirty = false;
-        }
-        &self.cached_items
-    }
-
-    fn compute_filtered_sorted(&self) -> Vec<AutorunItem> {
-        let q = self.search.trim().to_lowercase();
-        let mut out: Vec<AutorunItem> = self
+    fn start_batch_hash(&mut self, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        let entry_ids: Vec<u64> = self
             .items
             .iter()
-            .filter(|item| match self.status_filter {
-                StatusFilter::All => true,
-                StatusFilter::Enabled => item.enabled,
-                StatusFilter::Disabled => !item.enabled,
-            })
-            .filter(|item| match self.sig_filter {
-                SignatureFilter::All => true,
-                SignatureFilter::Valid => matches!(item.signature, SignatureStatus::Valid { .. }),
-                SignatureFilter::Invalid => matches!(item.signature, SignatureStatus::Invalid { .. }),
-                SignatureFilter::Unsigned => matches!(item.signature, SignatureStatus::Unsigned),
-            })
-            .filter(|item| self.category_filter.is_empty() || self.category_filter.contains(&item.category))
-            .filter(|item| {
-                if q.is_empty() {
-                    return true;
-                }
-                let blob = format!(
-                    "{} {} {} {} {} {}",
-                    item.entry,
-                    item.image_path.as_deref().unwrap_or(""),
-                    item.launch_string.as_deref().unwrap_or(""),
-                    item.publisher,
-                    item.location,
-                    item.category
-                )
-                .to_lowercase();
-                blob.contains(&q)
-            })
-            .cloned()
+            .filter(|d| d.image_path.is_some() && d.file_exists && d.sha256.is_none())
+            .map(|d| d.id)
             .collect();
-
-        let sc = self.sort_column;
-        let sd = self.sort_dir;
-        out.sort_by(|a, b| {
-            let ord = match sc {
-                SortColumn::Enabled => a.enabled.cmp(&b.enabled),
-                SortColumn::Category => a.category.cmp(&b.category),
-                SortColumn::Signature => sig_sort_key(&a.signature).cmp(&sig_sort_key(&b.signature)),
-                SortColumn::Entry => a.entry.cmp(&b.entry),
-                SortColumn::ImagePath => a
-                    .image_path
-                    .as_deref()
-                    .unwrap_or("")
-                    .cmp(b.image_path.as_deref().unwrap_or("")),
-                SortColumn::LaunchString => a
-                    .launch_string
-                    .as_deref()
-                    .unwrap_or("")
-                    .cmp(b.launch_string.as_deref().unwrap_or("")),
-                SortColumn::Publisher => a.publisher.cmp(&b.publisher),
-            };
-            if sd == SortDir::Desc {
-                ord.reverse()
-            } else {
-                ord
+        if entry_ids.is_empty() {
+            return;
+        }
+        self.calculating_hash = true;
+        self.hash_progress = None;
+        let ctx_clone = ctx.clone();
+        let refresh_tx = self.refresh_tx.clone();
+        let async_tx = self.async_tx.clone();
+        rt.spawn(async move {
+            match (AutorunsService { ctx: &ctx_clone }).batch_calculate_hash(entry_ids).await {
+                Ok(task_id) => {
+                    while ctx_clone.tasks.is_active(task_id) {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                    if let Some(tx) = refresh_tx {
+                        let items = AutorunsService { ctx: &ctx_clone }
+                            .get_result()
+                            .await
+                            .unwrap_or_default();
+                        let _ = tx.send(items);
+                    }
+                    let _ = async_tx.send(AsyncMsg::HashFinished);
+                }
+                Err(e) => {
+                    let _ = async_tx.send(AsyncMsg::HashFinished);
+                    let _ = async_tx.send(AsyncMsg::Feedback(FeedbackBanner {
+                        is_success: false,
+                        message: e.to_string(),
+                    }));
+                }
             }
         });
+    }
 
-        out
+    fn export_csv(&self, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        if self.items.is_empty() {
+            return;
+        }
+        let items = self.items.clone();
+        let count = items.len();
+        let dir = ctx.app_dirs.root().to_path_buf();
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("autoruns_export_{}.csv", secs));
+        let tx = self.async_tx.clone();
+        rt.spawn_blocking(move || match write_csv(&path, &items) {
+            Ok(()) => {
+                let p_str = path.display().to_string();
+                tracing::info!("exported {} autoruns to {}", count, p_str);
+                let _ = tx.send(AsyncMsg::Feedback(FeedbackBanner {
+                    is_success: true,
+                    message: t!(
+                        "autoruns.banner.export-success",
+                        count = count.to_string().as_str(),
+                        path = p_str.as_str()
+                    )
+                    .to_string(),
+                }));
+            }
+            Err(e) => {
+                tracing::error!("autoruns csv export failed: {}", e);
+                let err_s = e.to_string();
+                let _ = tx.send(AsyncMsg::Feedback(FeedbackBanner {
+                    is_success: false,
+                    message: t!("autoruns.banner.export-failed", err = err_s.as_str()).to_string(),
+                }));
+            }
+        });
+    }
+
+    fn execute_ctx_action(
+        &mut self,
+        action: MenuAction,
+        item: &AutorunItem,
+        egui_ctx: &egui::Context,
+        ctx: &AppContext,
+        rt: &tokio::runtime::Handle,
+    ) {
+        match action {
+            MenuAction::None => {}
+            MenuAction::CopyRow => {
+                let text = format!(
+                    "{} {} {}",
+                    item.entry,
+                    item.image_path.as_deref().unwrap_or(""),
+                    item.publisher
+                );
+                egui_ctx.copy_text(text);
+            }
+            MenuAction::CalcHash => {
+                self.trigger_single_hash(item.id, ctx, rt);
+            }
+            MenuAction::Sigcheck => {
+                if let Some(ref path) = item.image_path {
+                    let path = path.clone();
+                    let entry_name = item.entry.clone();
+                    let ctx_clone = ctx.clone();
+                    let tx = self.async_tx.clone();
+                    rt.spawn(async move {
+                        match (AutorunsService { ctx: &ctx_clone }).sigcheck_with_ctx(path).await {
+                            Ok(output) => {
+                                let _ = tx.send(AsyncMsg::SigcheckResult {
+                                    name: entry_name,
+                                    output,
+                                });
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                tracing::error!("sigcheck failed: {}", msg);
+                                let _ = tx.send(AsyncMsg::SigcheckResult {
+                                    name: entry_name,
+                                    output: format!("Error: {}", msg),
+                                });
+                            }
+                        }
+                    });
+                }
+            }
+            MenuAction::Delete => {
+                self.pending_delete_id = Some(item.id);
+                self.delete_confirm_open = true;
+            }
+            MenuAction::OpenExplorer => {
+                if let Some(ref path) = item.image_path {
+                    if let Err(e) = AutorunsService::open_explorer(path.clone()) {
+                        self.last_error = Some(e.to_string());
+                    }
+                }
+            }
+            MenuAction::OpenServices => {
+                if let Err(e) = AutorunsService::open_services() {
+                    self.last_error = Some(e.to_string());
+                }
+            }
+            MenuAction::OpenRegistry => {
+                if let Err(e) = AutorunsService::open_regedit(item.location.clone()) {
+                    self.last_error = Some(e.to_string());
+                }
+            }
+        }
     }
 }
 
-// ── Context action ────────────────────────────────────────
+// ── 右键菜单 ───────────────────────────────────────────────
 
-enum CtxAction {
-    Copy,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    None,
+    CopyRow,
     CalcHash,
     Sigcheck,
+    Delete,
     OpenExplorer,
     OpenServices,
     OpenRegistry,
 }
 
-// ── Cell renderers ────────────────────────────────────────
+fn build_context_menu(
+    ui: &mut egui::Ui,
+    rows: &[AutorunRow],
+    view: &[usize],
+    vidx: usize,
+    action: &Cell<MenuAction>,
+    pal: &Palette,
+) {
+    let Some(&si) = view.get(vidx) else { return };
+    let Some(row) = rows.get(si) else { return };
 
-fn cell_enabled(ui: &mut egui::Ui, item: &AutorunItem) {
-    let mut checked = item.enabled;
-    ui.add_enabled(false, egui::Checkbox::new(&mut checked, ""));
-}
+    if ui.button(t!("autoruns.context-menu.copy-row").as_ref()).clicked() {
+        action.set(MenuAction::CopyRow);
+        ui.close();
+    }
+    if ui
+        .add_enabled(
+            row.has_image_path,
+            egui::Button::new(t!("autoruns.context-menu.calculate-hash").as_ref()),
+        )
+        .clicked()
+    {
+        action.set(MenuAction::CalcHash);
+        ui.close();
+    }
+    if ui
+        .add_enabled(
+            row.has_image_path,
+            egui::Button::new(t!("autoruns.context-menu.sigcheck").as_ref()),
+        )
+        .clicked()
+    {
+        action.set(MenuAction::Sigcheck);
+        ui.close();
+    }
+    if ui
+        .add(egui::Button::new(
+            egui::RichText::new(t!("autoruns.context-menu.delete").as_ref()).color(pal.danger.fg),
+        ))
+        .clicked()
+    {
+        action.set(MenuAction::Delete);
+        ui.close();
+    }
 
-fn cell_signature(ui: &mut egui::Ui, sig: &SignatureStatus) {
-    match sig {
-        SignatureStatus::Valid { signer } => {
-            ui.horizontal(|ui| {
-                badge::badge(ui, "签", BadgeVariant::Success);
-                if !signer.is_empty() {
-                    // Use Label with truncate instead of hard-coded char limit
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(signer).color(theme::fg_secondary()).size(11.0)).truncate(),
-                    );
-                }
-            });
-        }
-        SignatureStatus::Invalid { .. } => {
-            badge::badge(ui, "无效", BadgeVariant::Danger);
-        }
-        SignatureStatus::Unsigned => {
-            badge::badge(ui, "未签", BadgeVariant::Warning);
-        }
-        SignatureStatus::NotVerified => {
-            ui.label(egui::RichText::new("—").color(theme::fg_tertiary()).size(11.0));
-        }
+    ui.separator();
+
+    if ui
+        .add_enabled(
+            row.has_image_path && row.file_exists,
+            egui::Button::new(t!("autoruns.context-menu.open-explorer").as_ref()),
+        )
+        .clicked()
+    {
+        action.set(MenuAction::OpenExplorer);
+        ui.close();
+    }
+    if row.is_service && ui.button(t!("autoruns.context-menu.open-services").as_ref()).clicked() {
+        action.set(MenuAction::OpenServices);
+        ui.close();
+    }
+    if row.can_open_registry && ui.button(t!("autoruns.context-menu.open-registry").as_ref()).clicked() {
+        action.set(MenuAction::OpenRegistry);
+        ui.close();
     }
 }
 
-fn signature_badge(ui: &mut egui::Ui, sig: &SignatureStatus) {
+// ── 表格行绘制（零分配热路径）────────────────────────────────
+
+struct SigShortLabels<'a> {
+    valid: &'a str,
+    invalid: &'a str,
+    unsigned: &'a str,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_row(
+    row: &mut egui_extras::TableRow<'_, '_>,
+    rctx: RowCtx,
+    rows: &[AutorunRow],
+    view: &[usize],
+    selected_id: Option<u64>,
+    icon_cache: &IconCache,
+    sig_lbl: &SigShortLabels<'_>,
+    pal: &Palette,
+) {
+    let item = &rows[view[rctx.index]];
+    let is_sel = selected_id == Some(item.id);
+
+    // 行底色优先级：选中 > 文件缺失(warning) > 未签/无效签名(danger) > 键盘焦点(hover)
+    let bg = if is_sel {
+        Some(pal.selected.bg)
+    } else if !item.file_exists {
+        Some(pal.warning.bg)
+    } else if matches!(item.sig_kind, SigKind::Unsigned | SigKind::Invalid) {
+        Some(pal.danger.bg)
+    } else if rctx.focused {
+        Some(pal.hover)
+    } else {
+        None
+    };
+
+    let primary_fg = if item.enabled { pal.fg_primary } else { pal.fg_tertiary };
+    let secondary_fg = if item.enabled { pal.fg_secondary } else { pal.fg_tertiary };
+
+    // 1. enabled（lucide Check / X，禁裸 Unicode 符号防 tofu）
+    row.col(|ui| {
+        if let Some(c) = bg {
+            table::paint_row_bg(ui, c);
+        }
+        table::cell_pad(ui);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+        let (ic, col) = if item.enabled {
+            (Icon::Check, pal.success.fg)
+        } else {
+            (Icon::X, pal.fg_tertiary)
+        };
+        icon::draw(ui, ic, rect.center(), 13.0, col);
+    });
+
+    // 2. category
+    row.col(|ui| {
+        if let Some(c) = bg {
+            table::paint_row_bg(ui, c);
+        }
+        table::cell_pad(ui);
+        table::cell_label(ui, &item.d_category, secondary_fg);
+    });
+
+    // 3. signature（语义角色软色徽章 + 签名方截断）
+    {
+        let (_, resp) = row.col(|ui| {
+            if let Some(c) = bg {
+                table::paint_row_bg(ui, c);
+            }
+            table::cell_pad(ui);
+            match item.sig_kind {
+                SigKind::Valid => {
+                    let r: RoleColors = pal.success;
+                    widgets::badge(ui, sig_lbl.valid, r.fg, r.bg, r.border);
+                    if !item.d_signer.is_empty() {
+                        ui.add_space(4.0);
+                        table::cell_label(ui, &item.d_signer, secondary_fg);
+                    }
+                }
+                SigKind::Invalid => {
+                    let r: RoleColors = pal.danger;
+                    widgets::badge(ui, sig_lbl.invalid, r.fg, r.bg, r.border);
+                }
+                SigKind::Unsigned => {
+                    let r: RoleColors = pal.warning;
+                    widgets::badge(ui, sig_lbl.unsigned, r.fg, r.bg, r.border);
+                }
+                SigKind::NotVerified => {
+                    table::cell_label(ui, "-", pal.fg_tertiary);
+                }
+            }
+        });
+        table::row_hover(resp, &item.d_signer);
+    }
+
+    // 4. entry（16px 图标 + 条目名）
+    {
+        let (_, resp) = row.col(|ui| {
+            if let Some(c) = bg {
+                table::paint_row_bg(ui, c);
+            }
+            table::cell_pad(ui);
+            let img_opt = if item.has_image_path {
+                Some(item.d_image_path.as_str())
+            } else {
+                None
+            };
+            icon_cache.icon_or_placeholder(ui, img_opt, 15.0);
+            ui.add_space(5.0);
+            table::cell_label(ui, &item.d_entry, primary_fg);
+        });
+        table::row_hover(resp, &item.d_entry);
+    }
+
+    // 5. image_path（等宽 + 悬停全文）
+    {
+        let (_, resp) = row.col(|ui| {
+            if let Some(c) = bg {
+                table::paint_row_bg(ui, c);
+            }
+            table::cell_pad(ui);
+            table::cell_mono_label(ui, &item.d_image_path, secondary_fg);
+        });
+        table::row_hover(resp, &item.d_image_path);
+    }
+
+    // 6. launch_string（等宽 + 悬停全文）
+    {
+        let (_, resp) = row.col(|ui| {
+            if let Some(c) = bg {
+                table::paint_row_bg(ui, c);
+            }
+            table::cell_pad(ui);
+            table::cell_mono_label(ui, &item.d_launch_string, pal.fg_tertiary);
+        });
+        table::row_hover(resp, &item.d_launch_string);
+    }
+
+    // 7. publisher
+    {
+        let (_, resp) = row.col(|ui| {
+            if let Some(c) = bg {
+                table::paint_row_bg(ui, c);
+            }
+            table::cell_pad(ui);
+            table::cell_label(ui, &item.d_publisher, secondary_fg);
+        });
+        table::row_hover(resp, &item.d_publisher);
+    }
+}
+
+// ── UI 辅助函数 ────────────────────────────────────────────
+
+fn render_empty_state(ui: &mut egui::Ui, pal: &Palette, ic: Icon, title: &str, hint: &str) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(48.0);
+        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(44.0), egui::Sense::hover());
+        icon::draw(ui, ic, rect.center(), 36.0, pal.fg_tertiary.gamma_multiply(0.6));
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(title)
+                .font(fonts::section())
+                .strong()
+                .color(pal.fg_secondary),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(hint)
+                .font(fonts::body())
+                .color(pal.fg_tertiary),
+        );
+    });
+}
+
+fn render_signature_badge(ui: &mut egui::Ui, sig: &SignatureStatus, pal: &Palette) {
     match sig {
         SignatureStatus::Valid { signer } => {
-            badge::badge(ui, "已签名", BadgeVariant::Success);
+            widgets::badge(
+                ui,
+                t!("autoruns.sig.valid").as_ref(),
+                pal.success.fg,
+                pal.success.bg,
+                pal.success.border,
+            );
             if !signer.is_empty() {
-                // Show full signer text with wrap, no truncation
                 ui.label(
                     egui::RichText::new(format!("({})", signer))
-                        .color(theme::fg_tertiary())
-                        .size(10.0),
+                        .font(fonts::caption())
+                        .color(pal.fg_tertiary),
                 );
             }
         }
-        SignatureStatus::Invalid { .. } => badge::badge(ui, "签名无效", BadgeVariant::Danger),
-        SignatureStatus::Unsigned => badge::badge(ui, "未签名", BadgeVariant::Warning),
-        SignatureStatus::NotVerified => badge::badge(ui, "未验证", BadgeVariant::Default),
+        SignatureStatus::Invalid { .. } => {
+            widgets::badge(
+                ui,
+                t!("autoruns.sig.invalid").as_ref(),
+                pal.danger.fg,
+                pal.danger.bg,
+                pal.danger.border,
+            );
+        }
+        SignatureStatus::Unsigned => {
+            widgets::badge(
+                ui,
+                t!("autoruns.sig.unsigned").as_ref(),
+                pal.warning.fg,
+                pal.warning.bg,
+                pal.warning.border,
+            );
+        }
+        SignatureStatus::NotVerified => {
+            widgets::badge(
+                ui,
+                t!("autoruns.sig.not-verified").as_ref(),
+                pal.neutral.fg,
+                pal.neutral.bg,
+                pal.neutral.border,
+            );
+        }
     }
 }
 
-fn paint_row_bg(ui: &mut egui::Ui, color: egui::Color32, alpha: f32) {
-    let bg = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (255.0 * alpha) as u8);
-    let rect = ui.max_rect();
-    ui.painter().rect_filled(rect, 0.0, bg);
+fn detail_row(ui: &mut egui::Ui, label: &str, value: Option<&str>, mono: bool, pal: &Palette) {
+    let Some(val) = value else { return };
+    if val.is_empty() {
+        return;
+    }
+    ui.label(egui::RichText::new(label).font(fonts::caption()).color(pal.fg_tertiary));
+    let font = if mono { fonts::mono_table() } else { fonts::table() };
+    let resp = ui.add(
+        egui::Label::new(egui::RichText::new(val).font(font).color(pal.fg_primary))
+            .wrap()
+            .sense(egui::Sense::click()),
+    );
+    if resp.clicked() {
+        ui.ctx().copy_text(val.to_string());
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.add_space(6.0);
+}
+
+fn stat_kv(ui: &mut egui::Ui, label: &str, value: &str, val_color: egui::Color32, pal: &Palette) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(
+            egui::RichText::new(format!("{}:", label))
+                .font(fonts::caption())
+                .color(pal.fg_secondary),
+        );
+        ui.label(
+            egui::RichText::new(value)
+                .font(fonts::caption())
+                .strong()
+                .color(val_color),
+        );
+    });
 }
 
 fn format_size(bytes: u64) -> String {
@@ -1285,61 +2165,56 @@ fn format_size(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
-fn format_duration(secs: u64) -> String {
-    if secs >= 60 {
-        format!("{}m{}s", secs / 60, secs % 60)
-    } else {
-        format!("{}s", secs)
-    }
-}
-
-fn phase_label(phase: &ScanPhase) -> &'static str {
+fn phase_key(phase: &ScanPhase) -> &'static str {
     match phase {
-        ScanPhase::RunningAutorunsc => "运行 autorunsc",
-        ScanPhase::ParsingCsv => "解析 CSV",
-        ScanPhase::CheckingFiles => "检查文件",
-        ScanPhase::EvaluatingRisk => "评估风险",
-        ScanPhase::VerifyingSignatures => "验证签名",
-        ScanPhase::Complete => "完成",
+        ScanPhase::RunningAutorunsc => "autoruns.phase.running-autorunsc",
+        ScanPhase::ParsingCsv => "autoruns.phase.parsing-csv",
+        ScanPhase::CheckingFiles => "autoruns.phase.checking-files",
+        ScanPhase::EvaluatingRisk => "autoruns.phase.evaluating-risk",
+        ScanPhase::VerifyingSignatures => "autoruns.phase.verifying-signatures",
+        ScanPhase::Complete => "autoruns.phase.complete",
     }
 }
 
-fn sig_sort_key(sig: &SignatureStatus) -> u8 {
-    match sig {
-        SignatureStatus::Valid { .. } => 0,
-        SignatureStatus::NotVerified => 1,
-        SignatureStatus::Unsigned => 2,
-        SignatureStatus::Invalid { .. } => 3,
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
     }
 }
 
-fn status_filter_label(f: StatusFilter) -> &'static str {
-    match f {
-        StatusFilter::All => "全部",
-        StatusFilter::Enabled => "已启用",
-        StatusFilter::Disabled => "已禁用",
+fn write_csv(path: &Path, items: &[AutorunItem]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path)?;
+    // UTF-8 BOM 方便 Excel 直接打开中文不乱码
+    f.write_all(&[0xEF, 0xBB, 0xBF])?;
+    writeln!(
+        f,
+        "category,entry,enabled,location,image_path,launch_string,publisher,risk,signature,md5,sha256"
+    )?;
+    for d in items {
+        let sig_kind = match d.signature {
+            SignatureStatus::Valid { .. } => "valid",
+            SignatureStatus::Invalid { .. } => "invalid",
+            SignatureStatus::Unsigned => "unsigned",
+            SignatureStatus::NotVerified => "not_verified",
+        };
+        writeln!(
+            f,
+            "{},{},{},{},{},{},{},{:?},{},{},{}",
+            csv_escape(&d.category),
+            csv_escape(&d.entry),
+            d.enabled,
+            csv_escape(&d.location),
+            csv_escape(d.image_path.as_deref().unwrap_or("")),
+            csv_escape(d.launch_string.as_deref().unwrap_or("")),
+            csv_escape(&d.publisher),
+            d.risk,
+            sig_kind,
+            csv_escape(d.md5.as_deref().unwrap_or("")),
+            csv_escape(d.sha256.as_deref().unwrap_or("")),
+        )?;
     }
-}
-
-fn sig_filter_label(f: SignatureFilter) -> &'static str {
-    match f {
-        SignatureFilter::All => "全部签名",
-        SignatureFilter::Valid => "已签名",
-        SignatureFilter::Invalid => "无效签名",
-        SignatureFilter::Unsigned => "未签名",
-    }
-}
-
-fn ui_copy_to_clipboard(_rt: &tokio::runtime::Handle, text: String) {
-    // 使用 arboard 直接操作剪贴板，避免通过 shell 命令导致的注入风险
-    #[cfg(windows)]
-    {
-        if let Ok(mut clipboard) = arboard::Clipboard::new() {
-            let _ = clipboard.set_text(text);
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        tracing::info!("clipboard copy (non-windows): {}", text);
-    }
+    Ok(())
 }

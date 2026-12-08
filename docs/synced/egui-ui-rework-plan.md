@@ -134,7 +134,7 @@
 |---|---|---|---|
 | 1 | network | 1292 | P5 完成 ✅ |
 | 2 | sysmon | 1367 | P6-2 完成 ✅（TableShell + EventRow 零分配 store + Sysmon 状态横幅 + 右/底详情停靠 + 22 类事件 role 对齐 + 全量 i18n + `tests/p6_sysmon_table.rs` kittest 全绿） |
-| 3 | autoruns | 1345 | 分类树 |
+| 3 | autoruns | 1345 | P6-3 完成 ✅（TableShell + AutorunRow 零分配 store + 分类多选/状态/签名筛选 + 右/底详情停靠 + 批量哈希/Sigcheck/CSV + 进度回传 + 全量 i18n + `tests/p6_autoruns_table.rs` kittest 全绿；同时根治非管理员/非便携模式扫描卡住问题） |
 | 4 | process | 1365 | 进程树 |
 | 5 | database | 1180 | 修 W11（raw_json 重复解析） |
 | 6 | monitor | 708 | 告警 |
@@ -150,7 +150,7 @@
 - [ ] 表格列宽/列序 localStorage 等价持久化（exe 目录 JSON）
 - [ ] CSV 导出路径统一（rfd 系统对话框，对齐 `ui/src/lib/csv.ts` 行为）
 - [ ] UAC 自提升：manifest 改 asInvoker + 启动检测非提权则 ShellExecuteW runas 重启提权；用户拒绝 UAC 则普通模式继续运行（P1 实测发现的既定期望行为）
-- [ ] autoruns 采集"扫描中"卡住排查（P1 VM 实测发现；先在提权环境复测排除权限因素）
+- [x] autoruns 采集"扫描中"卡住排查（根因：`find_autorunsc`/`find_sigcheck` 未查 `AppDirs::tools_dir()` 致安装态 `%APPDATA%\IRtool\tools\` 命中失败 + `AppContext` 仅启动探测一次 + `autoruns.rs` 吞掉同步 `Err` 未重置 `scanning`；已修复为 `AppDirs::tools_dir()` 优先 + 惰性重探 + 失败事件回传；实测非管理员 `autorunsc64.exe` 正常返回 1,794 条）
 - [ ] deferred 审查遗留清零（docs/archived/ 两轮审查剩余项）
 
 ### P8 切换默认前端与退役

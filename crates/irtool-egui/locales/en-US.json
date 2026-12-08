@@ -106,7 +106,8 @@
     "cancel": "Cancel",
     "confirm": "Confirm",
     "add": "Add",
-    "clear": "Clear"
+    "clear": "Clear",
+    "close": "Close"
   },
   "database-search": {
     "export-csv": "Export CSV"
@@ -209,6 +210,9 @@
       "cancel": "Cancel",
       "all-categories": "All Categories",
       "category-label": "Category",
+      "select-all": "Select All",
+      "deselect-all": "Deselect All",
+      "clear": "Clear",
       "status-all": "All Status",
       "status-enabled": "Enabled",
       "status-disabled": "Disabled",
@@ -223,13 +227,58 @@
       "detail-bottom": "Detail at Bottom",
       "detail-right": "Detail at Right"
     },
+    "table": {
+      "enabled": "Enabled",
+      "category": "Category",
+      "signature": "Signature",
+      "entry": "Entry",
+      "image-path": "Image Path",
+      "launch-string": "Launch String",
+      "publisher": "Publisher",
+      "empty-title": "No persistence entries scanned yet",
+      "empty-hint": "Click Scan to run autorunsc and inspect startup & persistence items (non-admin supported)",
+      "no-match-title": "No matching persistence entries",
+      "no-match-hint": "Try adjusting category, status, signature filters or clearing the search query"
+    },
+    "sig": {
+      "valid-short": "Signed",
+      "invalid-short": "Invalid",
+      "unsigned-short": "Unsigned",
+      "valid": "Signed",
+      "invalid": "Invalid",
+      "unsigned": "Unsigned",
+      "not-verified": "Not Verified"
+    },
+    "phase": {
+      "running-autorunsc": "Running autorunsc",
+      "parsing-csv": "Parsing CSV",
+      "checking-files": "Checking files",
+      "evaluating-risk": "Evaluating risk",
+      "verifying-signatures": "Verifying signatures",
+      "complete": "Complete",
+      "scanning": "Scanning…"
+    },
     "stats": {
       "current": "Current",
       "total": "Total",
       "signed": "Signed",
       "disabled": "Disabled",
       "verifying": "Verifying signatures",
-      "calculating-hash": "Calculating Hash"
+      "calculating-hash": "Calculating Hash",
+      "duration": "Took %{secs}s"
+    },
+    "banner": {
+      "delete-success": "Deleted: %{msg}",
+      "delete-failed": "Delete failed: %{msg}",
+      "export-success": "Exported %{count} rows to %{path}",
+      "export-failed": "Export failed: %{err}",
+      "hash-done": "Batch hash calculation finished"
+    },
+    "sigcheck": {
+      "title": "Sigcheck Result",
+      "file": "File: %{name}",
+      "copy": "Copy Output",
+      "close": "Close"
     },
     "detail": {
       "select-row": "Select an entry to view details",
@@ -252,7 +301,7 @@
     },
     "delete-confirm": {
       "title": "Confirm Delete",
-      "message": "Delete {{entry}} ({{category}})? This action cannot be undone and may affect system stability.",
+      "message": "Delete %{entry} (%{category})? This action cannot be undone and may affect system stability.",
       "confirm": "Delete"
     },
     "context-menu": {

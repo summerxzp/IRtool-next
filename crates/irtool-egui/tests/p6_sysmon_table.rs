@@ -309,7 +309,7 @@ fn p6_sysmon_table_interactions() {
     // ── 5. 事件类型多选下拉过滤 ───────────────────────────────
     harness.root().get_by_label("事件类型").click();
     harness.run_steps(3);
-    harness.root().get_by_label("远程线程创建").click();
+    harness.root().get_all_by_label("远程线程创建").last().unwrap().click();
     harness.run_steps(4);
     assert!(harness.root().query_by_label("loader.exe -> lsass.exe").is_some());
     assert!(harness.root().query_by_label("c2.evil-domain.test").is_none());

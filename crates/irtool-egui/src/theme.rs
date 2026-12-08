@@ -101,7 +101,8 @@ pub fn bg_secondary() -> Color32 {
     rt::palette().bg_elev2
 }
 
-/// hover/抬升表面（旧 BG_ELEVATED → demo 扩展 hover 令牌）。
+/// hover/抬升表面（旧 BG_ELEVATED → demo 扩展 hover 令牌；映射表完备性保留）。
+#[allow(dead_code)]
 pub fn bg_elevated() -> Color32 {
     rt::palette().hover
 }

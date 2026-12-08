@@ -24,6 +24,7 @@ pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, border: Co
         galley,
         fg,
     );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
     resp
 }
 
@@ -289,7 +290,10 @@ fn show_menu<S: AsRef<str>>(
                                 pal.accent,
                             );
                         }
-                        if rresp.clicked() {
+                        rresp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, item.as_ref())
+                        });
+                        if rresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             selected = Some(i);
                         }
                     }

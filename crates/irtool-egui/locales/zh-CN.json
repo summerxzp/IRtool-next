@@ -106,7 +106,8 @@
     "cancel": "取消",
     "confirm": "确认",
     "add": "添加",
-    "clear": "清空"
+    "clear": "清空",
+    "close": "关闭"
   },
   "database-search": {
     "export-csv": "导出 CSV"
@@ -209,6 +210,9 @@
       "cancel": "取消",
       "all-categories": "全部分类",
       "category-label": "分类",
+      "select-all": "全选",
+      "deselect-all": "取消全选",
+      "clear": "清空",
       "status-all": "全部状态",
       "status-enabled": "已启用",
       "status-disabled": "已禁用",
@@ -223,13 +227,58 @@
       "detail-bottom": "详情在下方",
       "detail-right": "详情在右侧"
     },
+    "table": {
+      "enabled": "启用",
+      "category": "类别",
+      "signature": "签名",
+      "entry": "条目",
+      "image-path": "文件路径",
+      "launch-string": "启动命令",
+      "publisher": "发布者",
+      "empty-title": "尚未扫描持久化项",
+      "empty-hint": "点击左上角「扫描」运行 autorunsc 检测系统自启动与持久化配置（支持非管理员启动）",
+      "no-match-title": "没有匹配的持久化条目",
+      "no-match-hint": "尝试调整分类、状态、签名筛选或清空搜索关键词"
+    },
+    "sig": {
+      "valid-short": "签",
+      "invalid-short": "无效",
+      "unsigned-short": "未签",
+      "valid": "已签名",
+      "invalid": "签名无效",
+      "unsigned": "未签名",
+      "not-verified": "未验证"
+    },
+    "phase": {
+      "running-autorunsc": "运行 autorunsc",
+      "parsing-csv": "解析 CSV",
+      "checking-files": "检查文件",
+      "evaluating-risk": "评估风险",
+      "verifying-signatures": "验证签名",
+      "complete": "完成",
+      "scanning": "扫描中…"
+    },
     "stats": {
       "current": "当前",
       "total": "总计",
       "signed": "已签名",
       "disabled": "已禁用",
       "verifying": "签名验证中",
-      "calculating-hash": "计算Hash中"
+      "calculating-hash": "计算Hash中",
+      "duration": "耗时 %{secs}s"
+    },
+    "banner": {
+      "delete-success": "删除成功：%{msg}",
+      "delete-failed": "删除失败：%{msg}",
+      "export-success": "已导出 %{count} 条记录至 %{path}",
+      "export-failed": "导出失败：%{err}",
+      "hash-done": "批量哈希计算完成"
+    },
+    "sigcheck": {
+      "title": "Sigcheck 验证结果",
+      "file": "文件：%{name}",
+      "copy": "复制输出",
+      "close": "关闭"
     },
     "detail": {
       "select-row": "请选择一条持久化项查看详情",
@@ -252,7 +301,7 @@
     },
     "delete-confirm": {
       "title": "确认删除持久化项",
-      "message": "将删除 {{entry}}（{{category}}）。此操作不可撤销，可能影响系统正常运行。",
+      "message": "将删除 %{entry}（%{category}）。此操作不可撤销，可能影响系统正常运行。",
       "confirm": "删除"
     },
     "context-menu": {

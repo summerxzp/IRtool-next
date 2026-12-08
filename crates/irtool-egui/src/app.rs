@@ -134,6 +134,7 @@ impl IrtoolApp {
 
         let mut autoruns = AutorunsPageState::default();
         autoruns.refresh_tx = Some(autoruns_refresh_tx.clone());
+        autoruns.load_table_state(&ctx.app_dirs.config_dir());
 
         let mut sysmon = SysmonPageState::default();
         sysmon.refresh_tx = Some(sysmon_refresh_tx);
@@ -274,11 +275,11 @@ impl IrtoolApp {
             AppEvent::AutorunsProgress(p) => {
                 self.autoruns.handle_scan_progress(p);
             }
-            AppEvent::AutorunsSignatureProgress(_) => {
-                // Signature progress not shown in toolbar; could be added later
+            AppEvent::AutorunsSignatureProgress(p) => {
+                self.autoruns.handle_signature_progress(p);
             }
-            AppEvent::AutorunsHashProgress(_) => {
-                // Hash progress not shown in toolbar; could be added later
+            AppEvent::AutorunsHashProgress(p) => {
+                self.autoruns.handle_hash_progress(p);
             }
             AppEvent::AutorunsScanComplete { count } => {
                 self.autoruns.handle_scan_complete(count);
@@ -802,12 +803,7 @@ impl IrtoolApp {
 
         // 1b. Drain autoruns data refresh results
         while let Ok(items) = self.autoruns_refresh_rx.try_recv() {
-            self.autoruns.items = items;
-            // Keep selected_item in sync with refreshed data (e.g. after hash calculation)
-            if let Some(id) = self.autoruns.selected_id {
-                self.autoruns.selected_item = self.autoruns.items.iter().find(|i| i.id == id).cloned();
-            }
-            self.autoruns.mark_cache_dirty();
+            self.autoruns.replace_items(items);
         }
 
         // 1c. Drain sysmon async refresh results
@@ -972,13 +968,33 @@ impl IrtoolApp {
             && self.autoruns.detail_visible
             && self.autoruns.selected_id.is_some()
         {
-            egui::Panel::bottom("autoruns_detail_panel")
-                .default_size(theme::DETAIL_PANEL_HEIGHT)
-                .resizable(true)
-                .frame(theme::panel_frame(egui::Margin::symmetric(8, 4)))
-                .show(ui, |ui| {
-                    self.autoruns.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                });
+            let frame = theme::panel_frame(egui::Margin::symmetric(8, 4));
+            match self.autoruns.detail_dock {
+                DetailDock::Right => {
+                    egui::Panel::right("autoruns_detail_panel_right")
+                        .default_size(420.0)
+                        .size_range(320.0..=680.0)
+                        .resizable(true)
+                        .frame(frame)
+                        .show(ui, |ui| {
+                            self.autoruns.render_detail_panel(ui, &self.ctx, self.rt.handle());
+                        });
+                }
+                DetailDock::Bottom => {
+                    egui::Panel::bottom("autoruns_detail_panel_bottom")
+                        .default_size(280.0)
+                        .size_range(160.0..=520.0)
+                        .resizable(true)
+                        .frame(frame)
+                        .show(ui, |ui| {
+                            self.autoruns.render_detail_panel(ui, &self.ctx, self.rt.handle());
+                        });
+                }
+            }
+            if let Some(path) = self.autoruns.take_nav_process_path() {
+                self.process.search = path;
+                self.current_page = Page::Process;
+            }
         } else if self.current_page == Page::Sysmon && self.sysmon.detail_visible {
             let frame = theme::panel_frame(egui::Margin::symmetric(8, 4));
             match self.sysmon.detail_dock {
@@ -1103,6 +1119,7 @@ impl IrtoolApp {
         let config_dir = self.ctx.app_dirs.config_dir();
         self.network.save_table_state(&config_dir);
         self.sysmon.save_table_state(&config_dir);
+        self.autoruns.save_table_state(&config_dir);
         // 重置后台模式，防止下次启动时状态不一致
         let ctx = self.ctx.clone();
         self.rt.block_on(async move {
