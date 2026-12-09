@@ -396,7 +396,7 @@
     },
     "kill-confirm": {
       "title": "确认终止进程",
-      "message": "将终止 PID {{pid}} ({{name}})。此操作不可撤销。",
+      "message": "将终止 PID %{pid} (%{name})。此操作不可撤销。",
       "confirm": "终止",
       "cancel": "取消"
     },
@@ -694,12 +694,12 @@
     },
     "start-failed": "启动失败",
     "stop-failed": "停止失败",
-    "history-loaded": "已加载 {{count}} 条历史事件",
+    "history-loaded": "已加载 %{count} 条历史事件",
     "no-history": "未找到历史事件",
     "load-history-failed": "加载历史失败",
     "load-history-dialog": {
       "title": "加载历史事件",
-      "description": "事件日志中共有 {{count}} 条记录",
+      "description": "事件日志中共有 %{count} 条记录",
       "description-unknown": "正在获取事件记录总数",
       "counting": "正在统计记录数...",
       "limit": "加载数量",

@@ -17,7 +17,7 @@ use irtool_service::dto::network::NetworkSnapshotPayload;
 use irtool_egui::design::icon::{self, Icon};
 use irtool_egui::design::tokens::metrics;
 use irtool_egui::design::{fonts, theme as dtheme, widgets};
-use irtool_egui::pages::network::NetworkPageState;
+use irtool_egui::pages::network::{DetailDock, NetworkPageState};
 
 fn sample_live_snapshot() -> NetworkSnapshotPayload {
     let rows = vec![
@@ -152,6 +152,45 @@ fn render_mock_shell(ui: &mut egui::Ui, f: &mut ShellFixture) {
                 );
             });
         });
+
+    // 3b. 详情面板（与 app.rs 一致，支持右侧 / 底栏自适应停靠）
+    if f.network.detail_visible {
+        let frame = egui::Frame::new()
+            .fill(pal.bg_elev1)
+            .inner_margin(egui::Margin::ZERO)
+            .outer_margin(egui::Margin::ZERO)
+            .stroke(egui::Stroke::NONE);
+        match f.network.detail_dock {
+            DetailDock::Right => {
+                egui::Panel::right("v2_detail_right")
+                    .default_size(368.0)
+                    .size_range(300.0..=580.0)
+                    .resizable(true)
+                    .frame(frame)
+                    .show_separator_line(true)
+                    .show(ui, |ui| {
+                        let top_r = ui.max_rect();
+                        ui.painter().hline(
+                            top_r.x_range(),
+                            top_r.top() + 0.5,
+                            egui::Stroke::new(1.0, pal.border),
+                        );
+                        f.network.render_detail_panel(ui, &f.ctx, f.rt.handle());
+                    });
+            }
+            DetailDock::Bottom => {
+                egui::Panel::bottom("v2_detail_bottom")
+                    .default_size(240.0)
+                    .size_range(190.0..=440.0)
+                    .resizable(true)
+                    .frame(frame)
+                    .show_separator_line(true)
+                    .show(ui, |ui| {
+                        f.network.render_detail_panel(ui, &f.ctx, f.rt.handle());
+                    });
+            }
+        }
+    }
 
     // 4. 方案 B Fluent 左上圆角工作区页片
     egui::CentralPanel::default()
@@ -327,12 +366,41 @@ fn p8_design_v2_shell_light_dark_and_modal() {
             fixture,
         );
 
-    // Light mode baseline + click a row to show 3px left selection bar + no vertical column dividers
+    // Light mode baseline + click a row to show 3px left selection bar + Right Detail Panel
     dtheme::init(dtheme::ThemeMode::Light);
     dtheme::apply(&harness.ctx);
     harness.run_steps(3);
     harness.root().get_by_label("FlClashCore.exe").click();
-    harness.run_steps(2);
+    harness.run_steps(3);
+    save_shot(&mut harness, "07_detail_right.png");
+
+    // Verify kill-confirm modal interpolates real PID & process name (no {{pid}}/{{name}})
+    harness
+        .root()
+        .get_all_by_label("终止进程")
+        .min_by_key(|n| n.rect().top().to_bits())
+        .unwrap()
+        .click();
+    harness.run_steps(3);
+    assert!(
+        harness
+            .root()
+            .query_by_label("将终止 PID 27852 (FlClashCore.exe)。此操作不可撤销。")
+            .is_some(),
+        "终止确认弹窗必须正确渲染实际 PID 与进程名"
+    );
+    save_shot(&mut harness, "09_kill_confirm_interpolated.png");
+    harness.root().get_by_label("取消").click();
+    harness.run_steps(3);
+
+    // Switch detail panel to Bottom dock and verify responsive 2-column layout
+    harness.root().get_by_label("切换到底部停靠").click();
+    harness.run_steps(3);
+    save_shot(&mut harness, "08_detail_bottom.png");
+
+    // Close detail panel before capturing full-width clean table & dropdown shots
+    harness.state_mut().network.detail_visible = false;
+    harness.run_steps(3);
     save_shot(&mut harness, "01_network_light.png");
 
     // Capture snug single-select dropdown ("全部协议")

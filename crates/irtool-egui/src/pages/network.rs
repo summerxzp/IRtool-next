@@ -1009,7 +1009,7 @@ impl NetworkPageState {
         }
     }
 
-    // ── 详情面板（app.rs 在 detail_visible 时调用）─────────────
+    // ── 详情面板（app.rs 在 detail_visible 时调用；自适应右侧/底部双停靠）─────
 
     pub fn render_detail_panel(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
         let pal = dtheme::palette();
@@ -1018,140 +1018,108 @@ impl NetworkPageState {
             self.selected = None;
             return;
         };
-        // 克隆一条供渲染（面板内容少，且避免跨闭包借用冲突）
         let conn = self.store[row_idx as usize].clone();
+        let is_bottom = self.detail_dock == DetailDock::Bottom;
+        let mut toggle_dock = false;
+        let mut close_clicked = false;
+        let mut do_kill = false;
+        let mut do_refresh_cmd = false;
 
-        // 固定 header：PID + 徽章 + 关闭（不随内容滚动，关闭始终可见）
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("PID {}", conn.pid))
-                        .font(crate::design::fonts::body())
-                        .strong()
-                        .color(pal.fg_primary),
-                );
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    if !conn.is_current {
-                        soft_badge(ui, t!("network.stats.history").as_ref(), pal.warning);
-                        ui.label(egui::RichText::new("·").color(pal.fg_tertiary));
-                    }
-                    ui.label(
-                        egui::RichText::new(conn.state.as_str())
-                            .font(crate::design::fonts::caption())
-                            .color(pal.fg_tertiary),
-                    );
-                    ui.label(egui::RichText::new("·").color(pal.fg_tertiary));
-                    soft_badge(ui, &conn.d_proto, pal.info);
-                });
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
-                // 停靠切换（右 ↔ 底）
-                let (drect, dresp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
-                let dp = ui.painter();
-                if dresp.hovered() {
-                    dp.rect_filled(drect, 4.0, pal.hover);
-                }
-                let dock_icon = match self.detail_dock {
-                    DetailDock::Right => crate::design::icon::Icon::PanelLeft,
-                    DetailDock::Bottom => crate::design::icon::Icon::PanelLeftOpen,
-                };
-                crate::design::icon::draw(
-                    ui,
-                    dock_icon,
-                    drect.center(),
-                    12.0,
-                    if dresp.hovered() { pal.fg_primary } else { pal.fg_secondary },
-                );
-                if dresp.clicked() {
-                    self.detail_dock = match self.detail_dock {
-                        DetailDock::Right => DetailDock::Bottom,
-                        DetailDock::Bottom => DetailDock::Right,
-                    };
-                }
-                let (xrect, xresp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
-                let p = ui.painter();
-                if xresp.hovered() {
-                    p.rect_filled(xrect, 4.0, pal.hover);
-                }
-                crate::design::icon::draw(
-                    ui,
-                    crate::design::icon::Icon::X,
-                    xrect.center(),
-                    12.0,
-                    if xresp.hovered() { pal.fg_primary } else { pal.fg_secondary },
-                );
-                if xresp.clicked() {
-                    self.close_detail();
-                }
-            });
-        });
-        ui.add_space(4.0);
-        ui.separator();
+        ui.spacing_mut().item_spacing.y = 0.0;
 
-        egui::ScrollArea::vertical()
-            .id_salt("network_detail_scroll")
+        // 1. 固定 Header（bg_subtle 轻表面 + 底部 1px 齐边线；右侧两行防溢出，底栏单行省高度）
+        let hdr_resp = egui::Frame::new()
+            .fill(pal.bg_subtle)
+            .inner_margin(egui::Margin::symmetric(14, if is_bottom { 8 } else { 10 }))
             .show(ui, |ui| {
-                ui.add_space(4.0);
-
-
-
-                // 明细行（点击复制）
-                let hint = t!("network.detail.click-to-copy");
-                detail_row(ui, t!("network.detail.process").as_ref(), Some(&conn.d_process), false, &hint);
-                detail_row(ui, t!("network.columns.state").as_ref(), Some(conn.state.as_str()), false, &hint);
-                detail_row(ui, t!("network.columns.proto").as_ref(), Some(&conn.d_proto), false, &hint);
-                detail_row(ui, t!("network.columns.local").as_ref(), Some(&conn.d_local), true, &hint);
-                detail_row(ui, t!("network.columns.remote").as_ref(), Some(&conn.d_remote), true, &hint);
-                detail_row(ui, t!("network.detail.first-seen").as_ref(), Some(&conn.d_first_seen), true, &hint);
-                detail_row(ui, t!("network.detail.last-seen").as_ref(), Some(&conn.d_last_seen), true, &hint);
-                detail_row(ui, t!("network.columns.path").as_ref(), conn.process_path.as_deref(), true, &hint);
-
-                // 命令行段：状态徽章 + 刷新按钮 + 内容
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(t!("network.detail.command-line").to_string())
-                            .font(crate::design::fonts::caption())
-                            .color(pal.fg_tertiary),
+                ui.set_min_width(ui.available_width());
+                if is_bottom {
+                    let hdr_w = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(hdr_w, 26.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                egui::RichText::new(&conn.d_process)
+                                    .font(crate::design::fonts::section())
+                                    .strong()
+                                    .color(pal.fg_primary),
+                            );
+                            pid_chip(ui, conn.pid, &pal);
+                            if !conn.is_current {
+                                soft_badge(ui, t!("network.stats.history").as_ref(), pal.warning);
+                            }
+                            if conn.state != ConnState::None && !conn.state.as_str().is_empty() {
+                                soft_badge(ui, conn.state.as_str(), state_roles(&conn.state, &pal));
+                            }
+                            soft_badge(ui, &conn.d_proto, pal.info);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), &pal).clicked() {
+                                    close_clicked = true;
+                                }
+                                if detail_header_icon_btn(ui, Icon::PanelLeftOpen, "切换到右侧停靠", &pal).clicked() {
+                                    toggle_dock = true;
+                                }
+                            });
+                        },
                     );
-                    cmdline_status_badge(ui, &pal, conn.cmdline_status);
-                    if ui
-                        .small_button(t!("network.detail.refresh-cmdline").as_ref())
-                        .clicked()
-                    {
-                        let svc_ctx = ctx.clone();
-                        let pid = conn.pid;
-                        rt.spawn(async move {
-                            let svc = NetworkService { ctx: &svc_ctx };
-                            let _ = svc.refresh_cmdline(pid).await;
+                } else {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&conn.d_process)
+                                        .font(crate::design::fonts::section())
+                                        .strong()
+                                        .color(pal.fg_primary),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), &pal).clicked() {
+                                    close_clicked = true;
+                                }
+                                if detail_header_icon_btn(ui, Icon::PanelLeft, "切换到底部停靠", &pal).clicked() {
+                                    toggle_dock = true;
+                                }
+                            });
                         });
-                    }
-                });
-                match conn.process_cmdline.as_deref() {
-                    Some(cmd) if !cmd.is_empty() => {
-                        ui.label(
-                            egui::RichText::new(cmd)
-                                .font(crate::design::fonts::mono_caption())
-                                .color(pal.fg_secondary),
-                        );
-                    }
-                    _ => {
-                        let pending = t!("network.detail.command-line-pending");
-                        ui.label(
-                            egui::RichText::new(pending.as_ref())
-                                .font(crate::design::fonts::mono_caption())
-                                .color(pal.fg_tertiary),
-                        );
-                    }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            pid_chip(ui, conn.pid, &pal);
+                            if !conn.is_current {
+                                soft_badge(ui, t!("network.stats.history").as_ref(), pal.warning);
+                            }
+                            if conn.state != ConnState::None && !conn.state.as_str().is_empty() {
+                                soft_badge(ui, conn.state.as_str(), state_roles(&conn.state, &pal));
+                            }
+                            soft_badge(ui, &conn.d_proto, pal.info);
+                        });
+                    });
                 }
+            })
+            .response;
+        let ppp = ui.ctx().pixels_per_point();
+        let hdr_y = (hdr_resp.rect.bottom() * ppp).round() / ppp;
+        ui.painter()
+            .hline(hdr_resp.rect.x_range(), hdr_y, egui::Stroke::new(1.0, pal.border));
 
-                // 动作区（Design v2 统一 30px 胶囊按钮组）
-                ui.add_space(10.0);
-                widgets::separator(ui, pal.border);
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
+        // 2. 固定底栏操作区（Panel::bottom 钉底，始终可见，不随正文滚走）
+        egui::Panel::bottom("network_detail_footer")
+            .exact_size(48.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.bg_base)
+                    .inner_margin(egui::Margin::symmetric(14, 0)),
+            )
+            .show_separator_line(true)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if widgets::flat_button(
                         ui,
@@ -1165,7 +1133,7 @@ impl NetworkPageState {
                     )
                     .clicked()
                     {
-                        self.request_kill(conn.pid);
+                        do_kill = true;
                     }
                     if widgets::flat_button(
                         ui,
@@ -1179,15 +1147,125 @@ impl NetworkPageState {
                     )
                     .clicked()
                     {
-                        let svc_ctx = ctx.clone();
-                        let pid = conn.pid;
-                        rt.spawn(async move {
-                            let svc = NetworkService { ctx: &svc_ctx };
-                            let _ = svc.refresh_cmdline(pid).await;
-                        });
+                        do_refresh_cmd = true;
                     }
                 });
             });
+
+        // 3. 自适应滚动正文（右侧：精细单列 + 细分隔线 + 路径/命令行卡片；底栏：左右双栏充分利用横宽）
+        let hint = t!("network.detail.click-to-copy");
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.bg_elev1)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("network_detail_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(14, 12))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                if is_bottom {
+                                    ui.columns(2, |cols| {
+                                        // 左半栏：2×3 紧凑元数据双列网格
+                                        cols[0].spacing_mut().item_spacing = egui::vec2(12.0, 0.0);
+                                        let left_w = cols[0].available_width();
+                                        cols[0].columns(2, |sub| {
+                                            detail_row(&mut sub[0], t!("network.columns.local").as_ref(), Some(&conn.d_local), true, &hint);
+                                            detail_row(&mut sub[0], t!("network.detail.first-seen").as_ref(), Some(&conn.d_first_seen), true, &hint);
+                                            detail_row(&mut sub[0], t!("network.columns.proto").as_ref(), Some(&format!("{} / {}", conn.d_proto, conn.d_family)), true, &hint);
+
+                                            detail_row(&mut sub[1], t!("network.columns.remote").as_ref(), Some(&conn.d_remote), true, &hint);
+                                            detail_row(&mut sub[1], t!("network.detail.last-seen").as_ref(), Some(&conn.d_last_seen), true, &hint);
+                                            detail_row(&mut sub[1], t!("network.columns.state").as_ref(), Some(conn.state.as_str()), false, &hint);
+                                        });
+                                        let _ = left_w;
+
+                                        // 右半栏：进程路径 + 命令行代码卡片
+                                        cols[1].spacing_mut().item_spacing.y = 8.0;
+                                        detail_code_card(
+                                            &mut cols[1],
+                                            t!("network.columns.path").as_ref(),
+                                            conn.process_path.as_deref(),
+                                            None,
+                                            &hint,
+                                            &pal,
+                                        );
+                                        let pending = t!("network.detail.command-line-pending");
+                                        let cmd_text = conn
+                                            .process_cmdline
+                                            .as_deref()
+                                            .filter(|s| !s.is_empty());
+                                        detail_code_card(
+                                            &mut cols[1],
+                                            t!("network.detail.command-line").as_ref(),
+                                            cmd_text.or(Some(pending.as_ref())),
+                                            Some(conn.cmdline_status),
+                                            &hint,
+                                            &pal,
+                                        );
+                                    });
+                                } else {
+                                    // 右侧停靠：单列精细属性表 + 路径/命令行代码卡片
+                                    detail_row(ui, t!("network.columns.local").as_ref(), Some(&conn.d_local), true, &hint);
+                                    detail_row(ui, t!("network.columns.remote").as_ref(), Some(&conn.d_remote), true, &hint);
+                                    detail_row(ui, t!("network.columns.proto").as_ref(), Some(&format!("{} / {}", conn.d_proto, conn.d_family)), true, &hint);
+                                    detail_row(ui, t!("network.detail.first-seen").as_ref(), Some(&conn.d_first_seen), true, &hint);
+                                    detail_row(ui, t!("network.detail.last-seen").as_ref(), Some(&conn.d_last_seen), true, &hint);
+
+                                    ui.add_space(10.0);
+                                    detail_code_card(
+                                        ui,
+                                        t!("network.columns.path").as_ref(),
+                                        conn.process_path.as_deref(),
+                                        None,
+                                        &hint,
+                                        &pal,
+                                    );
+                                    ui.add_space(8.0);
+                                    let pending = t!("network.detail.command-line-pending");
+                                    let cmd_text = conn
+                                        .process_cmdline
+                                        .as_deref()
+                                        .filter(|s| !s.is_empty());
+                                    detail_code_card(
+                                        ui,
+                                        t!("network.detail.command-line").as_ref(),
+                                        cmd_text.or(Some(pending.as_ref())),
+                                        Some(conn.cmdline_status),
+                                        &hint,
+                                        &pal,
+                                    );
+                                }
+                            });
+                    });
+            });
+
+        if toggle_dock {
+            self.detail_dock = match self.detail_dock {
+                DetailDock::Right => DetailDock::Bottom,
+                DetailDock::Bottom => DetailDock::Right,
+            };
+        }
+        if close_clicked {
+            self.close_detail();
+        }
+        if do_kill {
+            self.request_kill(conn.pid);
+        }
+        if do_refresh_cmd {
+            let svc_ctx = ctx.clone();
+            let pid = conn.pid;
+            rt.spawn(async move {
+                let svc = NetworkService { ctx: &svc_ctx };
+                let _ = svc.refresh_cmdline(pid).await;
+            });
+        }
     }
 
     /// 当前行数与历史行数（底栏计数用）。
@@ -1229,10 +1307,22 @@ impl NetworkPageState {
         let mut cancelled = false;
 
         let title = t!("network.kill-confirm.title");
+        let pid_val = self.pending_kill_pid;
+        let proc_name = pid_val
+            .and_then(|pid| {
+                self.resolve_selected_idx()
+                    .and_then(|i| self.store.get(i as usize))
+                    .filter(|r| r.pid == pid)
+                    .or_else(|| self.store.iter().find(|r| r.pid == pid))
+                    .and_then(|r| r.process_name.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "-".to_string());
         let message = t!(
             "network.kill-confirm.message",
-            pid = self.pending_kill_pid.map(|p| p.to_string()).unwrap_or_default(),
-            name = "-".to_string()
+            pid = pid_val.map(|p| p.to_string()).unwrap_or_default(),
+            name = proc_name
         );
         let confirm = t!("network.kill-confirm.confirm");
         let cancel = t!("network.kill-confirm.cancel");
@@ -1536,33 +1626,135 @@ fn table_empty_state(ui: &mut egui::Ui, pal: &Palette) {
     crate::design::widgets::empty_state(ui, pal, "⇄", title.as_ref(), hint.as_ref());
 }
 
-/// 明细行：label（caption/fg-tertiary）+ 值（可点击复制，悬停提示）。
+/// 详情头部小型 26×26 图标钮（圆角 6px + tooltip + 手型光标）。
+fn detail_header_icon_btn(ui: &mut egui::Ui, icon: Icon, tip: &str, pal: &Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(26.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(6), pal.hover);
+    }
+    crate::design::icon::draw(
+        ui,
+        icon,
+        rect.center(),
+        13.5,
+        if resp.hovered() { pal.fg_primary } else { pal.fg_secondary },
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    resp.on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// PID 标签胶囊（保持精确 `PID {pid}` 文本供读屏与 kittest 寻址）。
+fn pid_chip(ui: &mut egui::Ui, pid: u32, pal: &Palette) {
+    egui::Frame::new()
+        .fill(pal.bg_elev2)
+        .corner_radius(egui::CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(format!("PID {}", pid))
+                    .font(crate::design::fonts::mono_caption())
+                    .color(pal.fg_secondary),
+            );
+        });
+}
+
+/// 明细行（Design v2：上下对称 6px 呼吸留白 + 底部 1px row_line 细线 + 点击复制）。
 fn detail_row(ui: &mut egui::Ui, label: &str, value: Option<&str>, mono: bool, hint: &str) {
     let Some(value) = value else { return };
     if value.is_empty() {
         return;
     }
     let pal = dtheme::palette();
-    ui.label(
-        egui::RichText::new(label)
-            .font(crate::design::fonts::caption())
-            .color(pal.fg_tertiary),
-    );
-    let text = if mono {
-        egui::RichText::new(value)
-            .font(crate::design::fonts::mono_caption())
-            .color(pal.fg_primary)
-    } else {
-        egui::RichText::new(value).color(pal.fg_primary)
-    };
-    let resp = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
-    if resp.clicked() {
-        ui.ctx().copy_text(value.to_string());
-    }
-    if resp.hovered() {
-        resp.on_hover_text(hint.to_string());
-    }
-    ui.add_space(2.0);
+    let resp = egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(0, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(
+                    egui::RichText::new(label)
+                        .font(crate::design::fonts::caption())
+                        .color(pal.fg_tertiary),
+                );
+                let text = if mono {
+                    egui::RichText::new(value)
+                        .font(crate::design::fonts::mono_table())
+                        .color(pal.fg_primary)
+                } else {
+                    egui::RichText::new(value)
+                        .font(crate::design::fonts::table())
+                        .color(pal.fg_primary)
+                };
+                let val_resp = ui.add(egui::Label::new(text).wrap().sense(egui::Sense::click()));
+                if val_resp.clicked() {
+                    ui.ctx().copy_text(value.to_string());
+                }
+                if val_resp.hovered() {
+                    val_resp
+                        .on_hover_text(hint)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+            });
+        })
+        .response;
+    let ppp = ui.ctx().pixels_per_point();
+    let y = (resp.rect.bottom() * ppp).round() / ppp;
+    ui.painter()
+        .hline(resp.rect.x_range(), y, egui::Stroke::new(1.0, pal.row_line));
+}
+
+/// 路径 / 命令行等宽代码卡片（bg_subtle + 1px border + 圆角 6px + 点击复制）。
+fn detail_code_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    content: Option<&str>,
+    cmdline_status: Option<CmdlineStatus>,
+    hint: &str,
+    pal: &Palette,
+) {
+    let text = content.filter(|s| !s.is_empty()).unwrap_or("-");
+    egui::Frame::new()
+        .fill(pal.bg_subtle)
+        .stroke(egui::Stroke::new(1.0, pal.border))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(title)
+                            .font(crate::design::fonts::caption())
+                            .strong()
+                            .color(pal.fg_secondary),
+                    );
+                    if let Some(st) = cmdline_status {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            cmdline_status_badge(ui, pal, st);
+                        });
+                    }
+                });
+                let resp = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(text)
+                            .font(crate::design::fonts::mono_caption())
+                            .color(if text == "-" { pal.fg_tertiary } else { pal.fg_primary }),
+                    )
+                    .wrap()
+                    .sense(egui::Sense::click()),
+                );
+                if resp.clicked() && text != "-" {
+                    ui.ctx().copy_text(text.to_string());
+                }
+                if resp.hovered() && text != "-" {
+                    resp.on_hover_text(hint)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+            });
+        });
 }
 
 fn proto_rank(p: Proto) -> u8 {

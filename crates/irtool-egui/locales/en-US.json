@@ -396,7 +396,7 @@
     },
     "kill-confirm": {
       "title": "Confirm Kill Process",
-      "message": "This will kill PID {{pid}} ({{name}}). This action cannot be undone.",
+      "message": "This will kill PID %{pid} (%{name}). This action cannot be undone.",
       "confirm": "Kill",
       "cancel": "Cancel"
     },
@@ -694,12 +694,12 @@
     },
     "start-failed": "Start failed",
     "stop-failed": "Stop failed",
-    "history-loaded": "{{count}} historical events loaded",
+    "history-loaded": "%{count} historical events loaded",
     "no-history": "No historical events found",
     "load-history-failed": "Load history failed",
     "load-history-dialog": {
       "title": "Load History Events",
-      "description": "There are {{count}} records in the event log",
+      "description": "There are %{count} records in the event log",
       "description-unknown": "Fetching total record count",
       "counting": "Counting records...",
       "limit": "Limit",

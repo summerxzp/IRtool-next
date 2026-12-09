@@ -985,25 +985,39 @@ impl IrtoolApp {
 
         // 4b. Detail panel (bottom, above stats bar — declared after so it stacks above)
         if self.current_page == Page::Network && self.network.detail_visible {
-            // 详情可切右/底（header 内切换钮）；egui panel 尺寸 session 内记忆，每页独立
-            let frame = theme::panel_frame(egui::Margin::symmetric(8, 4));
+            // 详情可切右/底（Design v2 零外边距全铺三段式：固定顶栏 + 自适应内容区 + 固定底栏）
+            let pal = dtheme::palette();
+            let frame = egui::Frame::new()
+                .fill(pal.bg_elev1)
+                .inner_margin(egui::Margin::ZERO)
+                .outer_margin(egui::Margin::ZERO)
+                .stroke(egui::Stroke::NONE);
             match self.network.detail_dock {
                 DetailDock::Right => {
                     egui::Panel::right("detail_panel_right")
-                        .default_size(420.0)
-                        .size_range(320.0..=680.0)
+                        .default_size(368.0)
+                        .size_range(300.0..=580.0)
                         .resizable(true)
                         .frame(frame)
+                        .show_separator_line(true)
                         .show(ui, |ui| {
+                            // 顶部 1px border 与主工作区页片顶缘齐平
+                            let top_r = ui.max_rect();
+                            ui.painter().hline(
+                                top_r.x_range(),
+                                top_r.top() + 0.5,
+                                egui::Stroke::new(1.0, pal.border),
+                            );
                             self.network.render_detail_panel(ui, &self.ctx, self.rt.handle());
                         });
                 }
                 DetailDock::Bottom => {
                     egui::Panel::bottom("detail_panel_bottom")
-                        .default_size(280.0)
-                        .size_range(160.0..=520.0)
+                        .default_size(240.0)
+                        .size_range(190.0..=440.0)
                         .resizable(true)
                         .frame(frame)
+                        .show_separator_line(true)
                         .show(ui, |ui| {
                             self.network.render_detail_panel(ui, &self.ctx, self.rt.handle());
                         });
