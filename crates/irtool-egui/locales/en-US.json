@@ -627,12 +627,14 @@
       "suspicious": "Suspicious"
     },
     "stats": {
-      "collecting": "Collecting",
-      "stopped": "Stopped",
+      "collecting": "Collection: Active",
+      "stopped": "Collection: Stopped",
       "events": "Events",
       "duration": "Duration",
-      "running": "Running",
-      "not-running": "Not Running"
+      "running": "Sysmon running",
+      "not-running": "Sysmon installed (stopped)",
+      "not-installed": "Sysmon not installed",
+      "checking": "Sysmon checking"
     },
     "config-dialog": {
       "title": "Log Collection Config",

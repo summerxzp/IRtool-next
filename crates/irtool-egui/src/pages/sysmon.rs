@@ -494,11 +494,11 @@ impl SysmonPageState {
                 t!("log-collector.toolbar.start"),
                 t!("log-collector.toolbar.load-history")
             );
-            widgets::empty_state(ui, &pal, "◉", title.as_ref(), &hint);
+            widgets::empty_state(ui, &pal, Icon::FileText, title.as_ref(), &hint);
         } else if self.view.is_empty() {
             let title = t!("log-collector.table.no-events");
             let hint = t!("log-collector.toolbar.search-placeholder");
-            widgets::empty_state(ui, &pal, "⌕", title.as_ref(), hint.as_ref());
+            widgets::empty_state(ui, &pal, Icon::Search, title.as_ref(), hint.as_ref());
         } else {
             self.render_table(ui, ctx);
         }
@@ -518,47 +518,18 @@ impl SysmonPageState {
         }
     }
 
-    // ── Sysmon 状态横幅 ────────────────────────────────────────
+    // ── Sysmon 未安装引导横幅（已安装/运行中状态收拢至底栏，保持顶栏清爽）──
 
     fn render_status_banner(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let Some(status) = self.sysmon_status.clone() else {
             return;
         };
-
-        let (role, title, desc, show_install) = if !status.installed {
-            (
-                pal.danger,
-                t!("log-collector.banner.not-installed").to_string(),
-                t!("log-collector.banner.not-installed-desc").to_string(),
-                true,
-            )
-        } else if !status.running {
-            (
-                pal.warning,
-                t!("log-collector.banner.not-running").to_string(),
-                t!("log-collector.banner.not-running-desc").to_string(),
-                false,
-            )
-        } else {
-            let mut extra = String::new();
-            if let Some(svc) = status.service_name.as_deref().filter(|s| !s.is_empty()) {
-                extra.push_str("· ");
-                extra.push_str(svc);
-            }
-            if status.started_by_irtool {
-                if !extra.is_empty() {
-                    extra.push(' ');
-                }
-                extra.push_str("· ");
-                extra.push_str(t!("log-collector.banner.managed-by-irtool").as_ref());
-            }
-            (
-                pal.success,
-                t!("log-collector.banner.running").to_string(),
-                extra,
-                false,
-            )
-        };
+        if status.installed {
+            return;
+        }
+        let role = pal.danger;
+        let title = t!("log-collector.banner.not-installed");
+        let desc = t!("log-collector.banner.not-installed-desc");
 
         egui::Frame::new()
             .fill(role.bg)
@@ -570,31 +541,36 @@ impl SysmonPageState {
                     let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                     icon::draw(ui, Icon::Shield, icon_rect.center(), 14.0, role.fg);
 
-                    ui.label(egui::RichText::new(title).font(fonts::table()).strong().color(role.fg));
-                    if !desc.is_empty() {
-                        ui.label(egui::RichText::new(desc).font(fonts::caption()).color(pal.fg_secondary));
-                    }
+                    ui.label(
+                        egui::RichText::new(title.as_ref())
+                            .font(fonts::table())
+                            .strong()
+                            .color(role.fg),
+                    );
+                    ui.label(
+                        egui::RichText::new(desc.as_ref())
+                            .font(fonts::caption())
+                            .color(pal.fg_secondary),
+                    );
 
-                    if show_install {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let lbl = t!("log-collector.banner.install");
-                            if widgets::flat_button(
-                                ui,
-                                None,
-                                lbl.as_ref(),
-                                pal.bg_elev1,
-                                pal.hover,
-                                pal.danger.fg,
-                                Some(pal.danger.border),
-                                true,
-                            )
-                            .clicked()
-                            {
-                                self.install_confirm_open = true;
-                                self.pending_start_collect = false;
-                            }
-                        });
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let lbl = t!("log-collector.banner.install");
+                        if widgets::flat_button(
+                            ui,
+                            None,
+                            lbl.as_ref(),
+                            pal.bg_elev1,
+                            pal.hover,
+                            pal.danger.fg,
+                            Some(pal.danger.border),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.install_confirm_open = true;
+                            self.pending_start_collect = false;
+                        }
+                    });
                 });
             });
         widgets::separator(ui, role.border);
@@ -603,8 +579,8 @@ impl SysmonPageState {
     // ── 工具栏 ─────────────────────────────────────────────────
 
     fn render_toolbar(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle, pal: &Palette) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
 
             // 1. 启动/停止采集（主色胶囊：停止=绿底，采集中=红底）
             if self.collecting {
@@ -683,30 +659,12 @@ impl SysmonPageState {
                 }
             }
 
-            // 5. 弹性搜索框（对齐 network.rs）
-            {
-                let v = &mut ui.style_mut().visuals;
-                v.extreme_bg_color = pal.bg_elev1;
-                v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, pal.border);
-                v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, pal.border_strong);
-                v.widgets.active.bg_stroke = egui::Stroke::new(1.0, pal.accent);
-            }
+            // 5. 弹性搜索框（30px 统一规格 + 内置 Search 图标与清空钮）
             let placeholder = t!("log-collector.toolbar.search-placeholder");
             let installed = self.sysmon_status.as_ref().is_some_and(|s| s.installed);
             let right_reserve = if installed { 410.0 } else { 330.0 };
-            let search_w = (ui.available_width() - right_reserve).clamp(96.0, 260.0);
-            let search_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .desired_width(search_w)
-                    .hint_text(placeholder.as_ref()),
-            );
-            if search_resp.changed() {
-                self.view_dirty = true;
-            }
-            if !self.search.is_empty()
-                && widgets::icon_button(ui, Icon::X, t!("log-collector.toolbar.clear").as_ref(), false, pal).clicked()
-            {
-                self.search.clear();
+            let search_w = (ui.available_width() - right_reserve).clamp(150.0, 260.0);
+            if widgets::search_input(ui, &mut self.search, search_w, placeholder.as_ref(), pal).changed() {
                 self.view_dirty = true;
             }
 
@@ -1602,17 +1560,66 @@ impl SysmonPageState {
                     widgets::vsep(ui, &pal);
                 }
 
-                let running = self.sysmon_status.as_ref().is_some_and(|s| s.running);
-                let st_text = if running {
-                    t!("log-collector.stats.running")
-                } else {
-                    t!("log-collector.stats.not-running")
-                };
-                ui.label(
-                    egui::RichText::new(format!("Sysmon: {}", st_text))
-                        .font(fonts::caption())
-                        .color(if running { pal.success.fg } else { pal.fg_tertiary }),
-                );
+                // 右侧：Sysmon 服务状态（与左侧“采集状态”明确区分：未安装 / 已安装未运行 / 运行中）+ 服务名 + 日志上限
+                match &self.sysmon_status {
+                    Some(st) if st.running => {
+                        let mut meta = Vec::new();
+                        if let Some(svc) = st.service_name.as_deref().filter(|s| !s.is_empty()) {
+                            meta.push(svc.to_string());
+                        }
+                        if st.started_by_irtool {
+                            meta.push(t!("log-collector.banner.managed-by-irtool").to_string());
+                        }
+                        if !meta.is_empty() {
+                            ui.label(
+                                egui::RichText::new(meta.join(" · "))
+                                    .font(fonts::caption())
+                                    .color(pal.fg_tertiary),
+                            );
+                        }
+                        widgets::badge(
+                            ui,
+                            t!("log-collector.stats.running").as_ref(),
+                            pal.success.fg,
+                            pal.success.bg,
+                            pal.success.border,
+                        );
+                    }
+                    Some(st) if st.installed => {
+                        if let Some(svc) = st.service_name.as_deref().filter(|s| !s.is_empty()) {
+                            ui.label(
+                                egui::RichText::new(svc)
+                                    .font(fonts::caption())
+                                    .color(pal.fg_tertiary),
+                            );
+                        }
+                        widgets::badge(
+                            ui,
+                            t!("log-collector.stats.not-running").as_ref(),
+                            pal.warning.fg,
+                            pal.warning.bg,
+                            pal.warning.border,
+                        );
+                    }
+                    Some(_) => {
+                        widgets::badge(
+                            ui,
+                            t!("log-collector.stats.not-installed").as_ref(),
+                            pal.danger.fg,
+                            pal.danger.bg,
+                            pal.danger.border,
+                        );
+                    }
+                    None => {
+                        widgets::badge(
+                            ui,
+                            t!("log-collector.stats.checking").as_ref(),
+                            pal.neutral.fg,
+                            pal.neutral.bg,
+                            pal.neutral.border,
+                        );
+                    }
+                }
             });
         });
     }

@@ -652,20 +652,14 @@ impl WorkspacePageState {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
 
-                    // 弹性搜索框（Enter 触发搜索）
-                    {
-                        let v = &mut ui.style_mut().visuals;
-                        v.extreme_bg_color = pal.bg_base;
-                        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, pal.border);
-                        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, pal.border_strong);
-                        v.widgets.active.bg_stroke = egui::Stroke::new(1.0, pal.accent);
-                    }
-                    let search_w = (ui.available_width() - 470.0).clamp(110.0, 300.0);
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.search_query)
-                            .desired_width(search_w)
-                            .font(fonts::table())
-                            .hint_text(t!("workspace.toolbar.search-placeholder").as_ref()),
+                    // 弹性搜索框（30px 统一规格，Enter 触发搜索）
+                    let search_w = (ui.available_width() - 470.0).clamp(150.0, 300.0);
+                    let resp = widgets::search_input(
+                        ui,
+                        &mut self.search_query,
+                        search_w,
+                        t!("workspace.toolbar.search-placeholder").as_ref(),
+                        pal,
                     );
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         do_search = true;

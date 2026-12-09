@@ -920,30 +920,11 @@ impl ProcessPageState {
                 }
             }
 
-            // 6. 弹性搜索框（防右侧详情打开时挤压溢出）
-            {
-                let v = &mut ui.style_mut().visuals;
-                v.extreme_bg_color = pal.bg_elev1;
-                v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, pal.border);
-                v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, pal.border_strong);
-                v.widgets.active.bg_stroke = egui::Stroke::new(1.0, pal.accent);
-            }
+            // 6. 弹性搜索框（30px 统一规格 + 内置 Search 图标与清空钮）
             let placeholder = t!("process.toolbar.search-placeholder");
             let right_reserve = 96.0;
-            let search_w = (ui.available_width() - right_reserve).clamp(96.0, 260.0);
-            let search_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .desired_width(search_w)
-                    .hint_text(placeholder.as_ref()),
-            );
-            if search_resp.changed() {
-                self.view_dirty = true;
-                self.tree_dirty = true;
-            }
-            if !self.search.is_empty()
-                && widgets::icon_button(ui, Icon::X, t!("common.clear").as_ref(), false, pal).clicked()
-            {
-                self.search.clear();
+            let search_w = (ui.available_width() - right_reserve).clamp(140.0, 260.0);
+            if widgets::search_input(ui, &mut self.search, search_w, placeholder.as_ref(), pal).changed() {
                 self.view_dirty = true;
                 self.tree_dirty = true;
             }

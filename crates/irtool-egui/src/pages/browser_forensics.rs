@@ -1036,30 +1036,18 @@ impl BrowserForensicsPageState {
 
         widgets::toolbar_bar(ui, pal, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
 
-                    // Chrome / Edge 切换胶囊
-                    for kind in BrowserKind::all() {
-                        let active = self.selected_browser == *kind;
-                        let (rest, fg, outline) = if active {
-                            (pal.accent, pal.on_accent, None)
-                        } else {
-                            (pal.bg_base, pal.fg_primary, Some(pal.border))
-                        };
-                        if widgets::flat_button(
-                            ui,
-                            None,
-                            kind.display_name(),
-                            rest,
-                            if active { pal.accent_hover() } else { pal.hover },
-                            fg,
-                            outline,
-                            true,
-                        )
-                        .clicked()
-                            && !active
-                        {
-                            switch_browser = Some(*kind);
+                    // Chrome / Edge 分段切换控件（30px 单槽胶囊，取代两个散落按钮）
+                    let browsers = BrowserKind::all();
+                    let browser_labels: Vec<&str> = browsers.iter().map(|b| b.display_name()).collect();
+                    let active_b = browsers
+                        .iter()
+                        .position(|b| *b == self.selected_browser)
+                        .unwrap_or(0);
+                    if let Some(next_i) = widgets::segmented_control(ui, &browser_labels, active_b, pal) {
+                        if let Some(&kind) = browsers.get(next_i) {
+                            switch_browser = Some(kind);
                         }
                     }
 
@@ -1087,7 +1075,7 @@ impl BrowserForensicsPageState {
                         &mut self.open_menu,
                         &dd_opts,
                         cur_idx,
-                        132.0,
+                        126.0,
                         pal,
                     ) {
                         if let Some(name) = browser_profiles.get(next_i) {
@@ -1120,37 +1108,17 @@ impl BrowserForensicsPageState {
 
                     widgets::vsep(ui, pal);
 
-                    // ── CDP 远程调试抓包控制 ──
-                    let (cdp_text, cdp_role) = match &self.cdp_state {
-                        CdpUiState::Idle => (t!("browser-forensics.cdp.status-idle").to_string(), pal.neutral),
-                        CdpUiState::NoPort => (t!("browser-forensics.cdp.status-no-port").to_string(), pal.neutral),
-                        CdpUiState::Ready { port, .. } => (
-                            format!("{} :{}", t!("browser-forensics.cdp.status-ready"), port),
-                            pal.info,
-                        ),
-                        CdpUiState::Starting => (t!("browser-forensics.cdp.status-starting").to_string(), pal.info),
-                        CdpUiState::Running { port, .. } => (
-                            format!("{} :{}", t!("browser-forensics.cdp.status-running"), port),
-                            pal.success,
-                        ),
-                        CdpUiState::Stopping => (t!("browser-forensics.cdp.status-stopping").to_string(), pal.warning),
-                        CdpUiState::LaunchingBrowser => {
-                            (t!("browser-forensics.cdp.launching").to_string(), pal.info)
-                        }
-                        CdpUiState::Error(_) => (t!("browser-forensics.cdp.status-error").to_string(), pal.danger),
-                    };
-                    widgets::badge(ui, &cdp_text, cdp_role.fg, cdp_role.bg, cdp_role.border);
-
+                    // ── CDP 动作钮（被动状态徽章收拢至底栏右侧，保持顶栏克制）──
                     match &self.cdp_state {
                         CdpUiState::NoPort | CdpUiState::Error(_) => {
                             if widgets::flat_button(
                                 ui,
                                 Some(Icon::Play),
                                 t!("browser-forensics.cdp.launch-browser").as_ref(),
-                                pal.bg_base,
+                                pal.bg_elev1,
                                 pal.hover,
                                 pal.fg_primary,
-                                Some(pal.border),
+                                Some(pal.border_ctrl),
                                 true,
                             )
                             .clicked()
@@ -1192,36 +1160,15 @@ impl BrowserForensicsPageState {
                         _ => {}
                     }
 
-                    widgets::vsep(ui, pal);
-
-                    // ── Helper Extension 连接状态徽章 ──
-                    if self.ext_conn_status.connected {
-                        widgets::badge(
-                            ui,
-                            t!("browser-forensics.connection.connected").as_ref(),
-                            pal.success.fg,
-                            pal.success.bg,
-                            pal.success.border,
-                        );
-                    } else {
-                        widgets::badge(
-                            ui,
-                            t!("browser-forensics.connection.disconnected").as_ref(),
-                            pal.neutral.fg,
-                            pal.neutral.bg,
-                            pal.neutral.border,
-                        );
-                    }
-
                     // ── 安装 Helper Extension 引导按钮 ──
                     if widgets::flat_button(
                         ui,
                         Some(Icon::Settings),
                         t!("browser-forensics.install-helper.button").as_ref(),
-                        pal.bg_base,
+                        pal.bg_elev1,
                         pal.hover,
                         pal.fg_primary,
-                        Some(pal.border),
+                        Some(pal.border_ctrl),
                         true,
                     )
                     .clicked()
@@ -1268,20 +1215,20 @@ impl BrowserForensicsPageState {
         }
     }
 
-    // ── 5 子页签栏 + 右侧密度/停靠按钮 ─────────────────────
+    // ── 5 子页签栏（Fluent 下划线轻页签 + 右侧密度/停靠图标钮）──
 
     fn render_sub_tabs(&mut self, ui: &mut egui::Ui, ctx: &AppContext, pal: &Palette) {
         let mut next_tab = self.active_tab;
         let mut toggle_density = false;
         let mut toggle_dock = false;
 
-        egui::Frame::new()
+        let resp = egui::Frame::new()
             .fill(pal.bg_elev1)
-            .inner_margin(egui::Margin::symmetric(12, 6))
+            .inner_margin(egui::Margin::symmetric(12, 0))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     for &tab in SubTab::all() {
                         let (ic, base_lbl, count) = match tab {
                             SubTab::ContextAttribution => (
@@ -1316,41 +1263,37 @@ impl BrowserForensicsPageState {
                             base_lbl
                         };
                         let active = self.active_tab == tab;
-                        let (rest, fg, outline) = if active {
-                            (pal.selected.bg, pal.accent, Some(pal.selected.border))
-                        } else {
-                            (pal.bg_base, pal.fg_secondary, Some(pal.border))
-                        };
-                        if widgets::flat_button(ui, Some(ic), &label, rest, pal.hover, fg, outline, true).clicked() {
+                        if widgets::tab_strip_item(ui, Some(ic), &label, active, pal).clicked() {
                             next_tab = tab;
                         }
                     }
 
-                    widgets::vsep(ui, pal);
-                    if widgets::icon_button(
-                        ui,
-                        Icon::Sliders,
-                        t!("design.table.density").as_ref(),
-                        self.ext_shell.density == TableDensity::Compact,
-                        pal,
-                    )
-                    .clicked()
-                    {
-                        toggle_density = true;
-                    }
-                    let dock_tip = match self.detail_dock {
-                        DetailDock::Right => t!("workspace.toolbar.detail-bottom"),
-                        DetailDock::Bottom => t!("workspace.toolbar.detail-right"),
-                    };
-                    let dock_ic = match self.detail_dock {
-                        DetailDock::Right => Icon::PanelLeft,
-                        DetailDock::Bottom => Icon::PanelLeftOpen,
-                    };
-                    if widgets::icon_button(ui, dock_ic, dock_tip.as_ref(), false, pal).clicked() {
-                        toggle_dock = true;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let dock_tip = match self.detail_dock {
+                            DetailDock::Right => t!("workspace.toolbar.detail-bottom"),
+                            DetailDock::Bottom => t!("workspace.toolbar.detail-right"),
+                        };
+                        let dock_ic = match self.detail_dock {
+                            DetailDock::Right => Icon::PanelLeft,
+                            DetailDock::Bottom => Icon::PanelLeftOpen,
+                        };
+                        if widgets::detail_header_icon_btn(ui, dock_ic, dock_tip.as_ref(), pal).clicked() {
+                            toggle_dock = true;
+                        }
+                        if widgets::detail_header_icon_btn(ui, Icon::Sliders, t!("design.table.density").as_ref(), pal)
+                            .clicked()
+                        {
+                            toggle_density = true;
+                        }
+                    });
                 });
-            });
+            })
+            .response;
+        let ppp = ui.ctx().pixels_per_point();
+        let y = (resp.rect.bottom() * ppp).round() / ppp;
+        ui.painter()
+            .hline(resp.rect.x_range(), y, egui::Stroke::new(1.0, pal.border));
 
         self.active_tab = next_tab;
         if toggle_density {
@@ -1387,85 +1330,39 @@ impl BrowserForensicsPageState {
         let mut run_query = false;
         let mut clear_query = false;
 
-        // 顶部两行控制条（Watch Targets + Context Query）
-        egui::Frame::new()
-            .fill(pal.bg_elev1)
+        // 统一 bg_subtle 筛选查询区（全部控件严格 30px 等高，两行节奏清晰）
+        let filter_resp = egui::Frame::new()
+            .fill(pal.bg_subtle)
             .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
 
-                // Row 1: Watch Targets（下发到 Helper Extension）
+                // Row 1: 上下文归因查询（左）+ 扩展事件搜索（右）
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                    ui.label(
-                        egui::RichText::new(t!("browser-forensics.watch.label").as_ref())
-                            .font(fonts::caption())
-                            .strong()
-                            .color(pal.fg_secondary),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.watch_input)
-                            .desired_width(200.0)
-                            .font(fonts::mono_table())
-                            .hint_text(t!("browser-forensics.watch.placeholder").as_ref()),
-                    );
-                    if widgets::flat_button(
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    widgets::text_input(
                         ui,
-                        Some(Icon::Check),
-                        t!("browser-forensics.watch.send").as_ref(),
-                        pal.bg_base,
-                        pal.hover,
-                        pal.accent,
-                        Some(pal.border),
-                        !self.watch_input.trim().is_empty(),
-                    )
-                    .clicked()
-                        && !self.watch_input.trim().is_empty()
-                    {
-                        send_watch = true;
-                    }
-                    if !self.watch_targets.is_empty()
-                        && widgets::flat_button(
-                            ui,
-                            Some(Icon::X),
-                            t!("browser-forensics.watch.clear").as_ref(),
-                            pal.bg_base,
-                            pal.hover,
-                            pal.fg_secondary,
-                            Some(pal.border),
-                            true,
-                        )
-                        .clicked()
-                    {
-                        clear_watch = true;
-                    }
-                    for dom in &self.watch_targets {
-                        widgets::badge(ui, dom, pal.info.fg, pal.info.bg, pal.info.border);
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                // Row 2: 上下文归因查询
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.ctx_domain_input)
-                            .desired_width(200.0)
-                            .font(fonts::mono_table())
-                            .hint_text(t!("browser-forensics.context.domain-placeholder").as_ref()),
+                        &mut self.ctx_domain_input,
+                        196.0,
+                        t!("browser-forensics.context.domain-placeholder").as_ref(),
+                        true,
+                        pal,
                     );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.ctx_process_input)
-                            .desired_width(110.0)
-                            .font(fonts::mono_table())
-                            .hint_text(t!("browser-forensics.context.process-name").as_ref()),
+                    widgets::text_input(
+                        ui,
+                        &mut self.ctx_process_input,
+                        116.0,
+                        t!("browser-forensics.context.process-name").as_ref(),
+                        true,
+                        pal,
                     );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.ctx_pid_input)
-                            .desired_width(72.0)
-                            .font(fonts::mono_table())
-                            .hint_text(t!("browser-forensics.context.pid").as_ref()),
+                    widgets::text_input(
+                        ui,
+                        &mut self.ctx_pid_input,
+                        78.0,
+                        t!("browser-forensics.context.pid").as_ref(),
+                        true,
+                        pal,
                     );
                     let can_q = !self.ctx_domain_input.trim().is_empty() && !self.loading;
                     if widgets::flat_button(
@@ -1488,10 +1385,10 @@ impl BrowserForensicsPageState {
                             ui,
                             None,
                             t!("browser-forensics.context.clear").as_ref(),
-                            pal.bg_base,
+                            pal.bg_elev1,
                             pal.hover,
                             pal.fg_secondary,
-                            Some(pal.border),
+                            Some(pal.border_ctrl),
                             true,
                         )
                         .clicked()
@@ -1500,18 +1397,77 @@ impl BrowserForensicsPageState {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.ext_events_search)
-                                .desired_width(180.0)
-                                .font(fonts::table())
-                                .hint_text(t!("browser-forensics.events.search").as_ref()),
+                        let resp = widgets::search_input(
+                            ui,
+                            &mut self.ext_events_search,
+                            210.0,
+                            t!("browser-forensics.events.search").as_ref(),
+                            pal,
                         );
                         if resp.changed() {
                             self.ext_events_dirty = true;
                         }
                     });
                 });
-            });
+
+                ui.add_space(6.0);
+
+                // Row 2: 关注目标下发（Helper Extension 实时监听域名/IP）
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    ui.label(
+                        egui::RichText::new(t!("browser-forensics.watch.label").as_ref())
+                            .font(fonts::caption())
+                            .color(pal.fg_secondary),
+                    );
+                    widgets::text_input(
+                        ui,
+                        &mut self.watch_input,
+                        210.0,
+                        t!("browser-forensics.watch.placeholder").as_ref(),
+                        true,
+                        pal,
+                    );
+                    if widgets::flat_button(
+                        ui,
+                        Some(Icon::Check),
+                        t!("browser-forensics.watch.send").as_ref(),
+                        pal.bg_elev1,
+                        pal.hover,
+                        pal.accent,
+                        Some(pal.border_ctrl),
+                        !self.watch_input.trim().is_empty(),
+                    )
+                    .clicked()
+                        && !self.watch_input.trim().is_empty()
+                    {
+                        send_watch = true;
+                    }
+                    if !self.watch_targets.is_empty()
+                        && widgets::flat_button(
+                            ui,
+                            Some(Icon::X),
+                            t!("browser-forensics.watch.clear").as_ref(),
+                            pal.bg_elev1,
+                            pal.hover,
+                            pal.fg_secondary,
+                            Some(pal.border_ctrl),
+                            true,
+                        )
+                        .clicked()
+                    {
+                        clear_watch = true;
+                    }
+                    for dom in &self.watch_targets {
+                        widgets::badge(ui, dom, pal.info.fg, pal.info.bg, pal.info.border);
+                    }
+                });
+            })
+            .response;
+        let ppp = ui.ctx().pixels_per_point();
+        let fy = (filter_resp.rect.bottom() * ppp).round() / ppp;
+        ui.painter()
+            .hline(filter_resp.rect.x_range(), fy, egui::Stroke::new(1.0, pal.border));
 
         if send_watch {
             let mut next = self.watch_targets.clone();
@@ -1726,14 +1682,14 @@ impl BrowserForensicsPageState {
     // ── Tab 2: 扩展清单 ─────────────────────────────────────
 
     fn render_extensions_tab(&mut self, ui: &mut egui::Ui, ctx: &AppContext, pal: &Palette) {
-        // 筛选工具条
+        // 筛选工具条（bg_subtle + 统一 30px 搜索框与筛选胶囊）
         egui::Frame::new()
-            .fill(pal.bg_elev1)
-            .inner_margin(egui::Margin::symmetric(12, 6))
+            .fill(pal.bg_subtle)
+            .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                     let status_opts = [
                         t!("browser-forensics.all").to_string(),
                         t!("browser-forensics.enabled").to_string(),
@@ -1762,11 +1718,12 @@ impl BrowserForensicsPageState {
                         self.ext_dirty = true;
                     }
 
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.search)
-                            .desired_width(220.0)
-                            .font(fonts::table())
-                            .hint_text(t!("browser-forensics.search").as_ref()),
+                    let resp = widgets::search_input(
+                        ui,
+                        &mut self.search,
+                        240.0,
+                        t!("browser-forensics.search").as_ref(),
+                        pal,
                     );
                     if resp.changed() {
                         self.ext_dirty = true;
@@ -1783,7 +1740,7 @@ impl BrowserForensicsPageState {
                         let (rest, fg, outline) = if active {
                             (pal.warning.bg, pal.warning.fg, Some(pal.warning.border))
                         } else {
-                            (pal.bg_base, pal.fg_secondary, Some(pal.border))
+                            (pal.bg_elev1, pal.fg_secondary, Some(pal.border_ctrl))
                         };
                         if widgets::flat_button(ui, None, &lbl, rest, pal.hover, fg, outline, true).clicked() {
                             if active {
@@ -1941,12 +1898,12 @@ impl BrowserForensicsPageState {
     ) {
         let mut run_attr = false;
         egui::Frame::new()
-            .fill(pal.bg_elev1)
-            .inner_margin(egui::Margin::symmetric(12, 6))
+            .fill(pal.bg_subtle)
+            .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                     let range_opts = [
                         t!("browser-forensics.history-range-all").to_string(),
                         t!("browser-forensics.history-range-1h").to_string(),
@@ -1977,11 +1934,12 @@ impl BrowserForensicsPageState {
                         };
                     }
 
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.search)
-                            .desired_width(180.0)
-                            .font(fonts::table())
-                            .hint_text(t!("browser-forensics.search").as_ref()),
+                    let resp = widgets::search_input(
+                        ui,
+                        &mut self.search,
+                        200.0,
+                        t!("browser-forensics.search").as_ref(),
+                        pal,
                     );
                     if resp.changed() {
                         self.history_dirty = true;
@@ -1997,19 +1955,15 @@ impl BrowserForensicsPageState {
                             .font(fonts::caption())
                             .color(pal.fg_secondary),
                     );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.anchor_time_input)
-                            .desired_width(176.0)
-                            .font(fonts::mono_caption()),
-                    );
+                    widgets::text_input(ui, &mut self.anchor_time_input, 196.0, "RFC3339", true, pal);
                     if widgets::flat_button(
                         ui,
                         None,
                         t!("browser-forensics.attribution-now").as_ref(),
-                        pal.bg_base,
+                        pal.bg_elev1,
                         pal.hover,
                         pal.fg_secondary,
-                        Some(pal.border),
+                        Some(pal.border_ctrl),
                         true,
                     )
                     .clicked()
@@ -2175,16 +2129,17 @@ impl BrowserForensicsPageState {
 
     fn render_downloads_tab(&mut self, ui: &mut egui::Ui, ctx: &AppContext, pal: &Palette) {
         egui::Frame::new()
-            .fill(pal.bg_elev1)
-            .inner_margin(egui::Margin::symmetric(12, 6))
+            .fill(pal.bg_subtle)
+            .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.search)
-                            .desired_width(240.0)
-                            .font(fonts::table())
-                            .hint_text(t!("browser-forensics.search").as_ref()),
+                    let resp = widgets::search_input(
+                        ui,
+                        &mut self.search,
+                        260.0,
+                        t!("browser-forensics.search").as_ref(),
+                        pal,
                     );
                     if resp.changed() {
                         self.download_dirty = true;
@@ -2298,16 +2253,17 @@ impl BrowserForensicsPageState {
 
     fn render_tabs_tab(&mut self, ui: &mut egui::Ui, ctx: &AppContext, pal: &Palette) {
         egui::Frame::new()
-            .fill(pal.bg_elev1)
-            .inner_margin(egui::Margin::symmetric(12, 6))
+            .fill(pal.bg_subtle)
+            .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.search)
-                            .desired_width(240.0)
-                            .font(fonts::table())
-                            .hint_text(t!("browser-forensics.search").as_ref()),
+                    let resp = widgets::search_input(
+                        ui,
+                        &mut self.search,
+                        260.0,
+                        t!("browser-forensics.search").as_ref(),
+                        pal,
                     );
                     if resp.changed() {
                         self.tab_dirty = true;
@@ -3173,6 +3129,49 @@ impl BrowserForensicsPageState {
                 .font(fonts::caption())
                 .color(pal.fg_secondary),
             );
+
+            // 右侧：CDP 抓包状态 + Helper Extension 连接状态（从顶栏收拢至此，保持工具栏整洁）
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                if self.ext_conn_status.connected {
+                    widgets::badge(
+                        ui,
+                        t!("browser-forensics.connection.connected").as_ref(),
+                        pal.success.fg,
+                        pal.success.bg,
+                        pal.success.border,
+                    );
+                } else {
+                    widgets::badge(
+                        ui,
+                        t!("browser-forensics.connection.disconnected").as_ref(),
+                        pal.neutral.fg,
+                        pal.neutral.bg,
+                        pal.neutral.border,
+                    );
+                }
+
+                widgets::vsep(ui, &pal);
+
+                let (cdp_text, cdp_role) = match &self.cdp_state {
+                    CdpUiState::Idle => (t!("browser-forensics.cdp.status-idle").to_string(), pal.neutral),
+                    CdpUiState::NoPort => (t!("browser-forensics.cdp.status-no-port").to_string(), pal.neutral),
+                    CdpUiState::Ready { port, .. } => (
+                        format!("{} :{}", t!("browser-forensics.cdp.status-ready"), port),
+                        pal.info,
+                    ),
+                    CdpUiState::Starting => (t!("browser-forensics.cdp.status-starting").to_string(), pal.info),
+                    CdpUiState::Running { port, .. } => (
+                        format!("{} :{}", t!("browser-forensics.cdp.status-running"), port),
+                        pal.success,
+                    ),
+                    CdpUiState::Stopping => (t!("browser-forensics.cdp.status-stopping").to_string(), pal.warning),
+                    CdpUiState::LaunchingBrowser => (t!("browser-forensics.cdp.launching").to_string(), pal.info),
+                    CdpUiState::Error(_) => (t!("browser-forensics.cdp.status-error").to_string(), pal.danger),
+                };
+                widgets::badge(ui, &cdp_text, cdp_role.fg, cdp_role.bg, cdp_role.border);
+            });
         });
     }
 
@@ -3193,12 +3192,7 @@ impl BrowserForensicsPageState {
 // ── 辅助函数 ───────────────────────────────────────────────
 
 fn render_empty_state(ui: &mut egui::Ui, title: &str, hint: &str, pal: &Palette) {
-    ui.add_space(64.0);
-    ui.vertical_centered(|ui| {
-        ui.label(egui::RichText::new(title).font(fonts::section()).color(pal.fg_secondary));
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(hint).font(fonts::caption()).color(pal.fg_tertiary));
-    });
+    widgets::empty_state(ui, pal, Icon::Search, title, hint);
 }
 
 fn detail_kv(ui: &mut egui::Ui, label: &str, val: Option<&str>, mono: bool, pal: &Palette) {

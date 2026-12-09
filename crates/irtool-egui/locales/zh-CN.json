@@ -627,12 +627,14 @@
       "suspicious": "可疑标记"
     },
     "stats": {
-      "collecting": "采集中",
-      "stopped": "已停止",
+      "collecting": "采集: 运行中",
+      "stopped": "采集: 未启动",
       "events": "事件",
       "duration": "时长",
-      "running": "运行中",
-      "not-running": "未运行"
+      "running": "Sysmon 运行中",
+      "not-running": "Sysmon 已安装（未运行）",
+      "not-installed": "Sysmon 未安装",
+      "checking": "Sysmon 检测中"
     },
     "config-dialog": {
       "title": "日志采集配置",

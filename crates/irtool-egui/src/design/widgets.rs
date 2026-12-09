@@ -101,19 +101,14 @@ pub fn count_chip(ui: &mut egui::Ui, label: &str, value: &str, tint: Color32, la
     ui.add_space(8.0);
 }
 
-/// 空态（spec §4 EmptyState）：44px 图标位 + 主文案 + 引导文案。
-pub fn empty_state(ui: &mut egui::Ui, pal: &Palette, icon_text: &str, title: &str, hint: &str) {
+/// 空态（spec §4 EmptyState）：44px 矢量图标位 + 主文案 + 引导文案（禁止裸 Unicode 字符防豆腐块）。
+pub fn empty_state(ui: &mut egui::Ui, pal: &Palette, ic: Icon, title: &str, hint: &str) {
     ui.vertical_centered(|ui| {
-        ui.add_space(28.0);
+        ui.add_space(40.0);
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-        let icon_col = pal.fg_tertiary.gamma_multiply(0.6);
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            icon_text,
-            FontId::proportional(36.0),
-            icon_col,
-        );
+        ui.painter()
+            .circle_filled(rect.center(), 22.0, pal.bg_subtle);
+        icon::draw(ui, ic, rect.center(), 22.0, pal.fg_tertiary.gamma_multiply(0.85));
         ui.add_space(10.0);
         ui.label(
             egui::RichText::new(title)
@@ -121,11 +116,14 @@ pub fn empty_state(ui: &mut egui::Ui, pal: &Palette, icon_text: &str, title: &st
                 .strong()
                 .color(pal.fg_secondary),
         );
-        ui.label(
-            egui::RichText::new(hint)
-                .font(fonts::body())
-                .color(pal.fg_tertiary),
-        );
+        if !hint.is_empty() {
+            ui.add_space(3.0);
+            ui.label(
+                egui::RichText::new(hint)
+                    .font(fonts::body())
+                    .color(pal.fg_tertiary),
+            );
+        }
     });
 }
 
@@ -228,7 +226,7 @@ pub fn dropdown_trigger(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// 统一搜索输入框（严格 30px 高、6px 圆角、内置 Search 图标、聚焦 accent 描边），
+/// 统一搜索输入框（严格 30px 高、6px 圆角、内置 Search 图标与有值清空钮、聚焦 accent 描边），
 /// 保证与工具栏内按钮/下拉同轴等高。
 pub fn search_input(
     ui: &mut egui::Ui,
@@ -237,25 +235,28 @@ pub fn search_input(
     hint: &str,
     pal: &Palette,
 ) -> egui::Response {
-    let inner_w = (width - 34.0).max(80.0);
+    let has_clear = !text.is_empty();
+    let clear_reserve = if has_clear { 20.0 } else { 0.0 };
+    let inner_w = (width - 36.0 - clear_reserve).max(48.0);
+    let mut cleared = false;
     let frame_resp = egui::Frame::new()
         .fill(pal.bg_elev1)
         .corner_radius(CornerRadius::same(metrics::RADIUS_CTRL))
         .stroke(Stroke::new(1.0, pal.border_ctrl))
         .inner_margin(Margin {
             left: 9,
-            right: 8,
+            right: 6,
             top: 0,
             bottom: 0,
         })
         .show(ui, |ui| {
             ui.set_min_height(metrics::CTRL_H - 2.0);
             ui.set_max_height(metrics::CTRL_H - 2.0);
-            ui.horizontal_centered(|ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                 icon::draw(ui, Icon::Search, ic_r.center(), 13.0, pal.fg_tertiary);
-                ui.add(
+                let resp = ui.add(
                     egui::TextEdit::singleline(text)
                         .frame(egui::Frame::NONE)
                         .desired_width(inner_w)
@@ -265,6 +266,79 @@ pub fn search_input(
                                 .font(fonts::table())
                                 .color(pal.fg_tertiary),
                         ),
+                );
+                if has_clear {
+                    let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                    if cresp.hovered() {
+                        ui.painter()
+                            .rect_filled(cr, CornerRadius::same(4), pal.hover);
+                    }
+                    icon::draw(
+                        ui,
+                        Icon::X,
+                        cr.center(),
+                        10.5,
+                        if cresp.hovered() { pal.fg_primary } else { pal.fg_tertiary },
+                    );
+                    if cresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        cleared = true;
+                    }
+                }
+                resp
+            })
+            .inner
+        });
+    let mut edit_resp = frame_resp.inner;
+    if cleared {
+        text.clear();
+        edit_resp.mark_changed();
+    }
+    let rect = frame_resp.response.rect;
+    let rad = CornerRadius::same(metrics::RADIUS_CTRL);
+    if edit_resp.has_focus() {
+        ui.painter()
+            .rect_stroke(rect, rad, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+    } else if frame_resp.response.hovered() || edit_resp.hovered() {
+        ui.painter()
+            .rect_stroke(rect, rad, Stroke::new(1.0, pal.border_strong), StrokeKind::Inside);
+    } else {
+        paint_ctrl_bottom_edge(ui.painter(), rect, pal.ctrl_bottom_edge);
+    }
+    edit_resp
+}
+
+/// 统一单行文本输入框（严格 30px 高、6px 圆角、聚焦 accent 描边），
+/// 与 `search_input` / `flat_button` / `dropdown` 同轴等高，用于域名/PID/数量/时间戳等工具栏字段。
+pub fn text_input(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    width: f32,
+    hint: &str,
+    mono: bool,
+    pal: &Palette,
+) -> egui::Response {
+    let inner_w = (width - 18.0).max(32.0);
+    let font = if mono { fonts::mono_table() } else { fonts::table() };
+    let frame_resp = egui::Frame::new()
+        .fill(pal.bg_elev1)
+        .corner_radius(CornerRadius::same(metrics::RADIUS_CTRL))
+        .stroke(Stroke::new(1.0, pal.border_ctrl))
+        .inner_margin(Margin {
+            left: 9,
+            right: 9,
+            top: 0,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            ui.set_min_height(metrics::CTRL_H - 2.0);
+            ui.set_max_height(metrics::CTRL_H - 2.0);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .frame(egui::Frame::NONE)
+                        .desired_width(inner_w)
+                        .font(font.clone())
+                        .hint_text(egui::RichText::new(hint).font(font).color(pal.fg_tertiary)),
                 )
             })
             .inner
@@ -282,6 +356,109 @@ pub fn search_input(
         paint_ctrl_bottom_edge(ui.painter(), rect, pal.ctrl_bottom_edge);
     }
     edit_resp
+}
+
+/// 分段切换控件（30px 高，`bg_subtle` 槽底 + 选中项悬浮 `bg_elev1` 卡片），用于 Chrome/Edge、列表/树等二元或少量互斥切换。
+pub fn segmented_control(ui: &mut egui::Ui, items: &[&str], active_idx: usize, pal: &Palette) -> Option<usize> {
+    let mut clicked = None;
+    egui::Frame::new()
+        .fill(pal.bg_subtle)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(metrics::RADIUS_CTRL))
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (i, &label) in items.iter().enumerate() {
+                    let is_active = i == active_idx;
+                    let fg = if is_active { pal.fg_primary } else { pal.fg_secondary };
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(label.to_string(), FontId::proportional(12.5), fg);
+                    let w = (galley.size().x + 22.0).max(52.0);
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, metrics::CTRL_H - 4.0), Sense::click());
+                    let p = ui.painter();
+                    let rad = CornerRadius::same(4);
+                    if is_active {
+                        p.rect_filled(rect, rad, pal.bg_elev1);
+                        p.rect_stroke(rect, rad, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+                    } else if resp.hovered() {
+                        p.rect_filled(rect, rad, pal.hover);
+                    }
+                    let text_col = if is_active {
+                        pal.accent
+                    } else if resp.hovered() {
+                        pal.fg_primary
+                    } else {
+                        pal.fg_secondary
+                    };
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(label.to_string(), FontId::proportional(12.5), text_col);
+                    p.galley(
+                        Pos2::new(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
+                        galley,
+                        text_col,
+                    );
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !is_active {
+                        clicked = Some(i);
+                    }
+                }
+            });
+        });
+    clicked
+}
+
+/// 轻量化下划线页签项（Design v2：36px 高，无重边框，激活态 2px accent 底线 + 主题色文字），
+/// 用于浏览器取证等二级导航页签，与上方按钮工具栏明确拉开视觉层次。
+pub fn tab_strip_item(
+    ui: &mut egui::Ui,
+    icon: Option<Icon>,
+    label: &str,
+    active: bool,
+    pal: &Palette,
+) -> egui::Response {
+    let fg = if active { pal.accent } else { pal.fg_secondary };
+    let font = FontId::proportional(12.5);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), fg);
+    let icon_w = if icon.is_some() { 13.5 + 6.0 } else { 0.0 };
+    let pad_x = 12.0;
+    let size = Vec2::new(galley.size().x + icon_w + pad_x * 2.0, 36.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+
+    if resp.hovered() && !active {
+        let hover_rect = rect.shrink2(Vec2::new(2.0, 4.0));
+        ui.painter()
+            .rect_filled(hover_rect, CornerRadius::same(metrics::RADIUS_CTRL), pal.hover);
+    }
+
+    let draw_fg = if active {
+        pal.accent
+    } else if resp.hovered() {
+        pal.fg_primary
+    } else {
+        pal.fg_secondary
+    };
+    let mut tx = rect.left() + pad_x;
+    if let Some(ic) = icon {
+        icon::draw(ui, ic, Pos2::new(tx + 6.75, rect.center().y), 13.5, draw_fg);
+        tx += 19.5;
+    }
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, draw_fg);
+    ui.painter()
+        .galley(Pos2::new(tx, rect.center().y - galley.size().y / 2.0), galley, draw_fg);
+
+    if active {
+        let bar_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + 8.0, rect.bottom() - 2.0),
+            Pos2::new(rect.right() - 8.0, rect.bottom()),
+        );
+        ui.painter().rect_filled(bar_rect, CornerRadius::same(1), pal.accent);
+    }
+
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// 全宽 1px 分隔线。

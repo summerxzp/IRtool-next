@@ -222,7 +222,7 @@ fn widget_samples(ui: &mut egui::Ui, pal: &Palette) {
             widgets::empty_state(
                 ui,
                 pal,
-                "◎",
+                crate::design::icon::Icon::Activity,
                 "暂无连接数据",
                 "调整过滤条件，或点击刷新 / 等待自动采集",
             );

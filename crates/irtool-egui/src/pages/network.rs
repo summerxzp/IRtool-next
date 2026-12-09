@@ -1623,7 +1623,7 @@ fn cmdline_status_badge(ui: &mut egui::Ui, pal: &Palette, status: CmdlineStatus)
 fn table_empty_state(ui: &mut egui::Ui, pal: &Palette) {
     let title = t!("network.empty.no-match");
     let hint = t!("network.empty.no-match-hint");
-    crate::design::widgets::empty_state(ui, pal, "⇄", title.as_ref(), hint.as_ref());
+    crate::design::widgets::empty_state(ui, pal, Icon::Activity, title.as_ref(), hint.as_ref());
 }
 
 /// 详情头部小型 26×26 图标钮（圆角 6px + tooltip + 手型光标）。

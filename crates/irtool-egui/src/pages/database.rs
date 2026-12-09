@@ -618,10 +618,13 @@ impl DatabasePageState {
                     .font(fonts::caption())
                     .color(pal.fg_tertiary),
             );
-            let pn_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.process_name)
-                    .desired_width(110.0)
-                    .hint_text(t!("database-search.toolbar.fuzzy-hint").as_ref()),
+            let pn_resp = widgets::text_input(
+                ui,
+                &mut self.process_name,
+                128.0,
+                t!("database-search.toolbar.fuzzy-hint").as_ref(),
+                false,
+                pal,
             );
             if pn_resp.changed() {
                 self.has_filters = self.compute_has_filters();
@@ -636,10 +639,13 @@ impl DatabasePageState {
                     .font(fonts::caption())
                     .color(pal.fg_tertiary),
             );
-            let kf_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.key_field)
-                    .desired_width(120.0)
-                    .hint_text(t!("database-search.toolbar.fuzzy-hint").as_ref()),
+            let kf_resp = widgets::text_input(
+                ui,
+                &mut self.key_field,
+                136.0,
+                t!("database-search.toolbar.fuzzy-hint").as_ref(),
+                false,
+                pal,
             );
             if kf_resp.changed() {
                 self.has_filters = self.compute_has_filters();
@@ -654,10 +660,12 @@ impl DatabasePageState {
                     .font(fonts::caption())
                     .color(pal.fg_tertiary),
             );
-            let st_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.search_text)
-                    .desired_width(140.0)
-                    .hint_text(t!("database-search.toolbar.raw-json-hint").as_ref()),
+            let st_resp = widgets::search_input(
+                ui,
+                &mut self.search_text,
+                180.0,
+                t!("database-search.toolbar.raw-json-hint").as_ref(),
+                pal,
             );
             if st_resp.changed() {
                 self.has_filters = self.compute_has_filters();
@@ -733,11 +741,7 @@ impl DatabasePageState {
                     .font(fonts::caption())
                     .color(pal.fg_tertiary),
             );
-            let limit_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.load_limit_input)
-                    .desired_width(64.0)
-                    .font(fonts::mono_table()),
-            );
+            let limit_resp = widgets::text_input(ui, &mut self.load_limit_input, 78.0, "1000", true, pal);
             if limit_resp.changed() {
                 if let Ok(v) = self.load_limit_input.trim().parse::<u32>() {
                     if v > 0 {
