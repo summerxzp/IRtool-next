@@ -298,6 +298,9 @@ impl TableShell {
         // 行/列间距全归零：egui_extras 的行距与列间缝都来自 item_spacing，
         // 任一非零都会把行背景（选中/risk 高亮）切成碎块。列间视觉间距由 CELL_PAD_X 提供。
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        // 去掉列间常驻竖线：egui_extras 常态读 noninteractive.bg_stroke，hover/拖拽读 hovered/active.bg_stroke，
+        // 置 NONE 后常态无竖线、鼠标悬停列边界时仍显示细腻拖拽参考线并保持列宽调整能力。
+        ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
         let table_clip = ui.clip_rect();
         let mut builder = TableBuilder::new(ui)
             .id_salt(self.id)

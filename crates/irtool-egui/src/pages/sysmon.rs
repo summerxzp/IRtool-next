@@ -876,57 +876,72 @@ impl SysmonPageState {
         if self.open_menu == Some(SLOT) {
             let popup_id = egui::Id::new("sysmon_type_popup");
             let popup_pos = egui::pos2(rect.left(), rect.bottom() + 6.0);
+            let menu_w = width.max(204.0);
             let popup = egui::Area::new(popup_id)
                 .order(egui::Order::Foreground)
                 .fixed_pos(popup_pos)
                 .constrain(true)
                 .show(ui.ctx(), |ui| {
-                    widgets::panel_frame(pal, egui::Margin::same(8)).show(ui, |ui| {
-                        ui.set_min_width(width.max(176.0));
-                        ui.set_max_height(280.0);
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .small_button(t!("log-collector.config-dialog.select-all").as_ref())
-                                    .clicked()
-                                {
-                                    for ty in &types {
-                                        self.event_type_filter.insert(ty.clone());
-                                    }
-                                    self.view_dirty = true;
-                                }
-                                if ui
-                                    .small_button(t!("log-collector.config-dialog.deselect-all").as_ref())
-                                    .clicked()
-                                {
-                                    self.event_type_filter.clear();
-                                    self.view_dirty = true;
-                                }
-                            });
-                            ui.add_space(4.0);
-                            widgets::separator(ui, pal.border);
-                            ui.add_space(4.0);
-
-                            if types.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(t!("log-collector.table.no-events").as_ref())
-                                        .font(fonts::caption())
-                                        .color(pal.fg_tertiary),
-                                );
-                            } else {
+                    widgets::popover_frame(pal, 6).show(ui, |ui| {
+                        ui.set_width(menu_w);
+                        ui.set_max_height(300.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if widgets::ghost_action_button(
+                                ui,
+                                t!("log-collector.config-dialog.select-all").as_ref(),
+                                pal.accent,
+                                pal,
+                            )
+                            .clicked()
+                            {
                                 for ty in &types {
-                                    let mut checked = self.event_type_filter.contains(ty);
-                                    if ui.checkbox(&mut checked, ty.label()).changed() {
-                                        if checked {
-                                            self.event_type_filter.insert(ty.clone());
-                                        } else {
-                                            self.event_type_filter.remove(ty);
-                                        }
-                                        self.view_dirty = true;
-                                    }
+                                    self.event_type_filter.insert(ty.clone());
                                 }
+                                self.view_dirty = true;
+                            }
+                            if widgets::ghost_action_button(
+                                ui,
+                                t!("log-collector.config-dialog.deselect-all").as_ref(),
+                                pal.fg_secondary,
+                                pal,
+                            )
+                            .clicked()
+                            {
+                                self.event_type_filter.clear();
+                                self.view_dirty = true;
                             }
                         });
+                        ui.add_space(2.0);
+                        widgets::separator(ui, pal.border);
+                        ui.add_space(2.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("sysmon_type_popup_scroll")
+                            .max_height(248.0)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                if types.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(t!("log-collector.table.no-events").as_ref())
+                                            .font(fonts::caption())
+                                            .color(pal.fg_tertiary),
+                                    );
+                                } else {
+                                    for ty in &types {
+                                        let checked = self.event_type_filter.contains(ty);
+                                        if widgets::multi_select_item(ui, ty.label(), checked, menu_w, pal) {
+                                            if checked {
+                                                self.event_type_filter.remove(ty);
+                                            } else {
+                                                self.event_type_filter.insert(ty.clone());
+                                            }
+                                            self.view_dirty = true;
+                                        }
+                                    }
+                                }
+                            });
                     });
                 });
 

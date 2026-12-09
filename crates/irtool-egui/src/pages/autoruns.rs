@@ -912,56 +912,74 @@ impl AutorunsPageState {
 
         if self.open_menu == Some(SLOT) {
             let popup_id = egui::Id::new("autoruns_cat_popup");
-            let popup_pos = egui::pos2(rect.left(), rect.bottom() + 6.0);
+            let popup_pos = egui::pos2(rect.left(), rect.bottom() + 5.0);
             let categories = self.categories.clone();
+            let menu_w = width.max(196.0);
             let popup = egui::Area::new(popup_id)
                 .order(egui::Order::Foreground)
                 .fixed_pos(popup_pos)
                 .constrain(true)
                 .show(ui.ctx(), |ui| {
-                    widgets::panel_frame(pal, egui::Margin::same(8)).show(ui, |ui| {
-                        ui.set_min_width(width.max(176.0));
-                        ui.set_max_height(280.0);
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.small_button(t!("autoruns.toolbar.select-all").as_ref()).clicked() {
-                                    for cat in &categories {
-                                        self.category_filter.insert(cat.clone());
-                                    }
-                                    self.view_dirty = true;
-                                }
-                                if ui
-                                    .small_button(t!("autoruns.toolbar.deselect-all").as_ref())
-                                    .clicked()
-                                {
-                                    self.category_filter.clear();
-                                    self.view_dirty = true;
-                                }
-                            });
-                            ui.add_space(4.0);
-                            widgets::separator(ui, pal.border);
-                            ui.add_space(4.0);
-
-                            if categories.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(t!("autoruns.table.empty-title").as_ref())
-                                        .font(fonts::caption())
-                                        .color(pal.fg_tertiary),
-                                );
-                            } else {
+                    widgets::popover_frame(pal, 6).show(ui, |ui| {
+                        ui.set_width(menu_w);
+                        ui.set_max_height(300.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if widgets::ghost_action_button(
+                                ui,
+                                t!("autoruns.toolbar.select-all").as_ref(),
+                                pal.accent,
+                                pal,
+                            )
+                            .clicked()
+                            {
                                 for cat in &categories {
-                                    let mut checked = self.category_filter.contains(cat);
-                                    if ui.checkbox(&mut checked, cat).changed() {
-                                        if checked {
-                                            self.category_filter.insert(cat.clone());
-                                        } else {
-                                            self.category_filter.remove(cat);
-                                        }
-                                        self.view_dirty = true;
-                                    }
+                                    self.category_filter.insert(cat.clone());
                                 }
+                                self.view_dirty = true;
+                            }
+                            if widgets::ghost_action_button(
+                                ui,
+                                t!("autoruns.toolbar.deselect-all").as_ref(),
+                                pal.fg_secondary,
+                                pal,
+                            )
+                            .clicked()
+                            {
+                                self.category_filter.clear();
+                                self.view_dirty = true;
                             }
                         });
+                        ui.add_space(2.0);
+                        widgets::separator(ui, pal.border);
+                        ui.add_space(2.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("autoruns_cat_popup_scroll")
+                            .max_height(248.0)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                if categories.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(t!("autoruns.table.empty-title").as_ref())
+                                            .font(fonts::caption())
+                                            .color(pal.fg_tertiary),
+                                    );
+                                } else {
+                                    for cat in &categories {
+                                        let checked = self.category_filter.contains(cat);
+                                        if widgets::multi_select_item(ui, cat, checked, menu_w, pal) {
+                                            if checked {
+                                                self.category_filter.remove(cat);
+                                            } else {
+                                                self.category_filter.insert(cat.clone());
+                                            }
+                                            self.view_dirty = true;
+                                        }
+                                    }
+                                }
+                            });
                     });
                 });
 

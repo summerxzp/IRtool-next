@@ -327,13 +327,26 @@ fn p8_design_v2_shell_light_dark_and_modal() {
             fixture,
         );
 
-    // Light mode baseline + click a row to show 3px left selection bar
+    // Light mode baseline + click a row to show 3px left selection bar + no vertical column dividers
     dtheme::init(dtheme::ThemeMode::Light);
     dtheme::apply(&harness.ctx);
     harness.run_steps(3);
     harness.root().get_by_label("FlClashCore.exe").click();
     harness.run_steps(2);
     save_shot(&mut harness, "01_network_light.png");
+
+    // Capture snug single-select dropdown ("全部协议")
+    harness.root().get_by_label("全部协议").click();
+    harness.run_steps(2);
+    save_shot(&mut harness, "05_proto_dropdown.png");
+
+    // Capture upgraded multi-select checkbox dropdown ("全部状态")
+    harness.root().get_by_label("全部状态").click();
+    harness.run_steps(2);
+    save_shot(&mut harness, "06_state_multiselect.png");
+    // Close multi-select by clicking trigger again
+    harness.root().get_by_label("全部状态").click();
+    harness.run_steps(2);
 
     // Light mode unified modal
     harness.state_mut().modal_open = true;

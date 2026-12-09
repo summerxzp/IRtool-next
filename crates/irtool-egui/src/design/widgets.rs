@@ -395,46 +395,121 @@ fn show_menu<S: AsRef<str>>(
         .fixed_pos(Pos2::new(btn.left(), btn.bottom() + 5.0))
         .show(ctx, |ui| {
             popover_frame(pal, 4).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.set_min_width(btn.width() + 24.0);
-                    for (i, item) in model.iter().enumerate() {
-                        let sel = i == current;
-                        let (row, rresp) =
-                            ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
-                        let pr = ui.painter_at(row);
-                        let item_rad = CornerRadius::same(metrics::RADIUS_CTRL);
-                        if sel {
-                            pr.rect_filled(row, item_rad, pal.selected.bg);
-                        } else if rresp.hovered() {
-                            pr.rect_filled(row, item_rad, pal.hover);
-                        }
-                        let fg = if sel { pal.accent } else { pal.fg_primary };
-                        let galley =
-                            pr.layout_no_wrap(item.as_ref().to_string(), FontId::proportional(12.0), fg);
-                        pr.galley(
-                            Pos2::new(row.left() + 9.0, row.center().y - galley.size().y / 2.0),
-                            galley,
-                            fg,
-                        );
-                        if sel {
-                            icon::draw(
-                                ui,
-                                Icon::Check,
-                                Pos2::new(row.right() - 14.0, row.center().y),
-                                12.0,
-                                pal.accent,
-                            );
-                        }
-                        rresp.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, item.as_ref())
-                        });
-                        if rresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            selected = Some(i);
-                        }
+                ui.spacing_mut().item_spacing.y = 2.0;
+                // 按选项实际文本宽与触发按钮宽取紧致宽度（避免 Area 内 available_width() 撑宽到半屏）
+                let font = FontId::proportional(12.0);
+                let max_text_w = model
+                    .iter()
+                    .map(|item| {
+                        ui.painter()
+                            .layout_no_wrap(item.as_ref().to_string(), font.clone(), pal.fg_primary)
+                            .size()
+                            .x
+                    })
+                    .fold(0.0_f32, f32::max);
+                let menu_w = (max_text_w + 42.0).max(btn.width()).clamp(112.0, 260.0);
+                ui.set_width(menu_w);
+
+                for (i, item) in model.iter().enumerate() {
+                    let sel = i == current;
+                    let (row, rresp) = ui.allocate_exact_size(Vec2::new(menu_w, 28.0), Sense::click());
+                    let pr = ui.painter_at(row);
+                    let item_rad = CornerRadius::same(metrics::RADIUS_CTRL);
+                    if sel {
+                        pr.rect_filled(row, item_rad, pal.selected.bg);
+                    } else if rresp.hovered() {
+                        pr.rect_filled(row, item_rad, pal.hover);
                     }
-                });
+                    let fg = if sel { pal.accent } else { pal.fg_primary };
+                    let galley = pr.layout_no_wrap(item.as_ref().to_string(), font.clone(), fg);
+                    pr.galley(
+                        Pos2::new(row.left() + 9.0, row.center().y - galley.size().y / 2.0),
+                        galley,
+                        fg,
+                    );
+                    if sel {
+                        icon::draw(
+                            ui,
+                            Icon::Check,
+                            Pos2::new(row.right() - 14.0, row.center().y),
+                            12.0,
+                            pal.accent,
+                        );
+                    }
+                    rresp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, item.as_ref())
+                    });
+                    if rresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        selected = Some(i);
+                    }
+                }
+            });
         });
     selected
+}
+
+/// 多选下拉弹层内的单行复选项（Design v2：28px 高、圆角 6px hover、15×15 自绘精致复选框 + 对勾）。
+/// 返回是否在本帧发生点击切换（调用方自行反转状态）。
+pub fn multi_select_item(
+    ui: &mut egui::Ui,
+    label: &str,
+    checked: bool,
+    width: f32,
+    pal: &Palette,
+) -> bool {
+    let (row, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let p = ui.painter_at(row);
+    let item_rad = CornerRadius::same(metrics::RADIUS_CTRL);
+    if resp.hovered() {
+        p.rect_filled(row, item_rad, pal.hover);
+    }
+
+    let box_rect = Rect::from_center_size(Pos2::new(row.left() + 16.0, row.center().y), Vec2::splat(15.0));
+    let box_rad = CornerRadius::same(4);
+    if checked {
+        p.rect_filled(box_rect, box_rad, pal.accent);
+        icon::draw(ui, Icon::Check, box_rect.center(), 10.5, pal.on_accent);
+    } else {
+        p.rect_filled(box_rect, box_rad, pal.bg_elev1);
+        p.rect_stroke(
+            box_rect,
+            box_rad,
+            Stroke::new(1.0, if resp.hovered() { pal.border_strong } else { pal.border_ctrl }),
+            StrokeKind::Inside,
+        );
+    }
+
+    let fg = if checked { pal.fg_primary } else { pal.fg_secondary };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(12.0), fg);
+    ui.painter().galley(
+        Pos2::new(box_rect.right() + 8.0, row.center().y - galley.size().y / 2.0),
+        galley,
+        fg,
+    );
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, label));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// 轻量化文本操作钮（用于多选弹层顶部「全选 / 清空」等轻量动作）。
+pub fn ghost_action_button(ui: &mut egui::Ui, label: &str, fg: Color32, pal: &Palette) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(11.5), fg);
+    let size = Vec2::new(galley.size().x + 14.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), pal.hover);
+    }
+    ui.painter().galley(
+        Pos2::new(rect.left() + 7.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        fg,
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// 图标钮（30×30，圆角 6，hover 软底，tooltip + 手型光标）。

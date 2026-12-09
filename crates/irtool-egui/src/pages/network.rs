@@ -650,7 +650,8 @@ impl NetworkPageState {
     fn render_toolbar(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
         let pal = dtheme::palette();
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
             // 暂停 / 恢复（主按钮：accent 底 + 图标，对齐 React 版）
             let (pause_label, pause_icon) = if self.paused {
                 (t!("network.toolbar.resume").to_string(), Icon::Play)
@@ -705,10 +706,10 @@ impl NetworkPageState {
             // 状态多选下拉（保留多选语义）
             self.render_state_dropdown(ui, &pal);
 
-            // 弹性搜索框（Design v2 统一 30px 等高搜索框，预留右侧按钮空间防 1280px 裁切）
+            // 弹性搜索框（Design v2 统一 30px 等高搜索框，1280px 单行不孤立换行，开右详情时自动折行）
             let placeholder = t!("network.toolbar.search-placeholder");
-            let reserved = 540.0;
-            let search_w = (ui.available_width() - reserved).clamp(160.0, 260.0);
+            let reserved = 610.0;
+            let search_w = (ui.available_width() - reserved).clamp(150.0, 240.0);
             let search_resp = widgets::search_input(ui, &mut self.search, search_w, placeholder.as_ref(), &pal);
             if search_resp.changed() {
                 self.view_dirty = true;
@@ -846,14 +847,19 @@ impl NetworkPageState {
         };
 
         let state_btn = widgets::dropdown_trigger(ui, &state_label, 108.0, self.state_dropdown_open, pal);
-        if state_btn.clicked() {
+        let clicked = state_btn.clicked();
+        if clicked {
             self.state_dropdown_open = !self.state_dropdown_open;
+            if self.state_dropdown_open {
+                self.open_menu = None;
+            }
         }
         let btn_rect = state_btn.rect;
 
         if self.state_dropdown_open {
             let popup_id = egui::Id::new("net_state_popup");
             let popup_pos = egui::pos2(btn_rect.left(), btn_rect.bottom() + 5.0);
+            let menu_w = btn_rect.width().max(176.0);
 
             let response = egui::Area::new(popup_id)
                 .order(egui::Order::Foreground)
@@ -861,40 +867,65 @@ impl NetworkPageState {
                 .constrain(true)
                 .show(ui.ctx(), |ui| {
                     widgets::popover_frame(pal, 6).show(ui, |ui| {
-                        ui.set_min_width(btn_rect.width().max(168.0));
-                        ui.set_max_height(280.0);
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.small_button(t!("network.toolbar.select-all").as_ref()).clicked() {
-                                    self.state_filter = ALL_STATES.iter().copied().collect();
-                                    self.view_dirty = true;
-                                }
-                                if ui.small_button(t!("network.toolbar.clear-all").as_ref()).clicked() {
-                                    self.state_filter.clear();
-                                    self.view_dirty = true;
-                                }
-                            });
-                            widgets::separator(ui, pal.border);
-
-                            for state in ALL_STATES {
-                                let mut checked = self.state_filter.contains(state);
-                                let resp = ui.checkbox(&mut checked, state.as_str());
-                                if resp.changed() {
-                                    if checked {
-                                        self.state_filter.insert(*state);
-                                    } else {
-                                        self.state_filter.remove(state);
-                                    }
-                                    self.view_dirty = true;
-                                }
+                        ui.set_width(menu_w);
+                        ui.set_max_height(300.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if widgets::ghost_action_button(
+                                ui,
+                                t!("network.toolbar.select-all").as_ref(),
+                                pal.accent,
+                                pal,
+                            )
+                            .clicked()
+                            {
+                                self.state_filter = ALL_STATES.iter().copied().collect();
+                                self.view_dirty = true;
+                            }
+                            if widgets::ghost_action_button(
+                                ui,
+                                t!("network.toolbar.clear-all").as_ref(),
+                                pal.fg_secondary,
+                                pal,
+                            )
+                            .clicked()
+                            {
+                                self.state_filter.clear();
+                                self.view_dirty = true;
                             }
                         });
+                        ui.add_space(2.0);
+                        widgets::separator(ui, pal.border);
+                        ui.add_space(2.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("net_state_popup_scroll")
+                            .max_height(248.0)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                for state in ALL_STATES {
+                                    let checked = self.state_filter.contains(state);
+                                    if widgets::multi_select_item(ui, state.as_str(), checked, menu_w, pal) {
+                                        if checked {
+                                            self.state_filter.remove(state);
+                                        } else {
+                                            self.state_filter.insert(*state);
+                                        }
+                                        self.view_dirty = true;
+                                    }
+                                }
+                            });
                     });
                 });
 
-            // 点击外部关闭
-            if ui.input(|i| i.pointer.any_click()) && !response.response.hovered() && !state_btn.hovered() {
+            // 几何矩形命中判断（点击子复选项时不误关弹层）
+            let clicked_outside = !clicked
+                && ui.input(|i| i.pointer.any_click())
+                && ui
+                    .input(|i| i.pointer.interact_pos())
+                    .is_some_and(|pos| !response.response.rect.contains(pos) && !btn_rect.contains(pos));
+            if clicked_outside {
                 self.state_dropdown_open = false;
             }
         }
@@ -1116,21 +1147,38 @@ impl NetworkPageState {
                     }
                 }
 
-                // 动作区
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
+                // 动作区（Design v2 统一 30px 胶囊按钮组）
+                ui.add_space(10.0);
+                widgets::separator(ui, pal.border);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(egui::Button::new(
-                            egui::RichText::new(t!("network.context-menu.kill").as_ref())
-                                .color(pal.danger.fg),
-                        ))
-                        .clicked()
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if widgets::flat_button(
+                        ui,
+                        Some(Icon::X),
+                        t!("network.context-menu.kill").as_ref(),
+                        pal.danger.bg,
+                        pal.hover,
+                        pal.danger.fg,
+                        Some(pal.danger.border),
+                        true,
+                    )
+                    .clicked()
                     {
                         self.request_kill(conn.pid);
                     }
-                    if ui.button(t!("network.detail.refresh-cmdline").as_ref()).clicked() {
+                    if widgets::flat_button(
+                        ui,
+                        Some(Icon::Refresh),
+                        t!("network.detail.refresh-cmdline").as_ref(),
+                        pal.bg_elev1,
+                        pal.hover,
+                        pal.fg_primary,
+                        Some(pal.border_ctrl),
+                        true,
+                    )
+                    .clicked()
+                    {
                         let svc_ctx = ctx.clone();
                         let pid = conn.pid;
                         rt.spawn(async move {
