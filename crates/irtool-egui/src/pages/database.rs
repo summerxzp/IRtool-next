@@ -460,15 +460,11 @@ impl DatabasePageState {
             self.rebuild_view();
         }
 
-        // 1. 胶囊筛选工具栏（两行清晰分层，右详情展开亦不溢出）
-        egui::Frame::new()
-            .fill(pal.bg_elev1)
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                self.render_toolbar(ui, ctx, rt, &pal);
-            });
-        widgets::separator(ui, pal.border);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        // 1. 胶囊筛选工具栏（Design v2 对称上下 8px 内边距 + 1px 底线）
+        widgets::toolbar_bar(ui, &pal, |ui| {
+            self.render_toolbar(ui, ctx, rt, &pal);
+        });
 
         // 2. 反馈横幅（导出 / 清空）
         if self.feedback.is_some() {

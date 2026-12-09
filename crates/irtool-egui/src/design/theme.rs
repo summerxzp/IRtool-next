@@ -219,11 +219,11 @@ pub fn cycle(ctx: &Context) -> ThemeMode {
 
 static FONTS_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// 壳面板（顶栏/状态栏）frame：elev-1 底、无边框无阴影；与其他区域的分隔
-/// 由 Panel 的 `show_separator_line(true)` 提供（线色 = noninteractive bg_stroke = border）。
+/// 壳面板（顶栏 / 侧栏 / 状态栏）frame：采用冷灰 `bg_base` 底色、无边框无阴影，
+/// 与 `bg_elev1` 主画布形成克制明度分层。
 pub fn shell_panel_frame(inner_margin: egui::Margin) -> egui::Frame {
     egui::Frame::new()
-        .fill(palette().bg_elev1)
+        .fill(palette().bg_base)
         .inner_margin(inner_margin)
         .outer_margin(egui::Margin::ZERO)
         .stroke(egui::Stroke::NONE)
@@ -236,32 +236,74 @@ fn widget_visuals(w: &mut WidgetVisuals, bg: Color32, fg: Color32, stroke: Strok
     w.weak_bg_fill = bg;
     w.fg_stroke = Stroke::new(1.0, fg);
     w.bg_stroke = stroke;
-    w.corner_radius = CornerRadius::same(6);
+    w.corner_radius = CornerRadius::same(super::tokens::metrics::RADIUS_CTRL);
     w.expansion = 0.0;
 }
 
-/// 由 Palette 生成一套完整 egui Style（视觉决策搬运自 demo theme::apply，P2 定稿基准）。
+/// 由 Palette 生成一套完整 egui Style（Design v2：统一圆角、柔和阴影、对称内边距与清晰控件边框）。
 fn style_from(pal: &Palette) -> egui::Style {
+    use super::tokens::metrics;
     let mut style = egui::Style::default();
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.interact_size.y = 20.0;
+    style.spacing.window_margin = egui::Margin::same(metrics::MODAL_PAD);
+    style.spacing.menu_margin = egui::Margin::same(4);
+
     let v = &mut style.visuals;
     v.dark_mode = pal.dark;
     v.panel_fill = pal.bg_elev1;
     v.window_fill = pal.bg_elev1;
-    v.extreme_bg_color = pal.bg_base;
+    v.extreme_bg_color = pal.bg_elev1;
     v.faint_bg_color = pal.hover;
     v.hyperlink_color = pal.accent;
-    // 选中高亮 = selected.bg（accent 12% alpha，React 版 accent-soft 的对齐实现）
     v.selection.bg_fill = pal.selected.bg;
     v.selection.stroke = Stroke::new(1.0, pal.accent);
-    v.window_stroke = Stroke::new(1.0, pal.border);
-    // 与 demo 的差异登记：demo 的 noninteractive 前景为 fg-secondary，此处取
-    // fg-primary——主项目页面存在大量无显式配色的 ui.label，旧版主题以
-    // override_text_color=FG_PRIMARY 兜底，保持正文主色可读性。
-    widget_visuals(&mut v.widgets.noninteractive, pal.bg_elev1, pal.fg_primary, Stroke::new(1.0, pal.border));
-    widget_visuals(&mut v.widgets.inactive, Color32::TRANSPARENT, pal.fg_primary, Stroke::NONE);
-    widget_visuals(&mut v.widgets.hovered, pal.hover, pal.fg_primary, Stroke::NONE);
-    widget_visuals(&mut v.widgets.active, pal.hover, pal.accent, Stroke::NONE);
-    widget_visuals(&mut v.widgets.open, Color32::TRANSPARENT, pal.fg_primary, Stroke::NONE);
+    v.window_stroke = Stroke::new(1.0, pal.border_strong);
+    v.window_corner_radius = CornerRadius::same(metrics::RADIUS_MODAL);
+    v.menu_corner_radius = CornerRadius::same(metrics::RADIUS_POPOVER);
+    v.window_shadow = egui::Shadow {
+        offset: [0, 10],
+        blur: 28,
+        spread: 0,
+        color: pal.shadow_color,
+    };
+    v.popup_shadow = egui::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: pal.shadow_color,
+    };
+
+    widget_visuals(
+        &mut v.widgets.noninteractive,
+        pal.bg_elev1,
+        pal.fg_primary,
+        Stroke::new(1.0, pal.border),
+    );
+    widget_visuals(
+        &mut v.widgets.inactive,
+        pal.bg_elev1,
+        pal.fg_primary,
+        Stroke::new(1.0, pal.border_ctrl),
+    );
+    widget_visuals(
+        &mut v.widgets.hovered,
+        pal.hover,
+        pal.fg_primary,
+        Stroke::new(1.0, pal.border_strong),
+    );
+    widget_visuals(
+        &mut v.widgets.active,
+        pal.hover,
+        pal.accent,
+        Stroke::new(1.0, pal.accent),
+    );
+    widget_visuals(
+        &mut v.widgets.open,
+        pal.bg_elev1,
+        pal.fg_primary,
+        Stroke::new(1.0, pal.border_strong),
+    );
     style
 }
 

@@ -576,8 +576,8 @@ impl WorkspacePageState {
             self.trigger_refresh(ctx, rt);
         }
 
+        ui.spacing_mut().item_spacing.y = 0.0;
         self.render_toolbar(ui, ctx, rt, &pal);
-        widgets::separator(ui, pal.border);
 
         // 成功反馈横幅
         if let Some(fb) = self.last_feedback.clone() {
@@ -648,13 +648,9 @@ impl WorkspacePageState {
         let mut do_export = false;
         let mut do_refresh = false;
 
-        egui::Frame::new()
-            .fill(pal.bg_elev1)
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        widgets::toolbar_bar(ui, pal, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
 
                     // 弹性搜索框（Enter 触发搜索）
                     {

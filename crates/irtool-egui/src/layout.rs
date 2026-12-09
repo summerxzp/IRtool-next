@@ -4,12 +4,11 @@ use crate::app::IrtoolApp;
 use crate::design::fonts;
 use crate::design::icon::{self as design_icon, Icon};
 use crate::design::theme as dtheme;
-use crate::design::tokens::Palette;
+use crate::design::tokens::{metrics, Palette};
 use crate::nav::Page;
-use crate::theme;
 
-/// 导航钮边长（rail_btn / rail_centered 共用）。
-const RAIL_BTN: f32 = 42.0;
+/// 导航钮边长（方案 A 浮卡风格：38×38，圆角 8）。
+const RAIL_BTN: f32 = metrics::RAIL_BTN;
 
 /// 无边框窗口 8 向边缘 resize 热区宽度（顶栏避让与边缘检测共享单一真源）。
 pub(crate) const RESIZE_EDGE: f32 = 6.0;
@@ -118,45 +117,54 @@ impl IrtoolApp {
     /// 2. 非最大化时避让顶部/左侧 resize 热区（`RESIZE_TOP_EDGE` / `RESIZE_EDGE`），避免竞争。
     pub fn render_topbar(&mut self, ui: &mut egui::Ui) {
         let pal = dtheme::palette();
-        ui.set_min_height(theme::TOPBAR_HEIGHT);
+        ui.set_min_height(metrics::TOPBAR_H);
 
-        let outer_rect = ui.max_rect().expand2(Vec2::new(12.0, 6.0));
+        let outer_rect = ui.max_rect();
         let mut controls_left = outer_rect.right();
 
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
+            ui.add_space(12.0);
 
-            // Logo + version
+            // Brand Shield 徽标 + 应用名 + 版本
+            let (logo_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+            ui.painter()
+                .rect_filled(logo_r, egui::CornerRadius::same(4), pal.accent);
+            design_icon::draw(ui, Icon::Shield, logo_r.center(), 11.0, pal.on_accent);
+
             self.ui_label(
                 ui,
                 egui::RichText::new("IRtool")
-                    .font(fonts::section())
+                    .font(fonts::body())
                     .strong()
                     .color(pal.fg_primary),
             );
             self.ui_label(
                 ui,
                 egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .font(fonts::caption())
+                    .font(fonts::mono_caption())
                     .color(pal.fg_tertiary),
             );
 
-            ui.separator();
+            // 精致 1px×14px 竖分隔线
+            let (sep_r, _) = ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
+            ui.painter().rect_filled(sep_r, 0.0, pal.border);
 
-            // Admin chip（demo env_chip：状态点 + 次级文字）
+            // Admin chip（状态点 + 次级文字）
             let admin_text = if self.is_admin {
                 rust_i18n::t!("status.admin")
             } else {
                 rust_i18n::t!("status.non-admin")
             };
-            let (admin_text_ref, admin_dot) = (&admin_text, if self.is_admin { pal.success.fg } else { pal.warning.fg });
+            let (admin_text_ref, admin_dot) =
+                (&admin_text, if self.is_admin { pal.success.fg } else { pal.warning.fg });
             Self::dot_chip(ui, &pal, admin_text_ref, admin_dot);
 
-            // ── 窗口控制（右到左：关闭/最大化/最小化/主题）──
+            // ── 窗口控制（右到左：关闭/最大化/最小化 满高贴右缘，主题切换带 6px 间距）──
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let btn_w = 42.0;
-                let btn_h = theme::TOPBAR_HEIGHT - 4.0;
+                let btn_w = metrics::WIN_CTRL_W;
+                let btn_h = metrics::TOPBAR_H;
 
                 // 关闭（走 close 拦截：后台监控时弹确认，hover 红底白叉）
                 let (crect, cresp) = ui.allocate_exact_size(Vec2::new(btn_w, btn_h), Sense::click());
@@ -222,6 +230,7 @@ impl IrtoolApp {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
 
+                ui.add_space(6.0);
                 let theme_resp = self.theme_toggle(ui);
                 controls_left = theme_resp.rect.left();
                 if theme_resp.clicked() {
@@ -292,18 +301,22 @@ impl IrtoolApp {
             .on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
-    /// Render the navigation rail（P5 视觉返工）：
-    /// - 整行响应 + 视觉块以整行中心绘制（数学绝对居中，不依赖 available_width 垫片）
-    /// - 展开/收起两态（展开 = 图标 + 文字；收起 = 纯图标 + tooltip）
-    /// - 分组对齐 React 版：主导航 5 项 / 次级组（后台监控、数据库检索）/ 设置沉底
+    /// Render the navigation rail（Design v2 · 方案 A 极简浮卡风格）：
+    /// - 冷灰 `bg_base` 壳底 + 38×38 圆角 8px 按钮，上下 8px 对称留白；
+    /// - 选中态为抬升 `nav_active_bg` 卡片 + 1px `border` 描边 + `accent` 图标文字（无粗竖条）。
     pub fn render_sidebar(&mut self, ui: &mut egui::Ui) {
         let pal = dtheme::palette();
         let expanded = self.sidebar_expanded;
-        ui.add_space(10.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add_space(8.0);
 
         // 展开 / 收起 toggle（panel-left 图标）
         let toggle_icon = if expanded { Icon::PanelLeftOpen } else { Icon::PanelLeft };
-        let toggle_tip = if expanded { rust_i18n::t!("shell.sidebar.collapse") } else { rust_i18n::t!("shell.sidebar.expand") };
+        let toggle_tip = if expanded {
+            rust_i18n::t!("shell.sidebar.collapse")
+        } else {
+            rust_i18n::t!("shell.sidebar.expand")
+        };
         if Self::rail_row(ui, &pal, toggle_icon, &toggle_tip, false, expanded).clicked() {
             self.sidebar_expanded = !self.sidebar_expanded;
         }
@@ -316,16 +329,18 @@ impl IrtoolApp {
 
         // 沉底区（bottom_up 逆序渲染）：设置 ← 分隔线 ← 次级组 ← 分隔线
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            ui.add_space(10.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space(8.0);
             self.rail_item_page(ui, &pal, Page::Settings, expanded);
-            ui.add_space(4.0);
-            Self::rail_sep(ui, &pal);
-            ui.add_space(4.0);
+            ui.add_space(6.0);
+            Self::rail_sep(ui, &pal, expanded);
+            ui.add_space(6.0);
             for page in Page::SECONDARY.iter().rev() {
                 self.rail_item_page(ui, &pal, *page, expanded);
                 ui.add_space(4.0);
             }
-            Self::rail_sep(ui, &pal);
+            ui.add_space(2.0);
+            Self::rail_sep(ui, &pal, expanded);
         });
     }
 
@@ -337,13 +352,15 @@ impl IrtoolApp {
         }
     }
 
-    fn rail_sep(ui: &mut egui::Ui, pal: &Palette) {
-        let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().rect_filled(rect, 0.0, pal.border);
+    fn rail_sep(ui: &mut egui::Ui, pal: &Palette, expanded: bool) {
+        let full_w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(full_w, 1.0), Sense::hover());
+        let line_w = if expanded { (full_w - 20.0).max(20.0) } else { 28.0 };
+        let line = egui::Rect::from_center_size(rect.center(), Vec2::new(line_w, 1.0));
+        ui.painter().rect_filled(line, 0.0, pal.border);
     }
 
-    /// 导航行：整行响应（宽 = rail 内容宽），视觉块 42×42 以整行中心绘制；
-    /// 展开态图标固定左侧 42px 区 + 文字跟随。返回 Response 供调用方处理点击。
+    /// 导航行（方案 A 浮卡样式）：收起态 38×38 圆角 8px 数学居中；展开态左右各缩进 8px。
     fn rail_row(
         ui: &mut egui::Ui,
         pal: &Palette,
@@ -353,29 +370,28 @@ impl IrtoolApp {
         expanded: bool,
     ) -> egui::Response {
         let full_w = ui.available_width();
-        let (full, resp) = ui.allocate_exact_size(egui::Vec2::new(full_w, RAIL_BTN), Sense::click());
-        // 高亮块：收起态 42 方块居中；展开态整行（含图标+文字区）
+        let (full, resp) = ui.allocate_exact_size(Vec2::new(full_w, RAIL_BTN), Sense::click());
         let btn = if expanded {
-            full
+            egui::Rect::from_min_max(
+                egui::pos2(full.left() + 8.0, full.top()),
+                egui::pos2(full.right() - 8.0, full.bottom()),
+            )
         } else {
-            egui::Rect::from_center_size(full.center(), egui::Vec2::splat(RAIL_BTN))
+            egui::Rect::from_center_size(full.center(), Vec2::splat(RAIL_BTN))
         };
+        let rad = egui::CornerRadius::same(metrics::RADIUS_NAV);
         if active {
-            ui.painter().rect_filled(btn, egui::CornerRadius::same(10), pal.selected.bg);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(btn, egui::CornerRadius::same(10), pal.hover);
-        }
-        if active {
-            // 左缘指示条（贴 rail 左缘）
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(
-                    egui::pos2(full.left() + 3.0, full.center().y - 10.0),
-                    egui::Vec2::new(3.0, 20.0),
-                ),
-                2.0,
-                pal.accent,
+            ui.painter().rect_filled(btn, rad, pal.nav_active_bg);
+            ui.painter().rect_stroke(
+                btn,
+                rad,
+                egui::Stroke::new(1.0, pal.border),
+                egui::StrokeKind::Inside,
             );
+        } else if resp.hovered() {
+            ui.painter().rect_filled(btn, rad, pal.hover);
         }
+
         let col = if active {
             pal.accent
         } else if resp.hovered() {
@@ -384,20 +400,21 @@ impl IrtoolApp {
             pal.fg_secondary
         };
         let icon_center = if expanded {
-            egui::pos2(full.left() + RAIL_BTN / 2.0, full.center().y)
+            egui::pos2(btn.left() + 19.0, btn.center().y)
         } else {
-            full.center()
+            btn.center()
         };
-        design_icon::draw(ui, icon, icon_center, 20.0, col);
+        design_icon::draw(ui, icon, icon_center, 18.0, col);
         if expanded {
             ui.painter().text(
-                egui::pos2(full.left() + RAIL_BTN + 10.0, full.center().y),
+                egui::pos2(btn.left() + 38.0, btn.center().y),
                 egui::Align2::LEFT_CENTER,
                 label,
                 fonts::control(),
                 col,
             );
         }
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
         if expanded {
             resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         } else {
@@ -414,7 +431,7 @@ mod tests {
 
     const WIN_W: f32 = 1000.0;
     const WIN_H: f32 = 700.0;
-    const TOPBAR_H: f32 = theme::TOPBAR_HEIGHT + 12.0;
+    const TOPBAR_H: f32 = metrics::TOPBAR_H;
     const CONTROLS_LEFT: f32 = 800.0;
 
     fn run_frame(
@@ -438,14 +455,14 @@ mod tests {
             handle_window_edge_resize(ui.ctx());
             egui::Panel::top("topbar")
                 .exact_size(TOPBAR_H)
-                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 6)))
-                .show_separator_line(true)
+                .frame(egui::Frame::NONE)
+                .show_separator_line(false)
                 .show(ui, |ui| {
-                    let outer_rect = ui.max_rect().expand2(Vec2::new(12.0, 6.0));
+                    let outer_rect = ui.max_rect();
                     // 模拟右侧窗口控制按钮区
                     let btn_rect = Rect::from_min_max(
-                        Pos2::new(CONTROLS_LEFT, outer_rect.top() + 6.0),
-                        Pos2::new(WIN_W - 12.0, outer_rect.bottom() - 6.0),
+                        Pos2::new(CONTROLS_LEFT, outer_rect.top()),
+                        Pos2::new(WIN_W, outer_rect.bottom()),
                     );
                     let _ = ui.interact(btn_rect, egui::Id::new("mock_controls"), Sense::click());
                     handle_title_bar_interaction(ui, outer_rect, CONTROLS_LEFT);

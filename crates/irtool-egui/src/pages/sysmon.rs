@@ -469,18 +469,14 @@ impl SysmonPageState {
             self.start_collecting(ctx, rt);
         }
 
+        ui.spacing_mut().item_spacing.y = 0.0;
         // 1. 顶部 Sysmon 状态横幅（对齐 React SysmonStatusBanner.tsx）
         self.render_status_banner(ui, &pal);
 
-        // 2. 工具栏（demo 胶囊组件语言，elev-1 底 + 底缘 1px border）
-        egui::Frame::new()
-            .fill(pal.bg_elev1)
-            .inner_margin(egui::Margin::symmetric(14, 7))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                self.render_toolbar(ui, ctx, rt, &pal);
-            });
-        widgets::separator(ui, pal.border);
+        // 2. 工具栏（Design v2 对称上下 8px 内边距 + 1px 底线）
+        widgets::toolbar_bar(ui, &pal, |ui| {
+            self.render_toolbar(ui, ctx, rt, &pal);
+        });
 
         // 3. 错误横幅
         if let Some(err) = self.last_error.clone() {

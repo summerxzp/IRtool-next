@@ -971,8 +971,8 @@ impl BrowserForensicsPageState {
             v.widgets.active.bg_stroke = egui::Stroke::new(1.0, pal.accent);
         }
 
+        ui.spacing_mut().item_spacing.y = 0.0;
         self.render_top_toolbar(ui, ctx, rt, &pal);
-        widgets::separator(ui, pal.border);
 
         // 成功/错误横幅
         if let Some(fb) = self.last_feedback.clone() {
@@ -1034,13 +1034,9 @@ impl BrowserForensicsPageState {
         let mut cdp_launch = false;
         let mut open_install = false;
 
-        egui::Frame::new()
-            .fill(pal.bg_elev1)
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        widgets::toolbar_bar(ui, pal, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
 
                     // Chrome / Edge 切换胶囊
                     for kind in BrowserKind::all() {

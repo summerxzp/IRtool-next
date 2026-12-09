@@ -1,10 +1,60 @@
-//! 设计令牌（Semantic 层）——ui-design-spec.md §1/§2 的 egui 实现。
+//! 设计令牌（Semantic 层）——IRtool Design v2（Fluent-Graphite 定稿）。
 //!
-//! 色值唯一基准：React 版 `ui/src/styles/tokens.css`（dark 默认块 + `[data-theme="light"]` 块）。
-//! 每个字段都标注了来源；除标注"demo 扩展"的四个中性色外，值与 tokens.css 逐字一致。
-//! 页面代码禁止绕过本模块直接写 `Color32::from_rgb`（spec §6-1）。
+//! 视觉定调（2026-12-09 确认）：
+//! - **配色**：方案 A 冷石墨中性阶（去黄感、低噪声、高对比，克制冷靛蓝 accent）
+//! - **布局与控件**：方案 B Win11 Fluent 布局与实体触感（左上圆角内容页片、30px 控件、
+//!   1px 底部微加深边、带状态圆点徽章、3px 左侧行选中竖条、居中三段式对称弹窗）
+//! - **侧边导航栏**：方案 A 浮卡选中态（冷灰壳底 + 抬升卡片底 + 1px 描边 + accent 图标文字）
+//!
+//! 页面代码禁止绕过本模块直接写 `Color32::from_rgb` 或裸尺寸常量（spec §6-1）。
 
 use eframe::egui::Color32;
+
+/// 统一几何、间距与圆角规范（单一真源，消除上窄下宽等不对称边距）。
+pub mod metrics {
+    /// 顶栏总高（含满高右侧窗口控制钮，上下数学居中）。
+    pub const TOPBAR_H: f32 = 38.0;
+    /// 底部状态栏总高（上下数学居中）。
+    pub const STATUSBAR_H: f32 = 28.0;
+    /// 侧边导航栏收起宽。
+    pub const RAIL_W: f32 = 58.0;
+    /// 侧边导航栏展开宽。
+    pub const RAIL_EXPANDED_W: f32 = 168.0;
+    /// 侧边导航钮高/收起边长。
+    pub const RAIL_BTN: f32 = 38.0;
+    /// 顶栏窗口控制钮宽。
+    pub const WIN_CTRL_W: f32 = 42.0;
+
+    /// 工具栏统一控件高（按钮 / 下拉 / 搜索框）。
+    pub const CTRL_H: f32 = 30.0;
+    /// 工具栏按钮左右内边距（对称）。
+    pub const CTRL_PAD_X: f32 = 12.0;
+    /// 工具栏容器内边距（左右 12 / 上下对称 8）。
+    pub const TOOLBAR_PAD_X: i8 = 12;
+    pub const TOOLBAR_PAD_Y: i8 = 8;
+
+    /// 表格表头高。
+    pub const TABLE_HEADER_H: f32 = 30.0;
+    /// 表格紧凑行高。
+    pub const TABLE_ROW_COMPACT: f32 = 28.0;
+    /// 表格标准行高。
+    pub const TABLE_ROW_STANDARD: f32 = 32.0;
+
+    /// 弹窗头部高（左右均等 16px）。
+    pub const MODAL_HEADER_H: f32 = 44.0;
+    /// 弹窗底部操作区高（左右均等 16px）。
+    pub const MODAL_FOOTER_H: f32 = 50.0;
+    /// 弹窗正文四边均等内边距。
+    pub const MODAL_PAD: i8 = 16;
+
+    /// 圆角阶梯（严格 4 档）。
+    pub const RADIUS_BADGE: u8 = 5;
+    pub const RADIUS_CTRL: u8 = 6;
+    pub const RADIUS_NAV: u8 = 8;
+    pub const RADIUS_POPOVER: u8 = 8;
+    pub const RADIUS_SHEET: u8 = 8;
+    pub const RADIUS_MODAL: u8 = 10;
+}
 
 const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb(
@@ -16,7 +66,6 @@ const fn rgb(hex: u32) -> Color32 {
 
 /// 向黑色方向线性混合（浅色主题的 hover 派生方向）。
 pub const fn mix_toward_black(c: Color32, t: f32) -> Color32 {
-    // 手写 clamp（f32::clamp 非 const fn，const fn 内可用比较/算术）
     let t = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t };
     Color32::from_rgb(
         (c.r() as f32 * (1.0 - t)) as u8,
@@ -35,25 +84,24 @@ pub const fn mix_toward_white(c: Color32, t: f32) -> Color32 {
     )
 }
 
-/// 角色 bg 的 alpha（tokens.css `color-mix ... 12%`，round(0.12*255)=31）。
-pub const ROLE_BG_ALPHA: u8 = 31;
-/// 角色 border 的 alpha（tokens.css `color-mix ... 25%`，round(0.25*255)=64）。
-pub const ROLE_BORDER_ALPHA: u8 = 64;
+/// 角色 bg 的 alpha（浅色 10%→26 / 深色 13%→34；默认通用 11%→28）。
+pub const ROLE_BG_ALPHA: u8 = 28;
+/// 角色 border 的 alpha（24%→61）。
+pub const ROLE_BORDER_ALPHA: u8 = 61;
 
-/// fg 上叠 alpha（简单线性混合，非 gamma 校正——spec §2.2 允许）。
+/// fg 上叠 alpha。
 const fn with_alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied_const(c.r(), c.g(), c.b(), a)
 }
 
-/// 语义角色三件套（spec §2.2）：fg 前景 / bg 软底（fg 12% alpha）/ border 软边（fg 25% alpha）。
-/// bg 与 border 由 fg 经 const fn 派生，不手抄派生值；两主题同一规则。
+/// 语义角色三件套（spec §2.2）：fg 前景 / bg 软底 / border 软边。
 #[derive(Clone, Copy, Debug)]
 pub struct RoleColors {
     /// 前景：文字/图标/状态点/实色徽章背景。
     pub fg: Color32,
-    /// 背景：软色徽章/高亮行（= fg 12% alpha）。
+    /// 背景：软色徽章/高亮行。
     pub bg: Color32,
-    /// 边框：软色徽章边框（= fg 25% alpha）。
+    /// 边框：软色徽章边框。
     pub border: Color32,
 }
 
@@ -65,114 +113,130 @@ impl RoleColors {
             border: with_alpha(fg, ROLE_BORDER_ALPHA),
         }
     }
+
+    const fn from_fg_dark(fg: Color32) -> Self {
+        RoleColors {
+            fg,
+            bg: with_alpha(fg, 36),
+            border: with_alpha(fg, 74),
+        }
+    }
 }
 
-/// 双主题调色板。中性阶梯取自 tokens.css 对应主题；rail/hover/border_strong/row_line
-/// 为 demo（ir-ui-demos/egui-demo）探索保留的扩展中性色，tokens.css 暂无对应。
+/// 双主题调色板（Design v2 · 冷石墨色阶 + Fluent 表面层次）。
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub dark: bool,
 
-    // ── 中性阶梯（tokens.css）────────────────────────────────
-    /// 窗口底 --bg-base。light #f7f8fa / dark #0b0d10
+    // ── 中性色阶梯 ──────────────────────────────────────────────
+    /// 壳体底（顶栏 / 侧栏 / 状态栏 / 弹窗底栏）：light #F4F5F7 / dark #0E1015
     pub bg_base: Color32,
-    /// 卡片/面板/表格 --bg-elev-1。light #ffffff / dark #14171c
+    /// 主工作画布 / 表格 / 卡片 / 弹层底：light #FFFFFF / dark #151821
     pub bg_elev1: Color32,
-    /// 次级表面 --bg-elev-2。light #eef1f5 / dark #1c2127
+    /// 次级表面（分组条 / 标签底 / 禁用态底）：light #ECEEF2 / dark #1E222E
     pub bg_elev2: Color32,
-    /// 分隔线/描边 --border。light #d8dde5 / dark #262c34
+    /// 轻度过渡表面（工具栏 / 表头 / 详情面板 / 弹窗内卡片）：light #F8F9FB / dark #191D28
+    pub bg_subtle: Color32,
+    /// 常规结构分隔线：light #E3E6EC / dark #242936
     pub border: Color32,
-    /// 主文字 --fg-primary。light #1a1d23 / dark #e6e8eb
+    /// 控件边框（按钮 / 下拉 / 输入框）：light #D9DDE6 / dark #2C3242
+    pub border_ctrl: Color32,
+    /// 强描边（hover 态 / 下拉弹层 / 弹窗外框）：light #C7CDD9 / dark #3A4256
+    pub border_strong: Color32,
+    /// Fluent 控件底部 1px 微加深触感线（浅色微暗 / 深色微亮高光）
+    pub ctrl_bottom_edge: Color32,
+    /// 主文字：light #161922 / dark #E7EAF0
     pub fg_primary: Color32,
-    /// 次级文字/表头 --fg-secondary。light #4a5260 / dark #9aa3ad
+    /// 次级文字 / 表头：light #525A6B / dark #959EB0
     pub fg_secondary: Color32,
-    /// 辅助文字/占位 --fg-tertiary。light #788090 / dark #6b7480
+    /// 辅助文字 / 占位 / 禁用态文字：light #8790A2 / dark #646D80
     pub fg_tertiary: Color32,
-    /// 品牌/选中/链接 --accent。light #3a7af0 / dark #4c8dff
+    /// 品牌 / 主按钮 / 选中强调：light #3B6CE8 / dark #5B8BFF
     pub accent: Color32,
 
-    // ── demo 扩展中性色（tokens.css 无对应，来源 demo theme.rs 现值，定稿前保留）──
-    /// 侧栏底（demo 扩展，非 tokens.css 来源）。light #fbfbfc / dark #17191c
+    // ── 壳体与交互扩展色 ────────────────────────────────────────
+    /// 侧栏底（与 bg_base 一致，保证壳体浑然一体）
     pub rail: Color32,
-    /// 行/项 hover（demo 扩展，非 tokens.css 来源）。light #ebedf0 / dark #2a2e33
+    /// 侧栏选中浮卡底（方案 A：light #FFFFFF / dark #1D2230）
+    pub nav_active_bg: Color32,
+    /// 行 / 按钮 hover 底：light #F1F3F7 / dark #1E2330
     pub hover: Color32,
-    /// 强描边（下拉框 hover 等）（demo 扩展，非 tokens.css 来源）。light #d0d5dd / dark #3a4149
-    pub border_strong: Color32,
-    /// 表格行分隔线（demo 扩展，非 tokens.css 来源）。light #f2f4f7 / dark #23272c
+    /// 表格行分隔细线：light #EEF0F4 / dark #1D222E
     pub row_line: Color32,
+    /// 弹窗半透明遮罩层（scrim）
+    pub scrim: Color32,
+    /// 弹窗 / 弹层投影色
+    pub shadow_color: Color32,
 
     // ── 语义角色三件套（spec §2.2，共 8 个 role）──────────────
-    /// 最高危（tokens.css --critical：light #911818 / dark #b91c1c）。
     pub critical: RoleColors,
-    /// 威胁/错误/失败（tokens.css --danger：light #d63838 / dark #ef4444）。
     pub danger: RoleColors,
-    /// 可疑/需注意（tokens.css --warning：light #c98a07 / dark #f0b429）。
     pub warning: RoleColors,
-    /// 正面/正常/运行中（tokens.css --success：light #20a04f / dark #2ecc71）。
     pub success: RoleColors,
-    /// 进行中/中性动作/链接（fg = accent）。
     pub info: RoleColors,
-    /// 默认/辅助/未知（fg = fg_secondary）。
     pub neutral: RoleColors,
-    /// 终态/降权/历史（fg = fg_tertiary）。
     pub dim: RoleColors,
-    /// 选中/聚焦/当前页（fg = accent，即 React 版选中高亮 accent-soft 的来源）。
     pub selected: RoleColors,
 
-    /// 实色徽章/主按钮文字色（tokens.css --primary-foreground: #ffffff）。
+    /// 实色徽章 / 主按钮文字色（#FFFFFF）
     pub on_accent: Color32,
 }
 
 impl Palette {
-    /// 交互态 hover 派生（P3 登记规则，spec §7）：tokens.css 无 accent-hover/danger-hover，
-    /// 统一按主题方向线性混合 18%——浅色调暗（#3A7AF0→约 #305FC6），深色调亮
-    /// （#4C8DFF→约 #6DA1FF），与 demo 现值（#1D4ED8/#60A5FA）方向一致、幅度收敛。
+    /// 交互态 hover 派生：浅色向黑混合 14%，深色向白混合 14%。
     pub const fn hover_shift(&self, c: Color32) -> Color32 {
         if self.dark {
-            mix_toward_white(c, 0.18)
+            mix_toward_white(c, 0.14)
         } else {
-            mix_toward_black(c, 0.18)
+            mix_toward_black(c, 0.14)
         }
     }
 
-    /// accent 的 hover 态。
     pub const fn accent_hover(&self) -> Color32 {
         self.hover_shift(self.accent)
     }
 
-    /// danger.fg 的 hover 态。
     pub const fn danger_hover(&self) -> Color32 {
         self.hover_shift(self.danger.fg)
     }
-    /// tokens.css `[data-theme="light"]` 块。
+
+    /// 浅色主题（冷石墨中性灰 + 克制冷靛蓝，绝不偏黄）。
     pub const fn light() -> Self {
-        let bg_base = rgb(0xF7F8FA);
+        let bg_base = rgb(0xF4F5F7);
         let bg_elev1 = rgb(0xFFFFFF);
-        let bg_elev2 = rgb(0xEEF1F5);
-        let border = rgb(0xD8DDE5);
-        let fg_primary = rgb(0x1A1D23);
-        let fg_secondary = rgb(0x4A5260);
-        let fg_tertiary = rgb(0x788090);
-        let accent = rgb(0x3A7AF0);
+        let bg_elev2 = rgb(0xECEEF2);
+        let bg_subtle = rgb(0xF8F9FB);
+        let border = rgb(0xE3E6EC);
+        let border_ctrl = rgb(0xD9DDE6);
+        let border_strong = rgb(0xC7CDD9);
+        let fg_primary = rgb(0x161922);
+        let fg_secondary = rgb(0x525A6B);
+        let fg_tertiary = rgb(0x8790A2);
+        let accent = rgb(0x3B6CE8);
         Palette {
             dark: false,
             bg_base,
             bg_elev1,
             bg_elev2,
+            bg_subtle,
             border,
+            border_ctrl,
+            border_strong,
+            ctrl_bottom_edge: Color32::from_rgba_unmultiplied_const(15, 23, 42, 26),
             fg_primary,
             fg_secondary,
             fg_tertiary,
             accent,
-            // demo 扩展中性色：保留 demo theme.rs 现值（非 tokens.css 来源）
-            rail: rgb(0xFBFBFC),
-            hover: rgb(0xEBEDF0),
-            border_strong: rgb(0xD0D5DD),
-            row_line: rgb(0xF2F4F7),
-            critical: RoleColors::from_fg(rgb(0x911818)),
-            danger: RoleColors::from_fg(rgb(0xD63838)),
-            warning: RoleColors::from_fg(rgb(0xC98A07)),
-            success: RoleColors::from_fg(rgb(0x20A04F)),
+            rail: bg_base,
+            nav_active_bg: bg_elev1,
+            hover: rgb(0xF1F3F7),
+            row_line: rgb(0xEEF0F4),
+            scrim: Color32::from_rgba_unmultiplied_const(15, 23, 42, 72),
+            shadow_color: Color32::from_rgba_unmultiplied_const(15, 23, 42, 34),
+            critical: RoleColors::from_fg(rgb(0x9E1C20)),
+            danger: RoleColors::from_fg(rgb(0xD03438)),
+            warning: RoleColors::from_fg(rgb(0xB47409)),
+            success: RoleColors::from_fg(rgb(0x1B8A4B)),
             info: RoleColors::from_fg(accent),
             neutral: RoleColors::from_fg(fg_secondary),
             dim: RoleColors::from_fg(fg_tertiary),
@@ -181,39 +245,47 @@ impl Palette {
         }
     }
 
-    /// tokens.css 默认块（`:root` 即 dark）。
+    /// 深色主题（冷石墨深底 + 清晰微边框 + 高辨识冷蓝）。
     pub const fn dark() -> Self {
-        let bg_base = rgb(0x0B0D10);
-        let bg_elev1 = rgb(0x14171C);
-        let bg_elev2 = rgb(0x1C2127);
-        let border = rgb(0x262C34);
-        let fg_primary = rgb(0xE6E8EB);
-        let fg_secondary = rgb(0x9AA3AD);
-        let fg_tertiary = rgb(0x6B7480);
-        let accent = rgb(0x4C8DFF);
+        let bg_base = rgb(0x0E1015);
+        let bg_elev1 = rgb(0x151821);
+        let bg_elev2 = rgb(0x1E222E);
+        let bg_subtle = rgb(0x191D28);
+        let border = rgb(0x242936);
+        let border_ctrl = rgb(0x2C3242);
+        let border_strong = rgb(0x3A4256);
+        let fg_primary = rgb(0xE7EAF0);
+        let fg_secondary = rgb(0x959EB0);
+        let fg_tertiary = rgb(0x646D80);
+        let accent = rgb(0x5B8BFF);
         Palette {
             dark: true,
             bg_base,
             bg_elev1,
             bg_elev2,
+            bg_subtle,
             border,
+            border_ctrl,
+            border_strong,
+            ctrl_bottom_edge: Color32::from_rgba_unmultiplied_const(255, 255, 255, 16),
             fg_primary,
             fg_secondary,
             fg_tertiary,
             accent,
-            // demo 扩展中性色：保留 demo theme.rs 现值（非 tokens.css 来源）
-            rail: rgb(0x17191C),
-            hover: rgb(0x2A2E33),
-            border_strong: rgb(0x3A4149),
-            row_line: rgb(0x23272C),
-            critical: RoleColors::from_fg(rgb(0xB91C1C)),
-            danger: RoleColors::from_fg(rgb(0xEF4444)),
-            warning: RoleColors::from_fg(rgb(0xF0B429)),
-            success: RoleColors::from_fg(rgb(0x2ECC71)),
-            info: RoleColors::from_fg(accent),
-            neutral: RoleColors::from_fg(fg_secondary),
-            dim: RoleColors::from_fg(fg_tertiary),
-            selected: RoleColors::from_fg(accent),
+            rail: bg_base,
+            nav_active_bg: rgb(0x1D2230),
+            hover: rgb(0x1E2330),
+            row_line: rgb(0x1D222E),
+            scrim: Color32::from_rgba_unmultiplied_const(4, 6, 10, 148),
+            shadow_color: Color32::from_rgba_unmultiplied_const(0, 0, 0, 118),
+            critical: RoleColors::from_fg_dark(rgb(0xDC2626)),
+            danger: RoleColors::from_fg_dark(rgb(0xF0565B)),
+            warning: RoleColors::from_fg_dark(rgb(0xEAB338)),
+            success: RoleColors::from_fg_dark(rgb(0x34C976)),
+            info: RoleColors::from_fg_dark(accent),
+            neutral: RoleColors::from_fg_dark(fg_secondary),
+            dim: RoleColors::from_fg_dark(fg_tertiary),
+            selected: RoleColors::from_fg_dark(accent),
             on_accent: Color32::WHITE,
         }
     }

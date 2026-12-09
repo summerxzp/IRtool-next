@@ -1,26 +1,51 @@
-//! 组件公共样式（spec §4）——吃令牌的通用 widget 集。
+//! 组件公共样式（spec §4 · Design v2 Fluent-Graphite）——吃令牌的通用 widget 集。
 //!
 //! 约束：函数体内禁止出现任何硬编码色值（spec §6-1），全部颜色经参数或
-//! [`Palette`](super::tokens::Palette) 传入；尺寸/圆角常量不属于色值，允许内置。
+//! [`Palette`](super::tokens::Palette) 传入；尺寸/圆角统一取自 [`tokens::metrics`]。
 
 use super::fonts;
-use super::tokens::Palette;
-use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, Sense, StrokeKind, Vec2};
+use super::icon::{self, Icon};
+use super::theme as dtheme;
+use super::tokens::{metrics, Palette};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Margin, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
-/// 软色徽章（默认 API，spec §4 Badge）：bg 软底 + fg 文字 + border 软边，
+/// 绘制 Fluent 控件底部 1px 微加深触感线（方案 B 标志细节）。
+fn paint_ctrl_bottom_edge(p: &egui::Painter, rect: Rect, color: Color32) {
+    let inset = 3.0;
+    if rect.width() > inset * 2.0 + 2.0 {
+        p.line_segment(
+            [
+                Pos2::new(rect.left() + inset, rect.bottom() - 0.5),
+                Pos2::new(rect.right() - inset, rect.bottom() - 0.5),
+            ],
+            Stroke::new(1.0, color),
+        );
+    }
+}
+
+/// 软色徽章（默认 API，spec §4 Badge · 方案 B 状态圆点形态）：
+/// bg 软底 + fg 文字 + border 软边 + 左侧 5.5px 状态圆点（实色变体 `border == TRANSPARENT` 不画圆点），
 /// 圆角 5 / 高 20 / caption 字号。颜色取 `role.{x}` 三件套。
 pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, border: Color32) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(
-        text.to_string(),
-        fonts::caption(),
-        fg,
+    let has_dot = border != Color32::TRANSPARENT;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), fonts::caption(), fg);
+    let pad_x = 7.0;
+    let dot_space = if has_dot { 5.5 + 5.0 } else { 0.0 };
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(galley.size().x + dot_space + pad_x * 2.0, 20.0),
+        Sense::hover(),
     );
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 16.0, 20.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(5), bg);
-    p.rect_stroke(rect, CornerRadius::same(5), egui::Stroke::new(1.0, border), StrokeKind::Inside);
+    let rad = CornerRadius::same(metrics::RADIUS_BADGE);
+    p.rect_filled(rect, rad, bg);
+    if has_dot {
+        p.rect_stroke(rect, rad, Stroke::new(1.0, border), StrokeKind::Inside);
+        p.circle_filled(Pos2::new(rect.left() + pad_x + 2.75, rect.center().y), 2.75, fg);
+    }
     p.galley(
-        egui::Pos2::new(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0),
+        Pos2::new(rect.left() + pad_x + dot_space, rect.center().y - galley.size().y / 2.0),
         galley,
         fg,
     );
@@ -29,13 +54,12 @@ pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, border: Co
 }
 
 /// 实色徽章（强调变体，spec §2.2 用法约定）：fill（= role.fg）底 + on 色文字，
-/// 仅用于 critical/danger 的强提醒。
+/// 仅用于 critical/danger 的强提醒（不画圆点）。
 pub fn badge_solid(ui: &mut egui::Ui, text: &str, fill: Color32, on: Color32) -> egui::Response {
     badge(ui, text, on, fill, Color32::TRANSPARENT)
 }
 
-/// Chip（状态点 + 文字，spec §4 Chip）：7px 圆点（tint=role.fg）+ label（fg_secondary 档，
-/// 显式传入）。value 非空时以 tint 色附后（状态栏统计场景）。
+/// Chip（状态点 + 文字，spec §4 Chip）：7px 圆点（tint=role.fg）+ label（fg_secondary 档）。
 pub fn chip(
     ui: &mut egui::Ui,
     label: &str,
@@ -58,17 +82,12 @@ pub fn chip(
         }
         ui.add_space(6.0);
         resp
-    }).inner
+    })
+    .inner
 }
 
-/// 统计条 count chip（同 demo status_bars）：label + 强调 value（tint），5px 固定间距。
-pub fn count_chip(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &str,
-    tint: Color32,
-    label_col: Color32,
-) {
+/// 统计条 count chip：label + 强调 value（tint），5px 固定间距。
+pub fn count_chip(ui: &mut egui::Ui, label: &str, value: &str, tint: Color32, label_col: Color32) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         ui.label(egui::RichText::new(label).size(fonts::size::TABLE).color(label_col));
@@ -82,9 +101,7 @@ pub fn count_chip(
     ui.add_space(8.0);
 }
 
-/// 空态（spec §4 EmptyState）：44px 图标位（icon_text 字符充当，fg_tertiary 60%）
-/// + 主文案（section/strong/fg_secondary）+ 引导文案（body/fg_tertiary），
-///   回答"为什么空 + 下一步"。
+/// 空态（spec §4 EmptyState）：44px 图标位 + 主文案 + 引导文案。
 pub fn empty_state(ui: &mut egui::Ui, pal: &Palette, icon_text: &str, title: &str, hint: &str) {
     ui.vertical_centered(|ui| {
         ui.add_space(28.0);
@@ -92,7 +109,7 @@ pub fn empty_state(ui: &mut egui::Ui, pal: &Palette, icon_text: &str, title: &st
         let icon_col = pal.fg_tertiary.gamma_multiply(0.6);
         ui.painter().text(
             rect.center(),
-            egui::Align2::CENTER_CENTER,
+            Align2::CENTER_CENTER,
             icon_text,
             FontId::proportional(36.0),
             icon_col,
@@ -112,13 +129,159 @@ pub fn empty_state(ui: &mut egui::Ui, pal: &Palette, icon_text: &str, title: &st
     });
 }
 
-/// 面板 Frame（spec §4 各弹层/面板公共底）：elev-1 底 + border 描边 + 圆角 6。
+/// 面板 Frame（spec §4 各弹层/面板公共底）：elev-1 底 + border 描边 + 圆角 8。
 pub fn panel_frame(pal: &Palette, margin: impl Into<Margin>) -> egui::Frame {
     egui::Frame::default()
         .fill(pal.bg_elev1)
-        .stroke(egui::Stroke::new(1.0, pal.border))
-        .corner_radius(6.0)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(metrics::RADIUS_POPOVER))
         .inner_margin(margin)
+}
+
+/// 统一工具栏容器（严格对称内边距：左右 12 / 上下 8 + 底部 1px 物理像素齐边分隔线），
+/// 彻底消除 `CentralPanel(Margin::ZERO)` + `ui.separator()` 导致的「上窄下宽」不对称。
+pub fn toolbar_bar(ui: &mut egui::Ui, pal: &Palette, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let resp = egui::Frame::new()
+        .fill(pal.bg_subtle)
+        .corner_radius(CornerRadius {
+            nw: metrics::RADIUS_SHEET.saturating_sub(1),
+            ne: 0,
+            sw: 0,
+            se: 0,
+        })
+        .inner_margin(Margin::symmetric(metrics::TOOLBAR_PAD_X, metrics::TOOLBAR_PAD_Y))
+        .outer_margin(Margin::ZERO)
+        .stroke(Stroke::NONE)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            add_contents(ui);
+        })
+        .response;
+    let ppp = ui.ctx().pixels_per_point();
+    let y = (resp.rect.bottom() * ppp).round() / ppp;
+    ui.painter()
+        .hline(resp.rect.x_range(), y, Stroke::new(1.0, pal.border));
+}
+
+/// 统一弹层容器 Frame（下拉菜单 / 多选弹层共用：圆角 8、强描边、克制阴影）。
+pub fn popover_frame(pal: &Palette, margin: i8) -> egui::Frame {
+    egui::Frame::default()
+        .fill(pal.bg_elev1)
+        .stroke(Stroke::new(1.0, pal.border_strong))
+        .corner_radius(CornerRadius::same(metrics::RADIUS_POPOVER))
+        .inner_margin(Margin::same(margin))
+        .shadow(egui::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: pal.shadow_color,
+        })
+}
+
+/// 统一下拉触发按钮（单选与多选下拉共用：严格 30px 高、6px 圆角、Fluent 底边、ChevronDown）。
+pub fn dropdown_trigger(
+    ui: &mut egui::Ui,
+    label: &str,
+    width: f32,
+    is_open: bool,
+    pal: &Palette,
+) -> egui::Response {
+    let font = FontId::proportional(12.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, pal.fg_primary);
+    let min_w = (galley.size().x + 36.0).max(width);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(min_w, metrics::CTRL_H), Sense::click());
+
+    let p = ui.painter();
+    let rad = CornerRadius::same(metrics::RADIUS_CTRL);
+    p.rect_filled(
+        rect,
+        rad,
+        if resp.hovered() && !is_open { pal.hover } else { pal.bg_elev1 },
+    );
+    let bc = if is_open {
+        pal.accent
+    } else if resp.hovered() {
+        pal.border_strong
+    } else {
+        pal.border_ctrl
+    };
+    p.rect_stroke(rect, rad, Stroke::new(1.0, bc), StrokeKind::Inside);
+    if !is_open {
+        paint_ctrl_bottom_edge(p, rect, pal.ctrl_bottom_edge);
+    }
+    p.galley(
+        Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        pal.fg_primary,
+    );
+    icon::draw(
+        ui,
+        Icon::ChevronDown,
+        Pos2::new(rect.right() - 15.0, rect.center().y),
+        13.0,
+        if resp.hovered() || is_open { pal.fg_primary } else { pal.fg_tertiary },
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// 统一搜索输入框（严格 30px 高、6px 圆角、内置 Search 图标、聚焦 accent 描边），
+/// 保证与工具栏内按钮/下拉同轴等高。
+pub fn search_input(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    width: f32,
+    hint: &str,
+    pal: &Palette,
+) -> egui::Response {
+    let inner_w = (width - 34.0).max(80.0);
+    let frame_resp = egui::Frame::new()
+        .fill(pal.bg_elev1)
+        .corner_radius(CornerRadius::same(metrics::RADIUS_CTRL))
+        .stroke(Stroke::new(1.0, pal.border_ctrl))
+        .inner_margin(Margin {
+            left: 9,
+            right: 8,
+            top: 0,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            ui.set_min_height(metrics::CTRL_H - 2.0);
+            ui.set_max_height(metrics::CTRL_H - 2.0);
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                icon::draw(ui, Icon::Search, ic_r.center(), 13.0, pal.fg_tertiary);
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .frame(egui::Frame::NONE)
+                        .desired_width(inner_w)
+                        .font(fonts::table())
+                        .hint_text(
+                            egui::RichText::new(hint)
+                                .font(fonts::table())
+                                .color(pal.fg_tertiary),
+                        ),
+                )
+            })
+            .inner
+        });
+    let edit_resp = frame_resp.inner;
+    let rect = frame_resp.response.rect;
+    let rad = CornerRadius::same(metrics::RADIUS_CTRL);
+    if edit_resp.has_focus() {
+        ui.painter()
+            .rect_stroke(rect, rad, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+    } else if frame_resp.response.hovered() || edit_resp.hovered() {
+        ui.painter()
+            .rect_stroke(rect, rad, Stroke::new(1.0, pal.border_strong), StrokeKind::Inside);
+    } else {
+        paint_ctrl_bottom_edge(ui.painter(), rect, pal.ctrl_bottom_edge);
+    }
+    edit_resp
 }
 
 /// 全宽 1px 分隔线。
@@ -127,14 +290,11 @@ pub fn separator(ui: &mut egui::Ui, color: Color32) {
     ui.painter().rect_filled(rect, 0.0, color);
 }
 
-// ── 工具栏组件（P5 视觉返工：移植 demo ui/mod.rs 的胶囊按钮组语言）────────
+// ── 工具栏与按钮组件（Design v2 Fluent-Graphite）────────────────────
 
-use super::icon::{self, Icon};
-use eframe::egui::{Order, Pos2, Stroke};
-
-/// 胶囊按钮（spec §4 Button）：30px 高、圆角 6、可选图标 + 文字。
-/// `rest` 常态底色（主按钮传 accent、危险按钮传 danger.fg、描边按钮传 surface），
-/// `outline` 描边色（描边按钮传 border，实底按钮传 None）。
+/// 胶囊按钮（spec §4 Button）：30px 高、圆角 6、左右对称 12px 内边距、可选图标 + 文字。
+/// - 启用态带 1px Fluent 底部微加深边（触感克制）；
+/// - 禁用态统一收敛为中性静默线框（`bg_subtle` + `border` + `fg_tertiary`），避免高饱和危险色变粉。
 #[allow(clippy::too_many_arguments)]
 pub fn flat_button(
     ui: &mut egui::Ui,
@@ -146,45 +306,51 @@ pub fn flat_button(
     outline: Option<Color32>,
     enabled: bool,
 ) -> egui::Response {
+    let pal = dtheme::palette();
+    let effective_fg = if enabled { fg } else { pal.fg_tertiary };
     let font = FontId::proportional(12.5);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, effective_fg);
     let icon_w = if icon.is_some() { 14.0 + 6.0 } else { 0.0 };
-    let size = Vec2::new(galley.size().x + icon_w + 24.0, 30.0);
+    let size = Vec2::new(galley.size().x + icon_w + metrics::CTRL_PAD_X * 2.0, metrics::CTRL_H);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
 
     let p = ui.painter();
-    let fill = if !enabled {
-        rest.gamma_multiply(0.45)
-    } else if resp.hovered() {
-        hovered
+    let rad = CornerRadius::same(metrics::RADIUS_CTRL);
+    if !enabled {
+        p.rect_filled(rect, rad, pal.bg_subtle);
+        p.rect_stroke(rect, rad, Stroke::new(1.0, pal.border), StrokeKind::Inside);
     } else {
-        rest
-    };
-    p.rect_filled(rect, CornerRadius::same(6), fill);
-    if let Some(oc) = outline {
-        p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, oc), StrokeKind::Inside);
+        let fill = if resp.hovered() { hovered } else { rest };
+        p.rect_filled(rect, rad, fill);
+        if let Some(oc) = outline {
+            let stroke_col = if resp.hovered() { pal.border_strong } else { oc };
+            p.rect_stroke(rect, rad, Stroke::new(1.0, stroke_col), StrokeKind::Inside);
+        }
+        paint_ctrl_bottom_edge(p, rect, pal.ctrl_bottom_edge);
     }
 
-    let mut tx = rect.left() + 12.0;
+    let mut tx = rect.left() + metrics::CTRL_PAD_X;
     if let Some(ic) = icon {
-        icon::draw(
-            ui,
-            ic,
-            Pos2::new(tx + 7.0, rect.center().y),
-            14.0,
-            if enabled { fg } else { fg.gamma_multiply(0.5) },
-        );
+        icon::draw(ui, ic, Pos2::new(tx + 7.0, rect.center().y), 14.0, effective_fg);
         tx += icon_w;
     }
-    ui.painter()
-        .galley(Pos2::new(tx, rect.center().y - galley.size().y / 2.0), galley, fg);
-    // 自绘控件注册无障碍 label（kittest/读屏按 label 寻址）。
+    ui.painter().galley(
+        Pos2::new(tx, rect.center().y - galley.size().y / 2.0),
+        galley,
+        effective_fg,
+    );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
-/// 自绘下拉（demo dropdown）：30px 描边胶囊 + ChevronDown，弹层 Area + 阴影。
-/// `slot` 为互斥开合槽（同屏只开一个下拉），调用方持有 `open: &mut Option<u8>`。
+/// 自绘下拉（Design v2）：30px 描边胶囊 + Fluent 底部微边 + ChevronDown，
+/// 弹层圆角 8、对称 4px 内边距、28px 项高、选中态 `selected.bg` + `accent` 对勾。
 #[allow(clippy::too_many_arguments)]
 pub fn dropdown<S: AsRef<str>>(
     ui: &mut egui::Ui,
@@ -196,29 +362,9 @@ pub fn dropdown<S: AsRef<str>>(
     width: f32,
     pal: &Palette,
 ) -> Option<usize> {
-    let font = FontId::proportional(12.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(model[current].as_ref().to_string(), font, pal.fg_primary);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
     let is_open = *open == Some(slot);
-
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(6), pal.bg_elev1);
-    let bc = if resp.hovered() || is_open { pal.border_strong } else { pal.border };
-    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, bc), StrokeKind::Inside);
-    p.galley(
-        Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        pal.fg_primary,
-    );
-    icon::draw(
-        ui,
-        Icon::ChevronDown,
-        Pos2::new(rect.right() - 16.5, rect.center().y),
-        13.0,
-        if resp.hovered() { pal.fg_primary } else { pal.fg_tertiary },
-    );
+    let resp = dropdown_trigger(ui, model[current].as_ref(), width, is_open, pal);
+    let rect = resp.rect;
 
     let clicked = resp.clicked();
     if clicked {
@@ -232,17 +378,13 @@ pub fn dropdown<S: AsRef<str>>(
             *open = None;
         }
     }
-    resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, model[current].as_ref().to_string())
-    });
-    let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     selected
 }
 
 fn show_menu<S: AsRef<str>>(
     ctx: &egui::Context,
     id: &'static str,
-    btn: egui::Rect,
+    btn: Rect,
     model: &[S],
     current: usize,
     pal: &Palette,
@@ -250,28 +392,21 @@ fn show_menu<S: AsRef<str>>(
     let mut selected = None;
     egui::Area::new(egui::Id::new(id))
         .order(Order::Foreground)
-        .fixed_pos(Pos2::new(btn.left(), btn.bottom() + 7.0))
+        .fixed_pos(Pos2::new(btn.left(), btn.bottom() + 5.0))
         .show(ctx, |ui| {
-            egui::Frame::default()
-                .fill(pal.bg_elev1)
-                .stroke(Stroke::new(1.0, pal.border))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(5))
-                .shadow(egui::Shadow {
-                    offset: [0, 4],
-                    blur: 14,
-                    spread: 0,
-                    color: Color32::from_black_alpha(40),
-                })
-                .show(ui, |ui| {
-                    ui.set_min_width(btn.width() + 20.0);
+            popover_frame(pal, 4).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.set_min_width(btn.width() + 24.0);
                     for (i, item) in model.iter().enumerate() {
                         let sel = i == current;
                         let (row, rresp) =
-                            ui.allocate_exact_size(Vec2::new(ui.available_width(), 27.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
                         let pr = ui.painter_at(row);
-                        if rresp.hovered() {
-                            pr.rect_filled(row, CornerRadius::same(5), pal.hover);
+                        let item_rad = CornerRadius::same(metrics::RADIUS_CTRL);
+                        if sel {
+                            pr.rect_filled(row, item_rad, pal.selected.bg);
+                        } else if rresp.hovered() {
+                            pr.rect_filled(row, item_rad, pal.hover);
                         }
                         let fg = if sel { pal.accent } else { pal.fg_primary };
                         let galley =
@@ -285,7 +420,7 @@ fn show_menu<S: AsRef<str>>(
                             icon::draw(
                                 ui,
                                 Icon::Check,
-                                Pos2::new(row.right() - 15.0, row.center().y),
+                                Pos2::new(row.right() - 14.0, row.center().y),
                                 12.0,
                                 pal.accent,
                             );
@@ -302,12 +437,16 @@ fn show_menu<S: AsRef<str>>(
     selected
 }
 
-/// 图标钮（30×30，radius 7，hover 软底，tooltip + 手型光标）。
+/// 图标钮（30×30，圆角 6，hover 软底，tooltip + 手型光标）。
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str, active: bool, pal: &Palette) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(metrics::CTRL_H), Sense::click());
     let p = ui.painter();
+    let rad = CornerRadius::same(metrics::RADIUS_CTRL);
     if active || (resp.hovered() && resp.enabled()) {
-        p.rect_filled(rect, CornerRadius::same(7), if active { pal.selected.bg } else { pal.hover });
+        p.rect_filled(rect, rad, if active { pal.selected.bg } else { pal.hover });
+        if active {
+            p.rect_stroke(rect, rad, Stroke::new(1.0, pal.selected.border), StrokeKind::Inside);
+        }
     }
     let col = if active {
         pal.accent
@@ -318,11 +457,208 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str, active: bool, pal: 
     };
     icon::draw(ui, icon, rect.center(), 15.0, col);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
-    resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp.on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// 竖分隔线（工具栏按钮组分隔）。
 pub fn vsep(ui: &mut egui::Ui, pal: &Palette) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
     ui.painter().rect_filled(rect, 0.0, pal.border);
+}
+
+// ── 统一模态弹窗组件（Design v2 · 居中 + 遮罩 + 44/16/50 严密三段式）────
+
+/// 统一模态弹窗配置。
+pub struct ModalConfig<'a> {
+    pub id: &'static str,
+    pub title: &'a str,
+    pub icon: Option<Icon>,
+    pub icon_color: Option<Color32>,
+    pub width: f32,
+    pub footer_hint: Option<&'a str>,
+}
+
+/// 渲染统一模态弹窗：全屏半透明 scrim 遮罩 + 视口居中 10px 圆角卡片 +
+/// Header(44px，均等左右 16px) / Body(四边均等 16px) / Footer(50px，`bg_base` 分区底，左右 16px)。
+/// 按 `Esc` 或点击右上角关闭钮自动置 `*open = false`。
+pub fn show_modal(
+    ctx: &egui::Context,
+    pal: &Palette,
+    cfg: ModalConfig<'_>,
+    open: &mut bool,
+    body: impl FnOnce(&mut egui::Ui),
+    footer_actions: impl FnOnce(&mut egui::Ui),
+) {
+    if !*open {
+        return;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *open = false;
+        return;
+    }
+
+    let screen = ctx.viewport_rect();
+    // 1. 全屏半透明遮罩层（Order::Middle 覆盖全部面板，严格位于 Order::Foreground 弹窗卡片之下）
+    egui::Area::new(egui::Id::new(cfg.id).with("scrim"))
+        .order(Order::Middle)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(r, 0.0, pal.scrim);
+        });
+
+    let mut close_clicked = false;
+    let modal_w = cfg.width.min((screen.width() - 32.0).max(280.0));
+
+    // 2. 视口严格居中卡片
+    egui::Area::new(egui::Id::new(cfg.id).with("card"))
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            let rad = CornerRadius::same(metrics::RADIUS_MODAL);
+            egui::Frame::new()
+                .fill(pal.bg_elev1)
+                .stroke(Stroke::new(1.0, pal.border_strong))
+                .corner_radius(rad)
+                .inner_margin(Margin::ZERO)
+                .shadow(egui::Shadow {
+                    offset: [0, 14],
+                    blur: 36,
+                    spread: 0,
+                    color: pal.shadow_color,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(modal_w);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                    // ── Header (44px，上下数学居中，左右 16px 对称) ──
+                    let hdr_resp = egui::Frame::new()
+                        .fill(pal.bg_elev1)
+                        .corner_radius(CornerRadius {
+                            nw: metrics::RADIUS_MODAL,
+                            ne: metrics::RADIUS_MODAL,
+                            sw: 0,
+                            se: 0,
+                        })
+                        .inner_margin(Margin::symmetric(metrics::MODAL_PAD, 0))
+                        .show(ui, |ui| {
+                            let inner_w = modal_w - (metrics::MODAL_PAD as f32) * 2.0;
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(inner_w, metrics::MODAL_HEADER_H),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if let Some(ic) = cfg.icon {
+                                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                        icon::draw(
+                                            ui,
+                                            ic,
+                                            ir.center(),
+                                            15.0,
+                                            cfg.icon_color.unwrap_or(pal.accent),
+                                        );
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(cfg.title)
+                                            .font(fonts::section())
+                                            .strong()
+                                            .color(pal.fg_primary),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let close_tip = rust_i18n::t!("common.close");
+                                        let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                                        if cresp.hovered() {
+                                            ui.painter().rect_filled(
+                                                cr,
+                                                CornerRadius::same(metrics::RADIUS_CTRL),
+                                                pal.hover,
+                                            );
+                                        }
+                                        icon::draw(
+                                            ui,
+                                            Icon::X,
+                                            cr.center(),
+                                            14.0,
+                                            if cresp.hovered() { pal.fg_primary } else { pal.fg_secondary },
+                                        );
+                                        cresp.widget_info(|| {
+                                            egui::WidgetInfo::labeled(
+                                                egui::WidgetType::Button,
+                                                true,
+                                                close_tip.as_ref(),
+                                            )
+                                        });
+                                        if cresp
+                                            .on_hover_text(close_tip.as_ref())
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            close_clicked = true;
+                                        }
+                                    });
+                                },
+                            );
+                        })
+                        .response;
+                    ui.painter().hline(
+                        hdr_resp.rect.x_range(),
+                        hdr_resp.rect.bottom(),
+                        Stroke::new(1.0, pal.border),
+                    );
+
+                    // ── Body (四边严格均等 16px) ──
+                    egui::Frame::new()
+                        .fill(pal.bg_elev1)
+                        .inner_margin(Margin::same(metrics::MODAL_PAD))
+                        .show(ui, |ui| {
+                            ui.set_width(modal_w - (metrics::MODAL_PAD as f32) * 2.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            body(ui);
+                        });
+
+                    // ── Footer (50px，bg_base 分区底 + 顶部 1px border + 左右 16px 对称) ──
+                    let ftr_resp = egui::Frame::new()
+                        .fill(pal.bg_base)
+                        .corner_radius(CornerRadius {
+                            nw: 0,
+                            ne: 0,
+                            sw: metrics::RADIUS_MODAL,
+                            se: metrics::RADIUS_MODAL,
+                        })
+                        .inner_margin(Margin::symmetric(metrics::MODAL_PAD, 0))
+                        .show(ui, |ui| {
+                            let inner_w = modal_w - (metrics::MODAL_PAD as f32) * 2.0;
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(inner_w, metrics::MODAL_FOOTER_H),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if let Some(hint) = cfg.footer_hint {
+                                        ui.label(
+                                            egui::RichText::new(hint)
+                                                .font(fonts::mono_caption())
+                                                .color(pal.fg_tertiary),
+                                        );
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        footer_actions(ui);
+                                    });
+                                },
+                            );
+                        })
+                        .response;
+                    ui.painter().hline(
+                        ftr_resp.rect.x_range(),
+                        ftr_resp.rect.top(),
+                        Stroke::new(1.0, pal.border),
+                    );
+                });
+        });
+
+    if close_clicked {
+        *open = false;
+    }
 }

@@ -114,11 +114,13 @@ pub fn fg_primary() -> Color32 {
 }
 
 /// 次级文字（旧 FG_SECONDARY → --fg-secondary）。
+#[allow(dead_code)]
 pub fn fg_secondary() -> Color32 {
     rt::palette().fg_secondary
 }
 
 /// 辅助文字（旧 FG_TERTIARY → --fg-tertiary）。
+#[allow(dead_code)]
 pub fn fg_tertiary() -> Color32 {
     rt::palette().fg_tertiary
 }
@@ -136,6 +138,7 @@ pub fn accent_hover() -> Color32 {
     rt::palette().accent_hover()
 }
 
+#[allow(dead_code)]
 pub fn semantic_success() -> Color32 {
     rt::palette().success.fg
 }
@@ -145,10 +148,12 @@ pub fn semantic_info() -> Color32 {
     rt::palette().info.fg
 }
 
+#[allow(dead_code)]
 pub fn semantic_warning() -> Color32 {
     rt::palette().warning.fg
 }
 
+#[allow(dead_code)]
 pub fn semantic_danger() -> Color32 {
     rt::palette().danger.fg
 }
@@ -172,12 +177,14 @@ pub fn table_row_selected() -> Color32 {
 
 // ── Layout（数值常量，与主题无关，保留 const）────────────────
 
-pub const TOPBAR_HEIGHT: f32 = 32.0;
+#[allow(dead_code)]
+pub const TOPBAR_HEIGHT: f32 = crate::design::tokens::metrics::TOPBAR_H;
 /// 旧文字侧栏宽度（P3 壳切换为图标 rail 后闲置，保留数值常量）。
 #[allow(dead_code)]
 pub const SIDEBAR_WIDTH: f32 = 160.0;
-/// 导航 rail 宽度（demo side_rail 基准）。
-pub const RAIL_WIDTH: f32 = 64.0;
+/// 导航 rail 宽度（Design v2 基准）。
+#[allow(dead_code)]
+pub const RAIL_WIDTH: f32 = crate::design::tokens::metrics::RAIL_W;
 #[allow(dead_code)]
 pub const DETAIL_PANEL_HEIGHT: f32 = 220.0;
 /// 旧壳内边距（P3 壳改造后闲置，保留数值常量）。

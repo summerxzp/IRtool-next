@@ -38,14 +38,14 @@ use serde::{Deserialize, Serialize};
 
 use super::fonts;
 use super::theme;
-use super::tokens::Palette;
+use super::tokens::{metrics, Palette};
 use eframe::egui::emath::GuiRounding;
 
-/// 表头高度。表头单行 caption 字号，取与 compact 行高等高保持节奏一致。
-pub const HEADER_HEIGHT: f32 = 28.0;
+/// 表头高度（Design v2：30px，与 28px 紧凑行保持利落节奏）。
+pub const HEADER_HEIGHT: f32 = metrics::TABLE_HEADER_H;
 
-/// 单元格左内边距（对齐 React DataTable 单元格 px-2）。数值常量非色值。
-const CELL_PAD_X: f32 = 8.0;
+/// 单元格左内边距（对称留白）。数值常量非色值。
+const CELL_PAD_X: f32 = 10.0;
 
 /// 列定义。`id` 是排序态/持久化的稳定键（勿改）；`title_key` 为 i18n 键
 /// （如 "network.columns.pid"）；宽度为初始值（持久化后覆盖）与允许范围。
@@ -68,11 +68,11 @@ pub enum TableDensity {
 }
 
 impl TableDensity {
-    /// 行高（spec §3.3：compact 28px / standard 34px）。
+    /// 行高（Design v2：compact 28px / standard 32px）。
     pub fn row_height(self) -> f32 {
         match self {
-            TableDensity::Compact => 26.0,
-            TableDensity::Standard => 30.0,
+            TableDensity::Compact => metrics::TABLE_ROW_COMPACT,
+            TableDensity::Standard => metrics::TABLE_ROW_STANDARD,
         }
     }
 
@@ -298,6 +298,7 @@ impl TableShell {
         // 行/列间距全归零：egui_extras 的行距与列间缝都来自 item_spacing，
         // 任一非零都会把行背景（选中/risk 高亮）切成碎块。列间视觉间距由 CELL_PAD_X 提供。
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        let table_clip = ui.clip_rect();
         let mut builder = TableBuilder::new(ui)
             .id_salt(self.id)
             .striped(false)
@@ -345,6 +346,25 @@ impl TableShell {
                     // 行交互（union of cells）。右键菜单每帧挂载以维持开启状态，
                     // 展开时才执行 menu_hook。
                     let rresp = row.response();
+                    // Design v2：每行底部 1px 物理像素对齐细线 + 选中行左侧 3px accent 指示竖条（严格裁切到 ScrollArea 可视区）
+                    {
+                        let ppp = rresp.ctx.pixels_per_point();
+                        let rr = rresp.rect;
+                        let y_bot = (rr.bottom() * ppp).round() / ppp;
+                        let p = rresp.ctx.layer_painter(rresp.layer_id).with_clip_rect(table_clip);
+                        p.hline(rr.x_range(), y_bot, egui::Stroke::new(1.0, pal.row_line));
+                        if ctx.selected {
+                            let y_top = (rr.top() * ppp).round() / ppp;
+                            p.rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(rr.left(), y_top),
+                                    egui::pos2(rr.left() + 3.0, y_bot),
+                                ),
+                                0.0,
+                                pal.accent,
+                            );
+                        }
+                    }
                     if rresp.clicked() {
                         out.clicked = Some(index);
                         self.focused = Some(index);
@@ -431,6 +451,13 @@ impl TableShell {
 /// 隐式 `ui.interact` 无 label，click action 会落在文本节点上被忽略。
 fn header_cell(ui: &mut egui::Ui, pal: &Palette, title_key: &str, sorted: Option<bool>) -> bool {
     let cell = ui.max_rect();
+    let ppp = ui.ctx().pixels_per_point();
+    let snapped = egui::Rect::from_min_max(
+        egui::pos2((cell.min.x * ppp).round() / ppp, (cell.min.y * ppp).round() / ppp),
+        egui::pos2((cell.max.x * ppp).round() / ppp, (cell.max.y * ppp).round() / ppp),
+    );
+    ui.painter().rect_filled(snapped, 0.0, pal.bg_subtle);
+
     let color = if sorted.is_some() { pal.accent } else { pal.fg_secondary };
     // 按钮文本只含标题（排序箭头独立渲染）——保证 accesskit label 稳定，
     // kittest / 读屏按「列名」精确寻址不随排序态变化。
@@ -438,12 +465,13 @@ fn header_cell(ui: &mut egui::Ui, pal: &Palette, title_key: &str, sorted: Option
     let btn = egui::Button::new(
         eframe::egui::RichText::new(title)
             .font(fonts::caption())
+            .strong()
             .color(color),
     )
     .frame(false);
     let clicked = ui
         .scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().item_spacing.x = 3.0;
             ui.set_min_size(egui::vec2(cell.width() - CELL_PAD_X, cell.height()));
             ui.add_space(CELL_PAD_X);
             let clicked = ui.add(btn).clicked();
@@ -457,9 +485,10 @@ fn header_cell(ui: &mut egui::Ui, pal: &Palette, title_key: &str, sorted: Option
             clicked
         })
         .inner;
-    // 底部分隔线（gapless 扩张对齐内建行背景画法）
+    // 底部分隔线（物理像素齐边）
     let gapless = cell.expand2(0.5 * ui.spacing().item_spacing).round_ui();
-    ui.painter().hline(gapless.x_range(), gapless.bottom(), egui::Stroke::new(1.0, pal.border));
+    ui.painter()
+        .hline(gapless.x_range(), snapped.bottom(), egui::Stroke::new(1.0, pal.border));
     clicked
 }
 

@@ -451,6 +451,7 @@ impl NetworkPageState {
                 let idx = self.store.len() as u32;
                 self.store.push_back(NetRow::from_conn(conn));
                 self.index.insert(key, idx);
+                touched.insert(idx);
             }
         }
 
@@ -597,15 +598,21 @@ impl NetworkPageState {
     // ── 渲染 ───────────────────────────────────────────────────
 
     pub fn render(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle) {
-        self.render_toolbar(ui, ctx, rt);
-        ui.separator();
+        let pal = dtheme::palette();
+        ui.spacing_mut().item_spacing.y = 0.0;
+        widgets::toolbar_bar(ui, &pal, |ui| {
+            self.render_toolbar(ui, ctx, rt);
+        });
 
         if let Some(ref err) = self.last_error {
             let err = err.clone();
-            if banner::error_banner(ui, &err) {
-                self.last_error = None;
-            }
-            ui.add_space(4.0);
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    if banner::error_banner(ui, &err) {
+                        self.last_error = None;
+                    }
+                });
         }
 
         self.rebuild_view();
@@ -698,22 +705,11 @@ impl NetworkPageState {
             // 状态多选下拉（保留多选语义）
             self.render_state_dropdown(ui, &pal);
 
-            // 弹性搜索框（surface 底 + border 描边 + focus accent）
-            {
-                let v = &mut ui.style_mut().visuals;
-                v.extreme_bg_color = pal.bg_elev1;
-                v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, pal.border);
-                v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, pal.border_strong);
-                v.widgets.active.bg_stroke = egui::Stroke::new(1.0, pal.accent);
-            }
+            // 弹性搜索框（Design v2 统一 30px 等高搜索框，预留右侧按钮空间防 1280px 裁切）
             let placeholder = t!("network.toolbar.search-placeholder");
-            let reserved = (ui.available_width() * 0.42).min(560.0);
-            let search_w = (ui.available_width() - reserved).clamp(180.0, 300.0);
-            let search_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .desired_width(search_w)
-                    .hint_text(placeholder.as_ref()),
-            );
+            let reserved = 540.0;
+            let search_w = (ui.available_width() - reserved).clamp(160.0, 260.0);
+            let search_resp = widgets::search_input(ui, &mut self.search, search_w, placeholder.as_ref(), &pal);
             if search_resp.changed() {
                 self.view_dirty = true;
             }
@@ -750,7 +746,7 @@ impl NetworkPageState {
                 pal.bg_elev1,
                 pal.hover,
                 pal.fg_primary,
-                Some(pal.border),
+                Some(pal.border_ctrl),
                 !self.store.is_empty(),
             )
             .clicked()
@@ -766,7 +762,7 @@ impl NetworkPageState {
                 pal.bg_elev1,
                 pal.hover,
                 pal.fg_primary,
-                Some(pal.border),
+                Some(pal.border_ctrl),
                 true,
             )
             .clicked()
@@ -781,15 +777,15 @@ impl NetworkPageState {
 
             widgets::vsep(ui, &pal);
 
-            // 显示历史（描边 toggle，开 = accent 文字）
+            // 显示历史（描边 toggle，开 = accent 文字 + 软底）
             {
                 let hist_label = t!("network.toolbar.show-history").to_string();
-                let (rest, fg) = if self.show_history {
-                    (pal.selected.bg, pal.accent)
+                let (rest, fg, border) = if self.show_history {
+                    (pal.selected.bg, pal.accent, pal.selected.border)
                 } else {
-                    (pal.bg_elev1, pal.fg_primary)
+                    (pal.bg_elev1, pal.fg_primary, pal.border_ctrl)
                 };
-                if widgets::flat_button(ui, None, &hist_label, rest, pal.hover, fg, Some(pal.border), true)
+                if widgets::flat_button(ui, None, &hist_label, rest, pal.hover, fg, Some(border), true)
                     .clicked()
                 {
                     self.show_history = !self.show_history;
@@ -797,11 +793,19 @@ impl NetworkPageState {
                 }
             }
 
-            // 密度切换（28/34px，spec §3.3）
-            // 密度切换（文字胶囊，点击循环紧凑/标准；React DataTable 同形态）
+            // 密度切换（文字胶囊，点击循环紧凑/标准）
             let density_label = t!(self.shell.density.title_key()).to_string();
             let density_tip = t!("design.table.density").to_string();
-            let density_resp = widgets::flat_button(ui, None, &density_label, pal.bg_elev1, pal.hover, pal.fg_primary, Some(pal.border), true);
+            let density_resp = widgets::flat_button(
+                ui,
+                None,
+                &density_label,
+                pal.bg_elev1,
+                pal.hover,
+                pal.fg_primary,
+                Some(pal.border_ctrl),
+                true,
+            );
             if density_resp.clicked() {
                 self.shell.density = match self.shell.density {
                     crate::design::table::TableDensity::Compact => crate::design::table::TableDensity::Standard,
@@ -841,9 +845,7 @@ impl NetworkPageState {
             )
         };
 
-        let state_btn = ui.add(egui::Button::new(
-            egui::RichText::new(state_label).color(pal.fg_primary),
-        ));
+        let state_btn = widgets::dropdown_trigger(ui, &state_label, 108.0, self.state_dropdown_open, pal);
         if state_btn.clicked() {
             self.state_dropdown_open = !self.state_dropdown_open;
         }
@@ -851,16 +853,17 @@ impl NetworkPageState {
 
         if self.state_dropdown_open {
             let popup_id = egui::Id::new("net_state_popup");
-            let popup_pos = egui::pos2(btn_rect.left(), btn_rect.bottom() + 2.0);
+            let popup_pos = egui::pos2(btn_rect.left(), btn_rect.bottom() + 5.0);
 
             let response = egui::Area::new(popup_id)
                 .order(egui::Order::Foreground)
                 .fixed_pos(popup_pos)
                 .constrain(true)
                 .show(ui.ctx(), |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_min_width(btn_rect.width().max(150.0));
+                    widgets::popover_frame(pal, 6).show(ui, |ui| {
+                        ui.set_min_width(btn_rect.width().max(168.0));
                         ui.set_max_height(280.0);
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 if ui.small_button(t!("network.toolbar.select-all").as_ref()).clicked() {
@@ -872,7 +875,7 @@ impl NetworkPageState {
                                     self.view_dirty = true;
                                 }
                             });
-                            ui.separator();
+                            widgets::separator(ui, pal.border);
 
                             for state in ALL_STATES {
                                 let mut checked = self.state_filter.contains(state);
@@ -1187,28 +1190,59 @@ impl NetworkPageState {
         let cancel = t!("network.kill-confirm.cancel");
         let pal = dtheme::palette();
 
-        egui::Window::new(title.as_ref())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .show(ui.ctx(), |ui| {
-                ui.add_space(4.0);
-                ui.label(message.as_ref());
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(egui::Button::new(
-                            egui::RichText::new(confirm.as_ref()).color(pal.danger.fg),
-                        ))
-                        .clicked()
-                    {
-                        confirmed = true;
-                    }
-                    if ui.button(cancel.as_ref()).clicked() {
-                        cancelled = true;
-                    }
-                });
-            });
+        widgets::show_modal(
+            ui.ctx(),
+            &pal,
+            widgets::ModalConfig {
+                id: "network_kill_confirm_modal",
+                title: title.as_ref(),
+                icon: Some(Icon::X),
+                icon_color: Some(pal.danger.fg),
+                width: 400.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(message.as_ref())
+                            .font(crate::design::fonts::body())
+                            .color(pal.fg_primary),
+                    )
+                    .wrap(),
+                );
+            },
+            |ui| {
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    confirm.as_ref(),
+                    pal.danger.fg,
+                    pal.danger_hover(),
+                    pal.on_accent,
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    confirmed = true;
+                }
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    cancel.as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border_ctrl),
+                    true,
+                )
+                .clicked()
+                {
+                    cancelled = true;
+                }
+            },
+        );
 
         if confirmed {
             if let Some(pid) = self.pending_kill_pid {

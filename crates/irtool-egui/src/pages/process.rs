@@ -696,15 +696,11 @@ impl ProcessPageState {
             self.rebuild_tree_and_parents(false);
         }
 
-        // 2. 工具栏（胶囊底 + 底部分隔线）
-        egui::Frame::new()
-            .fill(pal.bg_elev1)
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                self.render_toolbar(ui, ctx, rt, &pal);
-            });
-        widgets::separator(ui, pal.border);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        // 2. 工具栏（Design v2 对称上下 8px 内边距 + 1px 底线）
+        widgets::toolbar_bar(ui, &pal, |ui| {
+            self.render_toolbar(ui, ctx, rt, &pal);
+        });
 
         // 3. 错误横幅
         if let Some(ref err) = self.last_error {
