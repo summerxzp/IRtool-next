@@ -17,12 +17,12 @@ pub enum Page {
 }
 
 impl Page {
-    /// 主导航项（rail 上部，对齐 React 版顺序）。
+    /// 主导航项（rail 上部：网络监控 / 持久化 / Sysmon 日志 / 浏览器取证 / 进程监控）。
     pub const MAIN: [Page; 5] = [
         Page::Network,
         Page::Autoruns,
-        Page::BrowserForensics,
         Page::Sysmon,
+        Page::BrowserForensics,
         Page::Process,
     ];
 

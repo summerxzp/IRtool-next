@@ -1320,45 +1320,80 @@ impl ProcessPageState {
         let sysmon_count = sysmon_events.iter().filter(|e| e.process_id == entry.pid).count();
         let autoruns_count = self.autoruns_items.len();
 
-        egui::ScrollArea::vertical()
-            .id_salt("process_detail_scroll")
-            .show(ui, |ui| {
-                ui.add_space(4.0);
+        let is_bottom = self.detail_dock == DetailDock::Bottom;
+        let (dock_icon, dock_tip_key) = match self.detail_dock {
+            DetailDock::Right => (Icon::PanelLeft, "process.toolbar.detail-bottom"),
+            DetailDock::Bottom => (Icon::PanelLeftOpen, "process.toolbar.detail-right"),
+        };
+        let dock_tip = t!(dock_tip_key);
+        let mut close_clicked = false;
+        let mut toggle_dock = false;
 
-                // Header：图标 + 名称 + PID/PPID + 停靠切换钮 + 关闭钮
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        ui.add_space(6.0);
-                        if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, &pal).clicked() {
-                            self.detail_visible = false;
-                            self.selected_pid = None;
-                            self.sel_store_idx = None;
-                            self.shell.selected = None;
-                        }
-                        let (dock_icon, dock_tip_key) = match self.detail_dock {
-                            DetailDock::Right => (Icon::PanelLeft, "process.toolbar.detail-bottom"),
-                            DetailDock::Bottom => (Icon::PanelLeftOpen, "process.toolbar.detail-right"),
-                        };
-                        let dock_tip = t!(dock_tip_key);
-                        if widgets::icon_button(ui, dock_icon, dock_tip.as_ref(), false, &pal)
-                            .on_hover_text(dock_tip.as_ref())
-                            .clicked()
-                        {
-                            self.detail_dock = match self.detail_dock {
-                                DetailDock::Right => DetailDock::Bottom,
-                                DetailDock::Bottom => DetailDock::Right,
-                            };
-                        }
-
-                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                            ui.horizontal(|ui| {
+        // 1. 固定 Header（bg_subtle + 底 1px 分隔线）
+        widgets::detail_header_bar(ui, &pal, is_bottom, |ui| {
+            if is_bottom {
+                self.icon_cache.icon_or_placeholder(ui, entry.exe.as_deref(), 16.0);
+                ui.label(
+                    egui::RichText::new(&entry.name)
+                        .font(fonts::section())
+                        .strong()
+                        .color(pal.fg_primary),
+                );
+                if entry.is_suspicious {
+                    widgets::badge(
+                        ui,
+                        t!("process.table.suspicious").as_ref(),
+                        pal.warning.fg,
+                        pal.warning.bg,
+                        pal.warning.border,
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(format!("PID {} · PPID {}", entry.pid, entry.ppid))
+                        .font(fonts::mono_caption())
+                        .color(pal.fg_tertiary),
+                );
+                if !self.snapshot_time_str.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&self.snapshot_time_str)
+                            .font(fonts::mono_caption())
+                            .color(pal.fg_tertiary),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), &pal).clicked() {
+                        close_clicked = true;
+                    }
+                    if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), &pal).clicked() {
+                        toggle_dock = true;
+                    }
+                });
+            } else {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), &pal).clicked()
+                            {
+                                close_clicked = true;
+                            }
+                            if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), &pal).clicked() {
+                                toggle_dock = true;
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 self.icon_cache.icon_or_placeholder(ui, entry.exe.as_deref(), 16.0);
-                                ui.label(
-                                    egui::RichText::new(&entry.name)
-                                        .font(fonts::section())
-                                        .strong()
-                                        .color(pal.fg_primary),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&entry.name)
+                                            .font(fonts::section())
+                                            .strong()
+                                            .color(pal.fg_primary),
+                                    )
+                                    .truncate(),
                                 );
                                 if entry.is_suspicious {
                                     widgets::badge(
@@ -1370,119 +1405,144 @@ impl ProcessPageState {
                                     );
                                 }
                             });
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(
-                                    egui::RichText::new(format!("PID {}", entry.pid))
-                                        .font(fonts::mono_caption())
-                                        .color(pal.fg_tertiary),
-                                );
-                                ui.label(
-                                    egui::RichText::new("·")
-                                        .font(fonts::caption())
-                                        .color(pal.fg_tertiary),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!("PPID {}", entry.ppid))
-                                        .font(fonts::mono_caption())
-                                        .color(pal.fg_tertiary),
-                                );
-                                if !self.snapshot_time_str.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new("·")
-                                            .font(fonts::caption())
-                                            .color(pal.fg_tertiary),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(&self.snapshot_time_str)
-                                            .font(fonts::mono_caption())
-                                            .color(pal.fg_tertiary),
-                                    );
-                                }
-                            });
                         });
                     });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            egui::RichText::new(format!("PID {} · PPID {}", entry.pid, entry.ppid))
+                                .font(fonts::mono_caption())
+                                .color(pal.fg_tertiary),
+                        );
+                        if !self.snapshot_time_str.is_empty() {
+                            ui.label(
+                                egui::RichText::new("·")
+                                    .font(fonts::caption())
+                                    .color(pal.fg_tertiary),
+                            );
+                            ui.label(
+                                egui::RichText::new(&self.snapshot_time_str)
+                                    .font(fonts::mono_caption())
+                                    .color(pal.fg_tertiary),
+                            );
+                        }
+                    });
                 });
+            }
+        });
 
-                ui.add_space(8.0);
-                detail_row(ui, t!("process.detail.path").as_ref(), entry.exe.as_deref(), true, &pal);
-                if let Some(ref reason) = entry.suspicious_reason {
-                    ui.label(
-                        egui::RichText::new(t!("process.detail.suspicious-reason").as_ref())
-                            .font(fonts::caption())
-                            .color(pal.fg_tertiary),
-                    );
-                    ui.add_space(2.0);
-                    widgets::badge(ui, reason, pal.warning.fg, pal.warning.bg, pal.warning.border);
-                    ui.add_space(6.0);
-                }
+        if close_clicked {
+            self.detail_visible = false;
+            self.selected_pid = None;
+            self.sel_store_idx = None;
+            self.shell.selected = None;
+            return;
+        }
+        if toggle_dock {
+            self.detail_dock = match self.detail_dock {
+                DetailDock::Right => DetailDock::Bottom,
+                DetailDock::Bottom => DetailDock::Right,
+            };
+        }
 
-                // 5 Tab 栏（对齐 React ProcessDetail.tsx）
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                    if tab_pill(
-                        ui,
-                        t!("process.tabs.chain").as_ref(),
-                        Some(chain_count),
-                        self.active_tab == DetailTab::Chain,
-                        &pal,
-                    ) {
-                        self.active_tab = DetailTab::Chain;
-                    }
-                    if tab_pill(
-                        ui,
-                        t!("process.tabs.network").as_ref(),
-                        Some(net_count),
-                        self.active_tab == DetailTab::Network,
-                        &pal,
-                    ) {
-                        self.active_tab = DetailTab::Network;
-                    }
-                    if tab_pill(
-                        ui,
-                        t!("process.tabs.sysmon").as_ref(),
-                        Some(sysmon_count),
-                        self.active_tab == DetailTab::Sysmon,
-                        &pal,
-                    ) {
-                        self.active_tab = DetailTab::Sysmon;
-                    }
-                    if tab_pill(
-                        ui,
-                        t!("process.tabs.autoruns").as_ref(),
-                        Some(autoruns_count),
-                        self.active_tab == DetailTab::Autoruns,
-                        &pal,
-                    ) {
-                        self.active_tab = DetailTab::Autoruns;
-                    }
-                    if browser_name.is_some()
-                        && tab_pill(
-                            ui,
-                            t!("process.tabs.browser").as_ref(),
-                            None,
-                            self.active_tab == DetailTab::Browser,
-                            &pal,
-                        )
-                    {
-                        self.active_tab = DetailTab::Browser;
-                    }
-                });
+        // 2. 对称滚动正文
+        egui::ScrollArea::vertical()
+            .id_salt("process_detail_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if let Some(ref exe) = entry.exe {
+                            if !exe.is_empty() {
+                                widgets::detail_code_card(
+                                    ui,
+                                    t!("process.detail.path").as_ref(),
+                                    Some(exe),
+                                    t!("common.click-copy").as_ref(),
+                                    &pal,
+                                    |_| {},
+                                );
+                                ui.add_space(8.0);
+                            }
+                        }
+                        if let Some(ref reason) = entry.suspicious_reason {
+                            ui.label(
+                                egui::RichText::new(t!("process.detail.suspicious-reason").as_ref())
+                                    .font(fonts::caption())
+                                    .color(pal.fg_tertiary),
+                            );
+                            ui.add_space(3.0);
+                            widgets::badge(ui, reason, pal.warning.fg, pal.warning.bg, pal.warning.border);
+                            ui.add_space(8.0);
+                        }
 
-                ui.add_space(6.0);
-                widgets::separator(ui, pal.border);
-                ui.add_space(8.0);
+                        // 5 Tab 栏（对齐 React ProcessDetail.tsx）
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            if tab_pill(
+                                ui,
+                                t!("process.tabs.chain").as_ref(),
+                                Some(chain_count),
+                                self.active_tab == DetailTab::Chain,
+                                &pal,
+                            ) {
+                                self.active_tab = DetailTab::Chain;
+                            }
+                            if tab_pill(
+                                ui,
+                                t!("process.tabs.network").as_ref(),
+                                Some(net_count),
+                                self.active_tab == DetailTab::Network,
+                                &pal,
+                            ) {
+                                self.active_tab = DetailTab::Network;
+                            }
+                            if tab_pill(
+                                ui,
+                                t!("process.tabs.sysmon").as_ref(),
+                                Some(sysmon_count),
+                                self.active_tab == DetailTab::Sysmon,
+                                &pal,
+                            ) {
+                                self.active_tab = DetailTab::Sysmon;
+                            }
+                            if tab_pill(
+                                ui,
+                                t!("process.tabs.autoruns").as_ref(),
+                                Some(autoruns_count),
+                                self.active_tab == DetailTab::Autoruns,
+                                &pal,
+                            ) {
+                                self.active_tab = DetailTab::Autoruns;
+                            }
+                            if browser_name.is_some()
+                                && tab_pill(
+                                    ui,
+                                    t!("process.tabs.browser").as_ref(),
+                                    None,
+                                    self.active_tab == DetailTab::Browser,
+                                    &pal,
+                                )
+                            {
+                                self.active_tab = DetailTab::Browser;
+                            }
+                        });
 
-                // Tab 内容区
-                match self.active_tab {
-                    DetailTab::Chain => self.render_tab_chain(ui, &pal),
-                    DetailTab::Network => self.render_tab_network(ui, entry.pid, &pal),
-                    DetailTab::Sysmon => self.render_tab_sysmon(ui, entry.pid, sysmon_events, &pal),
-                    DetailTab::Autoruns => self.render_tab_autoruns(ui, entry.exe.as_deref(), &pal),
-                    DetailTab::Browser => self.render_tab_browser(ui, entry.pid, browser_name, &pal),
-                }
+                        ui.add_space(8.0);
+                        widgets::separator(ui, pal.border);
+                        ui.add_space(8.0);
+
+                        // Tab 内容区
+                        match self.active_tab {
+                            DetailTab::Chain => self.render_tab_chain(ui, &pal),
+                            DetailTab::Network => self.render_tab_network(ui, entry.pid, &pal),
+                            DetailTab::Sysmon => self.render_tab_sysmon(ui, entry.pid, sysmon_events, &pal),
+                            DetailTab::Autoruns => self.render_tab_autoruns(ui, entry.exe.as_deref(), &pal),
+                            DetailTab::Browser => self.render_tab_browser(ui, entry.pid, browser_name, &pal),
+                        }
+                    });
             });
     }
 
@@ -1986,22 +2046,7 @@ fn nav_link_button(ui: &mut egui::Ui, label: &str, pal: &Palette) -> bool {
 }
 
 fn detail_row(ui: &mut egui::Ui, label: &str, value: Option<&str>, mono: bool, pal: &Palette) {
-    let Some(val) = value else { return };
-    if val.is_empty() {
-        return;
-    }
-    ui.label(egui::RichText::new(label).font(fonts::caption()).color(pal.fg_tertiary));
-    let font = if mono { fonts::mono_table() } else { fonts::table() };
-    let resp = ui.add(
-        egui::Label::new(egui::RichText::new(val).font(font).color(pal.fg_primary))
-            .wrap()
-            .sense(egui::Sense::click()),
-    );
-    if resp.clicked() {
-        ui.ctx().copy_text(val.to_string());
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    ui.add_space(6.0);
+    widgets::detail_kv_row(ui, label, value, mono, t!("common.click-copy").as_ref(), pal);
 }
 
 fn stat_kv(ui: &mut egui::Ui, label: &str, value: &str, val_color: egui::Color32, pal: &Palette) {

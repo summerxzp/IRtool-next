@@ -683,12 +683,14 @@ pub fn show_modal(
                         Stroke::new(1.0, pal.border),
                     );
 
-                    // ── Body (四边严格均等 16px) ──
+                    // ── Body (四边严格均等 16px，超长内容限制最大高度避免顶出视口) ──
+                    let max_body_h = (screen.height() - 160.0).max(180.0);
                     egui::Frame::new()
                         .fill(pal.bg_elev1)
                         .inner_margin(Margin::same(metrics::MODAL_PAD))
                         .show(ui, |ui| {
                             ui.set_width(modal_w - (metrics::MODAL_PAD as f32) * 2.0);
+                            ui.set_max_height(max_body_h);
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                             body(ui);
                         });
@@ -736,4 +738,180 @@ pub fn show_modal(
     if close_clicked {
         *open = false;
     }
+}
+
+// ── 统一详情面板公共控件（Design v2 · 右侧/底栏双停靠共享）────────────
+
+/// 详情面板头部 26×26 图标钮（圆角 6px + hover 软底 + tooltip + 手型光标）。
+pub fn detail_header_icon_btn(ui: &mut egui::Ui, icon: Icon, tip: &str, pal: &Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(metrics::RADIUS_CTRL), pal.hover);
+    }
+    icon::draw(
+        ui,
+        icon,
+        rect.center(),
+        13.5,
+        if resp.hovered() { pal.fg_primary } else { pal.fg_secondary },
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    resp.on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// 详情面板固定顶栏容器（`bg_subtle` 轻表面 + 底部 1px 物理像素齐边线）。
+/// - `is_bottom == true` 时单行 `26px` 固定高，省垂直空间；
+/// - `is_bottom == false` 时自适应两行，防长标题裁切。
+pub fn detail_header_bar(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    is_bottom: bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let resp = egui::Frame::new()
+        .fill(pal.bg_subtle)
+        .inner_margin(Margin::symmetric(14, if is_bottom { 8 } else { 10 }))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if is_bottom {
+                let w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    Vec2::new(w, 26.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    add_contents,
+                );
+            } else {
+                add_contents(ui);
+            }
+        })
+        .response;
+    let ppp = ui.ctx().pixels_per_point();
+    let y = (resp.rect.bottom() * ppp).round() / ppp;
+    ui.painter()
+        .hline(resp.rect.x_range(), y, Stroke::new(1.0, pal.border));
+}
+
+/// 详情面板钉底操作区（自适应换行：单行 48px，按钮多于窄栏宽度时自动优雅折行无裁切；`bg_base` 分区底 + 顶 1px border）。
+pub fn detail_footer_bar(
+    ui: &mut egui::Ui,
+    id: &'static str,
+    pal: &Palette,
+    add_actions: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Panel::bottom(id)
+        .resizable(false)
+        .frame(
+            egui::Frame::new()
+                .fill(pal.bg_base)
+                .inner_margin(Margin::symmetric(14, 9)),
+        )
+        .show_separator_line(true)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                add_actions(ui);
+            });
+        });
+}
+
+/// 详情面板精细属性行（上下对称 6px 留白 + 底部 1px row_line 细线 + 点击复制）。
+pub fn detail_kv_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: Option<&str>,
+    mono: bool,
+    copy_hint: &str,
+    pal: &Palette,
+) {
+    let Some(value) = value else { return };
+    if value.is_empty() {
+        return;
+    }
+    let resp = egui::Frame::new()
+        .inner_margin(Margin::symmetric(0, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(
+                    egui::RichText::new(label)
+                        .font(fonts::caption())
+                        .color(pal.fg_tertiary),
+                );
+                let text = if mono {
+                    egui::RichText::new(value)
+                        .font(fonts::mono_table())
+                        .color(pal.fg_primary)
+                } else {
+                    egui::RichText::new(value)
+                        .font(fonts::table())
+                        .color(pal.fg_primary)
+                };
+                let val_resp = ui.add(egui::Label::new(text).wrap().sense(Sense::click()));
+                if val_resp.clicked() {
+                    ui.ctx().copy_text(value.to_string());
+                }
+                if val_resp.hovered() {
+                    val_resp
+                        .on_hover_text(copy_hint)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+            });
+        })
+        .response;
+    let ppp = ui.ctx().pixels_per_point();
+    let y = (resp.rect.bottom() * ppp).round() / ppp;
+    ui.painter()
+        .hline(resp.rect.x_range(), y, Stroke::new(1.0, pal.row_line));
+}
+
+/// 详情面板等宽代码卡片（`bg_subtle` + 1px border + 圆角 6px + 可选右侧徽章 + 点击复制）。
+pub fn detail_code_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    content: Option<&str>,
+    copy_hint: &str,
+    pal: &Palette,
+    right_slot: impl FnOnce(&mut egui::Ui),
+) {
+    let text = content.filter(|s| !s.is_empty()).unwrap_or("-");
+    egui::Frame::new()
+        .fill(pal.bg_subtle)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(metrics::RADIUS_CTRL))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(title)
+                            .font(fonts::caption())
+                            .strong()
+                            .color(pal.fg_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right_slot);
+                });
+                let resp = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(text)
+                            .font(fonts::mono_caption())
+                            .color(if text == "-" { pal.fg_tertiary } else { pal.fg_primary }),
+                    )
+                    .wrap()
+                    .sense(Sense::click()),
+                );
+                if resp.clicked() && text != "-" {
+                    ui.ctx().copy_text(text.to_string());
+                }
+                if resp.hovered() && text != "-" {
+                    resp.on_hover_text(copy_hint)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+            });
+        });
 }

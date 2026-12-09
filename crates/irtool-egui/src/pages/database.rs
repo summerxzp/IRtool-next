@@ -933,61 +933,89 @@ impl DatabasePageState {
             self.detail_visible = false;
             return;
         };
+        let is_bottom = self.detail_dock == DetailDock::Bottom;
+        let mut close_clicked = false;
+        let mut toggle_dock = false;
+        ui.spacing_mut().item_spacing.y = 0.0;
 
-        egui::ScrollArea::vertical().id_salt("db_detail_scroll").show(ui, |ui| {
-            ui.add_space(4.0);
-
-            // Header：类型语义徽章 + 来源 + 停靠切换钮 + 关闭钮
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    ui.add_space(6.0);
-                    if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, &pal).clicked() {
-                        self.detail_visible = false;
-                        self.selected_id = None;
-                        self.sel_store_idx = None;
-                        self.shell.selected = None;
+        // 1. 固定 Header（Design v2 统一右/底自适应）
+        widgets::detail_header_bar(ui, &pal, is_bottom, |ui| {
+            let (dock_icon, dock_tip_key) = match self.detail_dock {
+                DetailDock::Right => (Icon::PanelLeft, "database-search.toolbar.detail-bottom"),
+                DetailDock::Bottom => (Icon::PanelLeftOpen, "database-search.toolbar.detail-right"),
+            };
+            let dock_tip = t!(dock_tip_key);
+            if is_bottom {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let r = event_type_role(&event.event_type, &pal);
+                widgets::badge(ui, event_type_label(&event.event_type), r.fg, r.bg, r.border);
+                widgets::badge(ui, &event.source, pal.neutral.fg, pal.neutral.bg, pal.neutral.border);
+                ui.label(
+                    egui::RichText::new(&event.timestamp)
+                        .font(fonts::mono_caption())
+                        .color(pal.fg_secondary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), &pal).clicked() {
+                        close_clicked = true;
                     }
-                    let (dock_icon, dock_tip_key) = match self.detail_dock {
-                        DetailDock::Right => (Icon::PanelLeft, "database-search.toolbar.detail-bottom"),
-                        DetailDock::Bottom => (Icon::PanelLeftOpen, "database-search.toolbar.detail-right"),
-                    };
-                    let dock_tip = t!(dock_tip_key);
-                    if widgets::icon_button(ui, dock_icon, dock_tip.as_ref(), false, &pal)
-                        .on_hover_text(dock_tip.as_ref())
-                        .clicked()
-                    {
-                        self.detail_dock = match self.detail_dock {
-                            DetailDock::Right => DetailDock::Bottom,
-                            DetailDock::Bottom => DetailDock::Right,
-                        };
+                    if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), &pal).clicked() {
+                        toggle_dock = true;
                     }
-
-                    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let r = event_type_role(&event.event_type, &pal);
-                            widgets::badge(ui, event_type_label(&event.event_type), r.fg, r.bg, r.border);
-                            widgets::badge(
-                                ui,
-                                &event.source,
-                                pal.neutral.fg,
-                                pal.neutral.bg,
-                                pal.neutral.border,
-                            );
-                        });
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(&event.timestamp)
-                                .font(fonts::mono_caption())
-                                .color(pal.fg_secondary),
-                        );
-                    });
                 });
-            });
+            } else {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let r = event_type_role(&event.event_type, &pal);
+                        widgets::badge(ui, event_type_label(&event.event_type), r.fg, r.bg, r.border);
+                        widgets::badge(ui, &event.source, pal.neutral.fg, pal.neutral.bg, pal.neutral.border);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), &pal).clicked()
+                            {
+                                close_clicked = true;
+                            }
+                            if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), &pal).clicked() {
+                                toggle_dock = true;
+                            }
+                        });
+                    });
+                    ui.label(
+                        egui::RichText::new(&event.timestamp)
+                            .font(fonts::mono_caption())
+                            .color(pal.fg_secondary),
+                    );
+                });
+            }
+        });
 
-            ui.add_space(8.0);
-            widgets::separator(ui, pal.border);
-            ui.add_space(8.0);
+        if close_clicked {
+            self.detail_visible = false;
+            self.selected_id = None;
+            self.sel_store_idx = None;
+            self.shell.selected = None;
+            return;
+        }
+        if toggle_dock {
+            self.detail_dock = match self.detail_dock {
+                DetailDock::Right => DetailDock::Bottom,
+                DetailDock::Bottom => DetailDock::Right,
+            };
+        }
+
+        // 2. 对称滚动正文
+        egui::ScrollArea::vertical()
+            .id_salt("db_detail_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 0.0;
 
             // 公共字段
             detail_row(ui, t!("database-search.detail.time").as_ref(), nonempty(&event.timestamp), true, &pal);
@@ -1146,9 +1174,7 @@ impl DatabasePageState {
             }
 
             // Footer
-            ui.add_space(8.0);
-            widgets::separator(ui, pal.border);
-            ui.add_space(6.0);
+            ui.add_space(10.0);
             let id_s = event.record_id.to_string();
             let footer = t!(
                 "database-search.detail.footer",
@@ -1160,7 +1186,8 @@ impl DatabasePageState {
                     .font(fonts::mono_caption())
                     .color(pal.fg_tertiary),
             );
-        });
+                    });
+            });
     }
 
     // ── 底栏统计条 ───────────────────────────────────────────
@@ -1243,51 +1270,60 @@ impl DatabasePageState {
         let mut confirmed = false;
         let mut cancelled = false;
 
-        egui::Window::new(t!("database-search.clear-confirm.title").as_ref())
-            .id(egui::Id::new("db_clear_confirm_dlg"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .min_width(340.0)
-            .show(ui.ctx(), |ui| {
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(t!("database-search.clear-confirm.message").as_ref())
-                        .font(fonts::body())
-                        .color(pal.fg_primary),
+        let title = t!("database-search.clear-confirm.title");
+        widgets::show_modal(
+            ui.ctx(),
+            pal,
+            widgets::ModalConfig {
+                id: "db_clear_confirm_dlg",
+                title: title.as_ref(),
+                icon: Some(Icon::Trash),
+                icon_color: Some(pal.danger.fg),
+                width: 400.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(t!("database-search.clear-confirm.message").as_ref())
+                            .font(fonts::body())
+                            .color(pal.fg_primary),
+                    )
+                    .wrap(),
                 );
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Trash),
-                        t!("database-search.clear-confirm.confirm").as_ref(),
-                        pal.danger.fg,
-                        pal.danger_hover(),
-                        pal.on_accent,
-                        None,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        confirmed = true;
-                    }
-                    if widgets::flat_button(
-                        ui,
-                        None,
-                        t!("common.cancel").as_ref(),
-                        pal.bg_elev1,
-                        pal.hover,
-                        pal.fg_primary,
-                        Some(pal.border),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        cancelled = true;
-                    }
-                });
-            });
+            },
+            |ui| {
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Trash),
+                    t!("database-search.clear-confirm.confirm").as_ref(),
+                    pal.danger.fg,
+                    pal.danger_hover(),
+                    pal.on_accent,
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    confirmed = true;
+                }
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("common.cancel").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border_ctrl),
+                    true,
+                )
+                .clicked()
+                {
+                    cancelled = true;
+                }
+            },
+        );
 
         if confirmed {
             self.clear_events_async(ctx, rt);
@@ -1801,22 +1837,7 @@ fn render_empty_state(ui: &mut egui::Ui, pal: &Palette, ic: Icon, title: &str, h
 }
 
 fn detail_row(ui: &mut egui::Ui, label: &str, value: Option<&str>, mono: bool, pal: &Palette) {
-    let Some(val) = value else { return };
-    if val.is_empty() {
-        return;
-    }
-    ui.label(egui::RichText::new(label).font(fonts::caption()).color(pal.fg_tertiary));
-    let font = if mono { fonts::mono_table() } else { fonts::table() };
-    let resp = ui.add(
-        egui::Label::new(egui::RichText::new(val).font(font).color(pal.fg_primary))
-            .wrap()
-            .sense(egui::Sense::click()),
-    );
-    if resp.clicked() {
-        ui.ctx().copy_text(val.to_string());
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    ui.add_space(6.0);
+    widgets::detail_kv_row(ui, label, value, mono, t!("common.copy").as_ref(), pal);
 }
 
 fn stat_kv(ui: &mut egui::Ui, label: &str, value: &str, val_color: egui::Color32, pal: &Palette) {

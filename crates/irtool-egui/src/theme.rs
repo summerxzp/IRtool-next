@@ -197,18 +197,6 @@ pub const TABLE_ROW_HEIGHT: f32 = 22.0;
 #[allow(dead_code)]
 pub const TABLE_HEADER_HEIGHT: f32 = 24.0;
 
-/// 全局面板统一 frame：面板底填充、无边框、无阴影、无外边距。
-/// 用于 TopBottomPanel / SidePanel / CentralPanel，避免默认阴影/边框造成的黑边。
-pub fn panel_frame(inner_margin: egui::Margin) -> egui::Frame {
-    egui::Frame::new()
-        .fill(bg_primary())
-        .inner_margin(inner_margin)
-        .outer_margin(egui::Margin::ZERO)
-        .stroke(egui::Stroke::NONE)
-        .corner_radius(0.0)
-        .shadow(egui::Shadow::NONE)
-}
-
 /// 应用当前 resolved 主题（Light/Dark/System 三态运行时，P3 起替代旧 apply_light_theme）。
 pub fn apply(ctx: &egui::Context) {
     rt::apply(ctx);

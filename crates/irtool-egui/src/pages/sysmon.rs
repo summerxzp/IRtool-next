@@ -1100,95 +1100,106 @@ impl SysmonPageState {
             }
         }
 
-        // 固定 Header：事件类型徽章 + EventID + 停靠切换 + 关闭
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    let role = event_role(&event.event_type, &pal);
-                    widgets::badge(ui, event.event_type.label(), role.fg, role.bg, role.border);
-                    ui.label(
-                        egui::RichText::new(format!("EventID {}", event.event_id))
-                            .font(fonts::mono_caption())
-                            .color(pal.fg_tertiary),
-                    );
-                    if event.is_external {
-                        let ext = t!("log-collector.table.external");
-                        widgets::badge(ui, ext.as_ref(), pal.info.fg, pal.info.bg, pal.info.border);
-                    }
-                    if event.is_suspicious {
-                        let susp = t!("log-collector.detail.suspicious");
-                        widgets::badge_solid(ui, susp.as_ref(), pal.danger.fg, pal.on_accent);
-                    }
-                });
-                ui.add_space(2.0);
+        let is_bottom = self.detail_dock == DetailDock::Bottom;
+        let dock_icon = match self.detail_dock {
+            DetailDock::Right => Icon::PanelLeft,
+            DetailDock::Bottom => Icon::PanelLeftOpen,
+        };
+        let mut close_clicked = false;
+        let mut toggle_dock = false;
+
+        // 1. 固定 Header（bg_subtle + 底 1px 分隔线）
+        widgets::detail_header_bar(ui, &pal, is_bottom, |ui| {
+            let role = event_role(&event.event_type, &pal);
+            if is_bottom {
+                widgets::badge(ui, event.event_type.label(), role.fg, role.bg, role.border);
+                ui.label(
+                    egui::RichText::new(format!("EventID {}", event.event_id))
+                        .font(fonts::mono_caption())
+                        .color(pal.fg_tertiary),
+                );
+                if event.is_external {
+                    let ext = t!("log-collector.table.external");
+                    widgets::badge(ui, ext.as_ref(), pal.info.fg, pal.info.bg, pal.info.border);
+                }
+                if event.is_suspicious {
+                    let susp = t!("log-collector.detail.suspicious");
+                    widgets::badge_solid(ui, susp.as_ref(), pal.danger.fg, pal.on_accent);
+                }
                 ui.label(
                     egui::RichText::new(&d_time)
                         .font(fonts::mono_caption())
                         .color(pal.fg_secondary),
                 );
-            });
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
-                // 关闭按钮
-                let (xrect, xresp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
-                if xresp.hovered() {
-                    ui.painter().rect_filled(xrect, 4.0, pal.hover);
-                }
-                icon::draw(
-                    ui,
-                    Icon::X,
-                    xrect.center(),
-                    12.0,
-                    if xresp.hovered() {
-                        pal.fg_primary
-                    } else {
-                        pal.fg_secondary
-                    },
-                );
-                xresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "关闭详情"));
-                if xresp.clicked() {
-                    self.close_detail();
-                }
-
-                // 停靠切换（右 ↔ 底）
-                let (drect, dresp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
-                if dresp.hovered() {
-                    ui.painter().rect_filled(drect, 4.0, pal.hover);
-                }
-                let dock_icon = match self.detail_dock {
-                    DetailDock::Right => Icon::PanelLeft,
-                    DetailDock::Bottom => Icon::PanelLeftOpen,
-                };
-                icon::draw(
-                    ui,
-                    dock_icon,
-                    drect.center(),
-                    12.0,
-                    if dresp.hovered() {
-                        pal.fg_primary
-                    } else {
-                        pal.fg_secondary
-                    },
-                );
-                dresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "切换详情位置"));
-                if dresp.clicked() {
-                    self.detail_dock = match self.detail_dock {
-                        DetailDock::Right => DetailDock::Bottom,
-                        DetailDock::Bottom => DetailDock::Right,
-                    };
-                }
-            });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if widgets::detail_header_icon_btn(ui, Icon::X, "关闭详情", &pal).clicked() {
+                        close_clicked = true;
+                    }
+                    if widgets::detail_header_icon_btn(ui, dock_icon, "切换详情位置", &pal).clicked() {
+                        toggle_dock = true;
+                    }
+                });
+            } else {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        widgets::badge(ui, event.event_type.label(), role.fg, role.bg, role.border);
+                        ui.label(
+                            egui::RichText::new(format!("EventID {}", event.event_id))
+                                .font(fonts::mono_caption())
+                                .color(pal.fg_tertiary),
+                        );
+                        if event.is_external {
+                            let ext = t!("log-collector.table.external");
+                            widgets::badge(ui, ext.as_ref(), pal.info.fg, pal.info.bg, pal.info.border);
+                        }
+                        if event.is_suspicious {
+                            let susp = t!("log-collector.detail.suspicious");
+                            widgets::badge_solid(ui, susp.as_ref(), pal.danger.fg, pal.on_accent);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if widgets::detail_header_icon_btn(ui, Icon::X, "关闭详情", &pal).clicked() {
+                                close_clicked = true;
+                            }
+                            if widgets::detail_header_icon_btn(ui, dock_icon, "切换详情位置", &pal).clicked() {
+                                toggle_dock = true;
+                            }
+                        });
+                    });
+                    ui.label(
+                        egui::RichText::new(&d_time)
+                            .font(fonts::mono_caption())
+                            .color(pal.fg_secondary),
+                    );
+                });
+            }
         });
-        ui.add_space(4.0);
-        widgets::separator(ui, pal.border);
 
+        if close_clicked {
+            self.close_detail();
+            return;
+        }
+        if toggle_dock {
+            self.detail_dock = match self.detail_dock {
+                DetailDock::Right => DetailDock::Bottom,
+                DetailDock::Bottom => DetailDock::Right,
+            };
+        }
+
+        // 2. 对称滚动正文
         egui::ScrollArea::vertical()
             .id_salt("sysmon_detail_scroll")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add_space(6.0);
-                let hint = t!("network.detail.click-to-copy");
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let hint = t!("network.detail.click-to-copy");
 
                 // 公共字段
                 detail_row(ui, t!("log-collector.detail.time").as_ref(), Some(&d_time), true, &hint);
@@ -1399,18 +1410,17 @@ impl SysmonPageState {
 
                 // 进程链（可点击展开单个节点详情，对齐 React ProcessChain）
                 if pid > 0 {
-                    ui.add_space(6.0);
-                    widgets::separator(ui, pal.border);
-                    ui.add_space(4.0);
+                    ui.add_space(10.0);
                     ui.label(
                         egui::RichText::new(t!("log-collector.detail.process-chain").as_ref())
-                            .font(fonts::table())
+                            .font(fonts::caption())
                             .strong()
                             .color(pal.fg_secondary),
                     );
-                    ui.add_space(2.0);
+                    ui.add_space(6.0);
                     self.render_process_chain(ui, &event, &pal, &hint);
                 }
+                    });
             });
     }
 
@@ -1697,54 +1707,83 @@ impl SysmonPageState {
         let pal = dtheme::palette();
         let mut open = self.config_dialog_open;
         let mut apply = false;
+        let mut cancelled = false;
         let mut save_log_size = false;
 
         let title = t!("log-collector.config-dialog.title");
-        egui::Window::new(title.as_ref())
-            .open(&mut open)
-            .resizable(false)
-            .default_width(380.0)
-            .show(ui.ctx(), |ui| {
+        widgets::show_modal(
+            ui.ctx(),
+            &pal,
+            widgets::ModalConfig {
+                id: "sysmon_config_dlg",
+                title: title.as_ref(),
+                icon: Some(Icon::Settings),
+                icon_color: Some(pal.accent),
+                width: 440.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
                 ui.label(
                     egui::RichText::new(t!("log-collector.config-dialog.description").as_ref())
                         .font(fonts::caption())
-                        .color(pal.fg_tertiary),
+                        .color(pal.fg_secondary),
                 );
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .small_button(t!("log-collector.config-dialog.select-all").as_ref())
-                        .clicked()
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if widgets::ghost_action_button(
+                        ui,
+                        t!("log-collector.config-dialog.select-all").as_ref(),
+                        pal.accent,
+                        &pal,
+                    )
+                    .clicked()
                     {
                         self.enabled_event_keys = self.event_configs.iter().map(|c| c.key.clone()).collect();
                     }
-                    if ui
-                        .small_button(t!("log-collector.config-dialog.deselect-all").as_ref())
-                        .clicked()
+                    if widgets::ghost_action_button(
+                        ui,
+                        t!("log-collector.config-dialog.deselect-all").as_ref(),
+                        pal.fg_secondary,
+                        &pal,
+                    )
+                    .clicked()
                     {
                         self.enabled_event_keys.clear();
                     }
                 });
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                    for c in &self.event_configs {
-                        let mut checked = self.enabled_event_keys.contains(&c.key);
-                        if ui
-                            .checkbox(&mut checked, format!("{} (ID {})", c.name, c.event_id))
-                            .changed()
-                        {
-                            if checked {
-                                self.enabled_event_keys.push(c.key.clone());
-                            } else {
-                                self.enabled_event_keys.retain(|k| k != &c.key);
-                            }
-                        }
-                    }
-                });
-                ui.add_space(8.0);
-                widgets::separator(ui, pal.border);
                 ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(pal.bg_subtle)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(egui::CornerRadius::same(crate::design::tokens::metrics::RADIUS_CTRL))
+                    .inner_margin(egui::Margin::symmetric(6, 6))
+                    .show(ui, |ui| {
+                        let w = ui.available_width();
+                        egui::ScrollArea::vertical()
+                            .id_salt("sysmon_cfg_events_scroll")
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                for c in &self.event_configs {
+                                    let checked = self.enabled_event_keys.contains(&c.key);
+                                    let lbl = format!("{} (ID {})", c.name, c.event_id);
+                                    if widgets::multi_select_item(ui, &lbl, checked, w, &pal) {
+                                        if checked {
+                                            self.enabled_event_keys.retain(|k| k != &c.key);
+                                        } else {
+                                            self.enabled_event_keys.push(c.key.clone());
+                                        }
+                                    }
+                                }
+                            });
+                    });
+                ui.add_space(10.0);
+                widgets::separator(ui, pal.border);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(
                         egui::RichText::new(format!(
                             "{} ({}):",
@@ -1763,11 +1802,23 @@ impl SysmonPageState {
                             self.log_max_size_mb = v;
                         }
                     }
-                    if ui.button(t!("log-collector.monitor.save").as_ref()).clicked() {
+                    if widgets::flat_button(
+                        ui,
+                        None,
+                        t!("log-collector.monitor.save").as_ref(),
+                        pal.bg_elev1,
+                        pal.hover,
+                        pal.fg_primary,
+                        Some(pal.border),
+                        true,
+                    )
+                    .clicked()
+                    {
                         save_log_size = true;
                     }
                 });
-                ui.add_space(10.0);
+            },
+            |ui| {
                 if widgets::flat_button(
                     ui,
                     Some(Icon::Check),
@@ -1782,8 +1833,26 @@ impl SysmonPageState {
                 {
                     apply = true;
                 }
-            });
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("common.cancel").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    cancelled = true;
+                }
+            },
+        );
 
+        if cancelled {
+            open = false;
+        }
         self.config_dialog_open = open;
 
         if apply {
@@ -1833,29 +1902,56 @@ impl SysmonPageState {
         let mut cancelled = false;
 
         let title = t!("log-collector.clear-confirm.title");
-        egui::Window::new(title.as_ref())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .show(ui.ctx(), |ui| {
-                ui.add_space(4.0);
-                ui.label(t!("log-collector.clear-confirm.message").as_ref());
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button(t!("common.cancel").as_ref()).clicked() {
-                        cancelled = true;
-                    }
-                    if ui
-                        .add(egui::Button::new(
-                            egui::RichText::new(t!("log-collector.clear-confirm.confirm").as_ref())
-                                .color(pal.danger.fg),
-                        ))
-                        .clicked()
-                    {
-                        confirmed = true;
-                    }
-                });
-            });
+        widgets::show_modal(
+            ui.ctx(),
+            &pal,
+            widgets::ModalConfig {
+                id: "sysmon_clear_confirm_dlg",
+                title: title.as_ref(),
+                icon: Some(Icon::Trash),
+                icon_color: Some(pal.danger.fg),
+                width: 400.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
+                ui.label(
+                    egui::RichText::new(t!("log-collector.clear-confirm.message").as_ref())
+                        .font(fonts::body())
+                        .color(pal.fg_primary),
+                );
+            },
+            |ui| {
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Trash),
+                    t!("log-collector.clear-confirm.confirm").as_ref(),
+                    pal.danger.fg,
+                    pal.danger_hover(),
+                    pal.on_accent,
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    confirmed = true;
+                }
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("common.cancel").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    cancelled = true;
+                }
+            },
+        );
 
         if confirmed {
             self.events.clear();
@@ -1881,29 +1977,56 @@ impl SysmonPageState {
         let mut cancelled = false;
 
         let title = t!("log-collector.uninstall-confirm.title");
-        egui::Window::new(title.as_ref())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .show(ui.ctx(), |ui| {
-                ui.add_space(4.0);
-                ui.label(t!("log-collector.uninstall-confirm.message").as_ref());
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button(t!("common.cancel").as_ref()).clicked() {
-                        cancelled = true;
-                    }
-                    if ui
-                        .add(egui::Button::new(
-                            egui::RichText::new(t!("log-collector.uninstall-confirm.confirm").as_ref())
-                                .color(pal.danger.fg),
-                        ))
-                        .clicked()
-                    {
-                        confirmed = true;
-                    }
-                });
-            });
+        widgets::show_modal(
+            ui.ctx(),
+            &pal,
+            widgets::ModalConfig {
+                id: "sysmon_uninstall_confirm_dlg",
+                title: title.as_ref(),
+                icon: Some(Icon::Trash),
+                icon_color: Some(pal.danger.fg),
+                width: 400.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
+                ui.label(
+                    egui::RichText::new(t!("log-collector.uninstall-confirm.message").as_ref())
+                        .font(fonts::body())
+                        .color(pal.fg_primary),
+                );
+            },
+            |ui| {
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Trash),
+                    t!("log-collector.uninstall-confirm.confirm").as_ref(),
+                    pal.danger.fg,
+                    pal.danger_hover(),
+                    pal.on_accent,
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    confirmed = true;
+                }
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("common.cancel").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    cancelled = true;
+                }
+            },
+        );
 
         if confirmed {
             let ctx_clone = ctx.clone();
@@ -1943,48 +2066,74 @@ impl SysmonPageState {
         let mut cancelled = false;
 
         let title = t!("log-collector.install.title");
-        egui::Window::new(title.as_ref())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .show(ui.ctx(), |ui| {
-                ui.add_space(4.0);
+        widgets::show_modal(
+            ui.ctx(),
+            &pal,
+            widgets::ModalConfig {
+                id: "sysmon_install_confirm_dlg",
+                title: title.as_ref(),
+                icon: Some(Icon::Download),
+                icon_color: Some(pal.accent),
+                width: 440.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
                 ui.label(
                     egui::RichText::new(t!("log-collector.install.description").as_ref())
-                        .font(fonts::table())
-                        .color(pal.fg_secondary),
+                        .font(fonts::body())
+                        .color(pal.fg_primary),
                 );
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "• {}\n• {}",
-                        t!("log-collector.install.warning-admin"),
-                        t!("log-collector.install.warning-driver")
-                    ))
-                    .font(fonts::caption())
-                    .color(pal.fg_tertiary),
-                );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button(t!("common.cancel").as_ref()).clicked() {
-                        cancelled = true;
-                    }
-                    if widgets::flat_button(
-                        ui,
-                        None,
-                        t!("log-collector.install.accept-and-install").as_ref(),
-                        pal.accent,
-                        pal.accent_hover(),
-                        pal.on_accent,
-                        None,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        confirmed = true;
-                    }
-                });
-            });
+                ui.add_space(10.0);
+                egui::Frame::new()
+                    .fill(pal.bg_subtle)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(egui::CornerRadius::same(crate::design::tokens::metrics::RADIUS_CTRL))
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "• {}\n• {}",
+                                t!("log-collector.install.warning-admin"),
+                                t!("log-collector.install.warning-driver")
+                            ))
+                            .font(fonts::caption())
+                            .color(pal.fg_secondary),
+                        );
+                    });
+            },
+            |ui| {
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("log-collector.install.accept-and-install").as_ref(),
+                    pal.accent,
+                    pal.accent_hover(),
+                    pal.on_accent,
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    confirmed = true;
+                }
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("common.cancel").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    cancelled = true;
+                }
+            },
+        );
 
         if confirmed {
             let ctx_clone = ctx.clone();
@@ -2220,29 +2369,10 @@ fn event_role(t: &SysmonEventType, pal: &Palette) -> RoleColors {
     }
 }
 
-/// 明细行：caption/fg-tertiary 标签 + 可点击复制值（与 network.rs 一致）。
+/// 明细行：统一复用 `widgets::detail_kv_row`。
 fn detail_row(ui: &mut egui::Ui, label: &str, value: Option<&str>, mono: bool, hint: &str) {
-    let Some(value) = value else { return };
-    if value.is_empty() {
-        return;
-    }
     let pal = dtheme::palette();
-    ui.label(egui::RichText::new(label).font(fonts::caption()).color(pal.fg_tertiary));
-    let text = if mono {
-        egui::RichText::new(value)
-            .font(fonts::mono_caption())
-            .color(pal.fg_primary)
-    } else {
-        egui::RichText::new(value).font(fonts::body()).color(pal.fg_primary)
-    };
-    let resp = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
-    if resp.clicked() {
-        ui.ctx().copy_text(value.to_string());
-    }
-    if resp.hovered() {
-        resp.on_hover_text(hint);
-    }
-    ui.add_space(2.0);
+    widgets::detail_kv_row(ui, label, value, mono, hint, &pal);
 }
 
 // ── Free helpers ──────────────────────────────────────────

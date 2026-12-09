@@ -1088,244 +1088,380 @@ impl AutorunsPageState {
             return;
         };
 
-        egui::ScrollArea::vertical()
-            .id_salt("autoruns_detail_scroll")
-            .show(ui, |ui| {
-                ui.add_space(4.0);
+        let is_bottom = self.detail_dock == DetailDock::Bottom;
+        let (dock_icon, dock_tip_key) = match self.detail_dock {
+            DetailDock::Right => (Icon::PanelLeft, "autoruns.toolbar.detail-bottom"),
+            DetailDock::Bottom => (Icon::PanelLeftOpen, "autoruns.toolbar.detail-right"),
+        };
+        let dock_tip = t!(dock_tip_key);
+        let mut close_clicked = false;
+        let mut toggle_dock = false;
 
-                // Header：条目标题 + 签名徽章/类别/文件大小 + 停靠切换钮 + 关闭钮
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        ui.add_space(6.0);
-                        // 关闭按钮（最右）
-                        if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, &pal).clicked() {
-                            self.detail_visible = false;
-                            self.selected_id = None;
-                            self.sel_store_idx = None;
-                            self.shell.selected = None;
-                        }
-                        // 右/底停靠位置切换（对齐 network.rs / sysmon.rs）
-                        let (dock_icon, dock_tip_key) = match self.detail_dock {
-                            DetailDock::Right => (Icon::PanelLeft, "autoruns.toolbar.detail-bottom"),
-                            DetailDock::Bottom => (Icon::PanelLeftOpen, "autoruns.toolbar.detail-right"),
-                        };
-                        let dock_tip = t!(dock_tip_key);
-                        if widgets::icon_button(ui, dock_icon, dock_tip.as_ref(), false, &pal)
-                            .on_hover_text(dock_tip.as_ref())
-                            .clicked()
-                        {
-                            self.detail_dock = match self.detail_dock {
-                                DetailDock::Right => DetailDock::Bottom,
-                                DetailDock::Bottom => DetailDock::Right,
-                            };
-                        }
-
-                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                            ui.label(
-                                egui::RichText::new(&item.entry)
-                                    .font(fonts::section())
-                                    .strong()
-                                    .color(pal.fg_primary),
-                            );
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                render_signature_badge(ui, &item.signature, &pal);
-                                ui.label(
-                                    egui::RichText::new("·")
-                                        .font(fonts::caption())
-                                        .color(pal.fg_tertiary),
+        // 1. 固定 Header（bg_subtle + 底 1px 分隔线）
+        widgets::detail_header_bar(ui, &pal, is_bottom, |ui| {
+            if is_bottom {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&item.entry)
+                            .font(fonts::section())
+                            .strong()
+                            .color(pal.fg_primary),
+                    )
+                    .truncate(),
+                );
+                render_signature_badge(ui, &item.signature, &pal);
+                widgets::badge(ui, &item.category, pal.neutral.fg, pal.neutral.bg, pal.neutral.border);
+                if let Some(size) = item.file_size {
+                    ui.label(
+                        egui::RichText::new(format_size(size))
+                            .font(fonts::mono_caption())
+                            .color(pal.fg_tertiary),
+                    );
+                }
+                if !item.enabled {
+                    widgets::badge(
+                        ui,
+                        t!("autoruns.toolbar.status-disabled").as_ref(),
+                        pal.neutral.fg,
+                        pal.neutral.bg,
+                        pal.neutral.border,
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), &pal).clicked() {
+                        close_clicked = true;
+                    }
+                    if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), &pal).clicked() {
+                        toggle_dock = true;
+                    }
+                });
+            } else {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), &pal).clicked()
+                            {
+                                close_clicked = true;
+                            }
+                            if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), &pal).clicked() {
+                                toggle_dock = true;
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&item.entry)
+                                            .font(fonts::section())
+                                            .strong()
+                                            .color(pal.fg_primary),
+                                    )
+                                    .truncate(),
                                 );
-                                ui.label(
-                                    egui::RichText::new(&item.category)
-                                        .font(fonts::caption())
-                                        .color(pal.fg_secondary),
-                                );
-                                if let Some(size) = item.file_size {
-                                    ui.label(
-                                        egui::RichText::new("·")
-                                            .font(fonts::caption())
-                                            .color(pal.fg_tertiary),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(format_size(size))
-                                            .font(fonts::caption())
-                                            .color(pal.fg_tertiary),
-                                    );
-                                }
-                                if !item.enabled {
-                                    ui.label(
-                                        egui::RichText::new("·")
-                                            .font(fonts::caption())
-                                            .color(pal.fg_tertiary),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(t!("autoruns.toolbar.status-disabled").as_ref())
-                                            .font(fonts::caption())
-                                            .color(pal.fg_tertiary),
-                                    );
-                                }
                             });
                         });
                     });
-                });
-
-                ui.add_space(8.0);
-                widgets::separator(ui, pal.border);
-                ui.add_space(8.0);
-
-                // 明细字段（全量 i18n + 可点击复制）
-                detail_row(ui, t!("autoruns.detail.image-path").as_ref(), item.image_path.as_deref(), true, &pal);
-                detail_row(
-                    ui,
-                    t!("autoruns.detail.launch-string").as_ref(),
-                    item.launch_string.as_deref(),
-                    true,
-                    &pal,
-                );
-                detail_row(ui, t!("autoruns.detail.location").as_ref(), Some(&item.location), true, &pal);
-                detail_row(ui, t!("autoruns.detail.publisher").as_ref(), Some(&item.publisher), false, &pal);
-                detail_row(ui, t!("autoruns.detail.description").as_ref(), Some(&item.description), false, &pal);
-                detail_row(ui, t!("autoruns.detail.timestamp").as_ref(), item.timestamp.as_deref(), true, &pal);
-                if let Some(ref v) = item.file_version {
-                    detail_row(ui, t!("autoruns.detail.version").as_ref(), Some(v), false, &pal);
-                }
-                if let Some(ref s) = item.service_name {
-                    detail_row(ui, t!("autoruns.detail.service-name").as_ref(), Some(s), false, &pal);
-                }
-                if !item.file_exists {
-                    ui.add_space(4.0);
-                    widgets::badge(
-                        ui,
-                        t!("autoruns.detail.file-not-found").as_ref(),
-                        pal.danger.fg,
-                        pal.danger.bg,
-                        pal.danger.border,
-                    );
-                    ui.add_space(4.0);
-                }
-                if let Some(size) = item.file_size {
-                    let sz = format_size(size);
-                    detail_row(ui, t!("autoruns.detail.file-size").as_ref(), Some(&sz), false, &pal);
-                }
-                if !item.risk_reasons.is_empty() {
-                    ui.label(
-                        egui::RichText::new(t!("autoruns.detail.risk-reasons").as_ref())
-                            .font(fonts::caption())
-                            .color(pal.fg_tertiary),
-                    );
-                    ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
-                        for reason in &item.risk_reasons {
-                            widgets::badge(ui, reason, pal.warning.fg, pal.warning.bg, pal.warning.border);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        render_signature_badge(ui, &item.signature, &pal);
+                        widgets::badge(ui, &item.category, pal.neutral.fg, pal.neutral.bg, pal.neutral.border);
+                        if let Some(size) = item.file_size {
+                            ui.label(
+                                egui::RichText::new(format_size(size))
+                                    .font(fonts::mono_caption())
+                                    .color(pal.fg_tertiary),
+                            );
+                        }
+                        if !item.enabled {
+                            widgets::badge(
+                                ui,
+                                t!("autoruns.toolbar.status-disabled").as_ref(),
+                                pal.neutral.fg,
+                                pal.neutral.bg,
+                                pal.neutral.border,
+                            );
                         }
                     });
-                    ui.add_space(6.0);
-                }
-                if let Some(ref h) = item.sha256 {
-                    detail_row(ui, "SHA-256", Some(h), true, &pal);
-                }
-                if let Some(ref h) = item.md5 {
-                    detail_row(ui, "MD5", Some(h), true, &pal);
-                }
+                });
+            }
+        });
 
-                ui.add_space(8.0);
-                widgets::separator(ui, pal.border);
-                ui.add_space(8.0);
+        if close_clicked {
+            self.detail_visible = false;
+            self.selected_id = None;
+            self.sel_store_idx = None;
+            self.shell.selected = None;
+            return;
+        }
+        if toggle_dock {
+            self.detail_dock = match self.detail_dock {
+                DetailDock::Right => DetailDock::Bottom,
+                DetailDock::Bottom => DetailDock::Right,
+            };
+        }
 
-                // 操作按钮区（对齐 React AutorunsDetail.tsx）
-                let can_reg = item.location.contains("HKLM") || item.location.contains("HKCU");
-                let can_explorer = item.image_path.is_some() && item.file_exists;
+        // 2. 固定底部操作栏（在 ScrollArea 之前占位，确保永远贴底不滚动消失）
+        let can_reg = item.location.contains("HKLM") || item.location.contains("HKCU");
+        let can_explorer = item.image_path.is_some() && item.file_exists;
+        let mut delete_clicked = false;
+        let mut reg_clicked = false;
+        let mut explorer_clicked = false;
+        let mut hash_clicked = false;
+        let mut view_proc_clicked = false;
+
+        widgets::detail_footer_bar(ui, "autoruns_detail_footer", &pal, |ui| {
+            if widgets::flat_button(
+                ui,
+                Some(Icon::Trash),
+                t!("autoruns.detail.delete").as_ref(),
+                pal.danger.fg,
+                pal.danger_hover(),
+                pal.on_accent,
+                None,
+                true,
+            )
+            .clicked()
+            {
+                delete_clicked = true;
+            }
+            if can_reg
+                && widgets::flat_button(
+                    ui,
+                    None,
+                    t!("autoruns.detail.jump-registry").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+            {
+                reg_clicked = true;
+            }
+            if can_explorer
+                && widgets::flat_button(
+                    ui,
+                    None,
+                    t!("autoruns.context-menu.open-explorer").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+            {
+                explorer_clicked = true;
+            }
+            if item.image_path.is_some()
+                && widgets::flat_button(
+                    ui,
+                    None,
+                    t!("autoruns.context-menu.calculate-hash").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+            {
+                hash_clicked = true;
+            }
+            if item.image_path.is_some()
+                && widgets::flat_button(
+                    ui,
+                    None,
+                    t!("autoruns.detail.view-process").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+            {
+                view_proc_clicked = true;
+            }
+        });
+
+        if delete_clicked {
+            self.pending_delete_id = Some(item.id);
+            self.delete_confirm_open = true;
+        }
+        if reg_clicked {
+            if let Err(e) = AutorunsService::open_regedit(item.location.clone()) {
+                self.last_error = Some(e.to_string());
+            }
+        }
+        if explorer_clicked {
+            if let Some(ref path) = item.image_path {
+                if let Err(e) = AutorunsService::open_explorer(path.clone()) {
+                    self.last_error = Some(e.to_string());
+                }
+            }
+        }
+        if hash_clicked {
+            self.trigger_single_hash(item.id, ctx, rt);
+        }
+        if view_proc_clicked {
+            if let Some(ref path) = item.image_path {
+                self.pending_nav_process = Some(path.clone());
+            }
+        }
+
+        // 3. 中部自适应滚动内容区（底栏宽屏双列，右栏单列）
+        let copy_hint = t!("common.click-copy");
+        let render_meta = |ui: &mut egui::Ui| {
+            detail_row(ui, t!("autoruns.detail.publisher").as_ref(), Some(&item.publisher), false, &pal);
+            detail_row(ui, t!("autoruns.detail.description").as_ref(), Some(&item.description), false, &pal);
+            detail_row(ui, t!("autoruns.detail.timestamp").as_ref(), item.timestamp.as_deref(), true, &pal);
+            if let Some(ref v) = item.file_version {
+                detail_row(ui, t!("autoruns.detail.version").as_ref(), Some(v), false, &pal);
+            }
+            if let Some(ref s) = item.service_name {
+                detail_row(ui, t!("autoruns.detail.service-name").as_ref(), Some(s), false, &pal);
+            }
+            if let Some(size) = item.file_size {
+                let sz = format_size(size);
+                detail_row(ui, t!("autoruns.detail.file-size").as_ref(), Some(&sz), false, &pal);
+            }
+            if !item.file_exists {
+                ui.add_space(6.0);
+                widgets::badge(
+                    ui,
+                    t!("autoruns.detail.file-not-found").as_ref(),
+                    pal.danger.fg,
+                    pal.danger.bg,
+                    pal.danger.border,
+                );
+            }
+            if !item.risk_reasons.is_empty() {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(t!("autoruns.detail.risk-reasons").as_ref())
+                        .font(fonts::caption())
+                        .color(pal.fg_tertiary),
+                );
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Trash),
-                        t!("autoruns.detail.delete").as_ref(),
-                        pal.danger.fg,
-                        pal.danger_hover(),
-                        pal.on_accent,
-                        None,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.pending_delete_id = Some(item.id);
-                        self.delete_confirm_open = true;
-                    }
-
-                    if can_reg
-                        && widgets::flat_button(
-                            ui,
-                            None,
-                            t!("autoruns.detail.jump-registry").as_ref(),
-                            pal.bg_elev1,
-                            pal.hover,
-                            pal.fg_primary,
-                            Some(pal.border),
-                            true,
-                        )
-                        .clicked()
-                    {
-                        if let Err(e) = AutorunsService::open_regedit(item.location.clone()) {
-                            self.last_error = Some(e.to_string());
-                        }
-                    }
-
-                    if can_explorer
-                        && widgets::flat_button(
-                            ui,
-                            None,
-                            t!("autoruns.context-menu.open-explorer").as_ref(),
-                            pal.bg_elev1,
-                            pal.hover,
-                            pal.fg_primary,
-                            Some(pal.border),
-                            true,
-                        )
-                        .clicked()
-                    {
-                        if let Some(ref path) = item.image_path {
-                            if let Err(e) = AutorunsService::open_explorer(path.clone()) {
-                                self.last_error = Some(e.to_string());
-                            }
-                        }
-                    }
-
-                    if item.image_path.is_some()
-                        && widgets::flat_button(
-                            ui,
-                            None,
-                            t!("autoruns.context-menu.calculate-hash").as_ref(),
-                            pal.bg_elev1,
-                            pal.hover,
-                            pal.fg_primary,
-                            Some(pal.border),
-                            true,
-                        )
-                        .clicked()
-                    {
-                        self.trigger_single_hash(item.id, ctx, rt);
-                    }
-
-                    if let Some(ref path) = item.image_path {
-                        if widgets::flat_button(
-                            ui,
-                            None,
-                            t!("autoruns.detail.view-process").as_ref(),
-                            pal.bg_elev1,
-                            pal.hover,
-                            pal.fg_primary,
-                            Some(pal.border),
-                            true,
-                        )
-                        .clicked()
-                        {
-                            self.pending_nav_process = Some(path.clone());
-                        }
+                    for reason in &item.risk_reasons {
+                        widgets::badge(ui, reason, pal.warning.fg, pal.warning.bg, pal.warning.border);
                     }
                 });
+            }
+        };
+
+        let render_cards = |ui: &mut egui::Ui| {
+            let mut first = true;
+            if let Some(ref path) = item.image_path {
+                if !path.is_empty() {
+                    widgets::detail_code_card(
+                        ui,
+                        t!("autoruns.detail.image-path").as_ref(),
+                        Some(path),
+                        copy_hint.as_ref(),
+                        &pal,
+                        |_| {},
+                    );
+                    first = false;
+                }
+            }
+            if let Some(ref ls) = item.launch_string {
+                if !ls.is_empty() {
+                    if !first {
+                        ui.add_space(8.0);
+                    }
+                    widgets::detail_code_card(
+                        ui,
+                        t!("autoruns.detail.launch-string").as_ref(),
+                        Some(ls),
+                        copy_hint.as_ref(),
+                        &pal,
+                        |_| {},
+                    );
+                    first = false;
+                }
+            }
+            if !item.location.is_empty() {
+                if !first {
+                    ui.add_space(8.0);
+                }
+                widgets::detail_code_card(
+                    ui,
+                    t!("autoruns.detail.location").as_ref(),
+                    Some(&item.location),
+                    copy_hint.as_ref(),
+                    &pal,
+                    |_| {},
+                );
+                first = false;
+            }
+            if let Some(ref h) = item.sha256 {
+                if !h.is_empty() {
+                    if !first {
+                        ui.add_space(8.0);
+                    }
+                    widgets::detail_code_card(ui, "SHA-256", Some(h), copy_hint.as_ref(), &pal, |_| {});
+                    first = false;
+                }
+            }
+            if let Some(ref h) = item.md5 {
+                if !h.is_empty() {
+                    if !first {
+                        ui.add_space(8.0);
+                    }
+                    widgets::detail_code_card(ui, "MD5", Some(h), copy_hint.as_ref(), &pal, |_| {});
+                }
+            }
+        };
+
+        egui::ScrollArea::vertical()
+            .id_salt("autoruns_detail_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        let avail_w = ui.available_width();
+                        if is_bottom && avail_w >= 680.0 {
+                            let gap = 20.0;
+                            let left_w = ((avail_w - gap) * 0.44).clamp(240.0, 420.0);
+                            let right_w = (avail_w - gap - left_w).max(260.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(left_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        ui.set_min_width(left_w);
+                                        ui.set_max_width(left_w);
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        render_meta(ui);
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(right_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        ui.set_min_width(right_w);
+                                        ui.set_max_width(right_w);
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        render_cards(ui);
+                                    },
+                                );
+                            });
+                        } else {
+                            ui.set_min_width(avail_w);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            render_meta(ui);
+                            ui.add_space(10.0);
+                            render_cards(ui);
+                        }
+                    });
             });
     }
 
@@ -1419,52 +1555,58 @@ impl AutorunsPageState {
             .map(|i| (i.entry.clone(), i.category.clone()))
             .unwrap_or_default();
 
-        egui::Window::new(t!("autoruns.delete-confirm.title").as_ref())
-            .id(egui::Id::new("autoruns_delete_confirm_dlg"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .min_width(340.0)
-            .show(ui.ctx(), |ui| {
-                ui.add_space(4.0);
+        let del_title = t!("autoruns.delete-confirm.title");
+        widgets::show_modal(
+            ui.ctx(),
+            pal,
+            widgets::ModalConfig {
+                id: "autoruns_delete_confirm_dlg",
+                title: del_title.as_ref(),
+                icon: Some(Icon::Trash),
+                icon_color: Some(pal.danger.fg),
+                width: 420.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
                 let msg = t!(
                     "autoruns.delete-confirm.message",
                     entry = entry_name.as_str(),
                     category = category_name.as_str()
                 );
                 ui.label(egui::RichText::new(msg.as_ref()).font(fonts::body()).color(pal.fg_primary));
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Trash),
-                        t!("autoruns.delete-confirm.confirm").as_ref(),
-                        pal.danger.fg,
-                        pal.danger_hover(),
-                        pal.on_accent,
-                        None,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        confirmed = true;
-                    }
-                    if widgets::flat_button(
-                        ui,
-                        None,
-                        t!("common.cancel").as_ref(),
-                        pal.bg_elev1,
-                        pal.hover,
-                        pal.fg_primary,
-                        Some(pal.border),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        cancelled = true;
-                    }
-                });
-            });
+            },
+            |ui| {
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Trash),
+                    t!("autoruns.delete-confirm.confirm").as_ref(),
+                    pal.danger.fg,
+                    pal.danger_hover(),
+                    pal.on_accent,
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    confirmed = true;
+                }
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("common.cancel").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    cancelled = true;
+                }
+            },
+        );
 
         if confirmed {
             if let Some(entry_id) = self.pending_delete_id {
@@ -1511,51 +1653,57 @@ impl AutorunsPageState {
         let mut confirmed = false;
         let mut cancelled = false;
 
-        egui::Window::new(t!("autoruns.batch-hash.title").as_ref())
-            .id(egui::Id::new("autoruns_batch_hash_dlg"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .min_width(360.0)
-            .show(ui.ctx(), |ui| {
-                ui.add_space(4.0);
+        let hash_title = t!("autoruns.batch-hash.title");
+        widgets::show_modal(
+            ui.ctx(),
+            pal,
+            widgets::ModalConfig {
+                id: "autoruns_batch_hash_dlg",
+                title: hash_title.as_ref(),
+                icon: None,
+                icon_color: None,
+                width: 420.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
                 ui.label(
                     egui::RichText::new(t!("autoruns.batch-hash.message").as_ref())
                         .font(fonts::body())
                         .color(pal.fg_primary),
                 );
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if widgets::flat_button(
-                        ui,
-                        None,
-                        t!("common.confirm").as_ref(),
-                        pal.accent,
-                        pal.accent_hover(),
-                        pal.on_accent,
-                        None,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        confirmed = true;
-                    }
-                    if widgets::flat_button(
-                        ui,
-                        None,
-                        t!("common.cancel").as_ref(),
-                        pal.bg_elev1,
-                        pal.hover,
-                        pal.fg_primary,
-                        Some(pal.border),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        cancelled = true;
-                    }
-                });
-            });
+            },
+            |ui| {
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("common.confirm").as_ref(),
+                    pal.accent,
+                    pal.accent_hover(),
+                    pal.on_accent,
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    confirmed = true;
+                }
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("common.cancel").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    cancelled = true;
+                }
+            },
+        );
 
         if confirmed {
             self.start_batch_hash(ctx, rt);
@@ -1572,14 +1720,22 @@ impl AutorunsPageState {
         let result = self.sigcheck_result.clone();
         let mut close_clicked = false;
 
-        egui::Window::new(t!("autoruns.sigcheck.title").as_ref())
-            .id(egui::Id::new("autoruns_sigcheck_dlg"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(620.0)
-            .default_height(420.0)
-            .show(ui.ctx(), |ui| {
+        let mut copy_text_pending: Option<String> = None;
+
+        let sig_title = t!("autoruns.sigcheck.title");
+        widgets::show_modal(
+            ui.ctx(),
+            pal,
+            widgets::ModalConfig {
+                id: "autoruns_sigcheck_dlg",
+                title: sig_title.as_ref(),
+                icon: Some(Icon::Shield),
+                icon_color: Some(pal.accent),
+                width: 620.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
                 if let Some((name, text)) = &result {
                     let heading = t!("autoruns.sigcheck.file", name = name.as_str());
                     ui.label(
@@ -1588,52 +1744,64 @@ impl AutorunsPageState {
                             .strong()
                             .color(pal.fg_primary),
                     );
-                    ui.add_space(6.0);
-                    widgets::separator(ui, pal.border);
-                    ui.add_space(6.0);
-                    egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(text)
-                                    .font(fonts::mono_table())
-                                    .color(pal.fg_primary),
-                            )
-                            .selectable(true),
-                        );
-                    });
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if widgets::flat_button(
-                            ui,
-                            Some(Icon::Copy),
-                            t!("autoruns.sigcheck.copy").as_ref(),
-                            pal.bg_elev1,
-                            pal.hover,
-                            pal.fg_primary,
-                            Some(pal.border),
-                            true,
-                        )
-                        .clicked()
-                        {
-                            ui.ctx().copy_text(text.clone());
-                        }
-                        if widgets::flat_button(
-                            ui,
-                            None,
-                            t!("autoruns.sigcheck.close").as_ref(),
-                            pal.bg_elev1,
-                            pal.hover,
-                            pal.fg_primary,
-                            Some(pal.border),
-                            true,
-                        )
-                        .clicked()
-                        {
-                            close_clicked = true;
-                        }
-                    });
+                    egui::Frame::new()
+                        .fill(pal.bg_subtle)
+                        .stroke(egui::Stroke::new(1.0, pal.border))
+                        .corner_radius(egui::CornerRadius::same(crate::design::tokens::metrics::RADIUS_CTRL))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(text)
+                                            .font(fonts::mono_table())
+                                            .color(pal.fg_primary),
+                                    )
+                                    .selectable(true),
+                                );
+                            });
+                        });
                 }
-            });
+            },
+            |ui| {
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("autoruns.sigcheck.close").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    close_clicked = true;
+                }
+                if let Some((_, text)) = &result {
+                    if widgets::flat_button(
+                        ui,
+                        Some(Icon::Copy),
+                        t!("autoruns.sigcheck.copy").as_ref(),
+                        pal.bg_elev1,
+                        pal.hover,
+                        pal.fg_primary,
+                        Some(pal.border),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        copy_text_pending = Some(text.clone());
+                    }
+                }
+            },
+        );
+
+        if let Some(txt) = copy_text_pending {
+            ui.ctx().copy_text(txt);
+        }
 
         if close_clicked {
             open = false;
@@ -2141,22 +2309,7 @@ fn render_signature_badge(ui: &mut egui::Ui, sig: &SignatureStatus, pal: &Palett
 }
 
 fn detail_row(ui: &mut egui::Ui, label: &str, value: Option<&str>, mono: bool, pal: &Palette) {
-    let Some(val) = value else { return };
-    if val.is_empty() {
-        return;
-    }
-    ui.label(egui::RichText::new(label).font(fonts::caption()).color(pal.fg_tertiary));
-    let font = if mono { fonts::mono_table() } else { fonts::table() };
-    let resp = ui.add(
-        egui::Label::new(egui::RichText::new(val).font(font).color(pal.fg_primary))
-            .wrap()
-            .sense(egui::Sense::click()),
-    );
-    if resp.clicked() {
-        ui.ctx().copy_text(val.to_string());
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    ui.add_space(6.0);
+    widgets::detail_kv_row(ui, label, value, mono, t!("common.click-copy").as_ref(), pal);
 }
 
 fn stat_kv(ui: &mut egui::Ui, label: &str, value: &str, val_color: egui::Color32, pal: &Palette) {

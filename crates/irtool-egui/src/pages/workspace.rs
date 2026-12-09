@@ -1291,251 +1291,328 @@ impl WorkspacePageState {
         let matched = self.autorun_matched_rules.get(&item.id).cloned().unwrap_or_default();
         let assoc = find_associations_for_autorun(&item, &self.autorun_items, &self.network_items, &self.event_items);
 
+        let is_bottom = self.detail_dock == DetailDock::Bottom;
+        let (dock_icon, dock_tip_key) = match self.detail_dock {
+            DetailDock::Right => (Icon::PanelLeft, "autoruns.toolbar.detail-bottom"),
+            DetailDock::Bottom => (Icon::PanelLeftOpen, "autoruns.toolbar.detail-right"),
+        };
+        let dock_tip = t!(dock_tip_key);
         let mut close_detail = false;
+        let mut toggle_dock = false;
         let mut jump_tab: Option<WorkspaceTab> = None;
 
-        egui::ScrollArea::vertical()
-            .id_salt("ws_autoruns_detail_scroll")
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(&item.entry)
-                                .font(fonts::section())
-                                .strong()
-                                .color(pal.fg_primary),
-                        );
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            let role = risk_role(&item.risk, pal);
-                            widgets::badge(ui, item.risk.as_str(), role.fg, role.bg, role.border);
-                            ui.label(
-                                egui::RichText::new(&item.category)
-                                    .font(fonts::caption())
-                                    .color(pal.fg_tertiary),
-                            );
+        // 1. 固定 Header
+        widgets::detail_header_bar(ui, pal, is_bottom, |ui| {
+            let role = risk_role(&item.risk, pal);
+            if is_bottom {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&item.entry)
+                            .font(fonts::section())
+                            .strong()
+                            .color(pal.fg_primary),
+                    )
+                    .truncate(),
+                );
+                widgets::badge(ui, item.risk.as_str(), role.fg, role.bg, role.border);
+                widgets::badge(ui, &item.category, pal.neutral.fg, pal.neutral.bg, pal.neutral.border);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                        close_detail = true;
+                    }
+                    if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
+                        toggle_dock = true;
+                    }
+                });
+            } else {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                                close_detail = true;
+                            }
+                            if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
+                                toggle_dock = true;
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&item.entry)
+                                            .font(fonts::section())
+                                            .strong()
+                                            .color(pal.fg_primary),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, pal).clicked() {
-                            close_detail = true;
-                        }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        widgets::badge(ui, item.risk.as_str(), role.fg, role.bg, role.border);
+                        widgets::badge(ui, &item.category, pal.neutral.fg, pal.neutral.bg, pal.neutral.border);
                     });
                 });
-
-                ui.add_space(8.0);
-                widgets::separator(ui, pal.border);
-                ui.add_space(6.0);
-
-                detail_kv(ui, t!("workspace.detail.category").as_ref(), Some(&item.category), false, pal);
-                let enabled_lbl = if item.enabled {
-                    t!("workspace.detail.enabled")
-                } else {
-                    t!("workspace.detail.disabled")
-                };
-                detail_kv(
-                    ui,
-                    t!("workspace.detail.enabled-state").as_ref(),
-                    Some(enabled_lbl.as_ref()),
-                    false,
-                    pal,
-                );
-                detail_kv(ui, t!("workspace.detail.image-path").as_ref(), item.image_path.as_deref(), true, pal);
-                detail_kv(
-                    ui,
-                    t!("workspace.detail.launch-string").as_ref(),
-                    item.launch_string.as_deref(),
-                    true,
-                    pal,
-                );
-                detail_kv(ui, t!("workspace.detail.location").as_ref(), Some(&item.location), true, pal);
-                detail_kv(ui, t!("workspace.detail.publisher").as_ref(), Some(&item.publisher), false, pal);
-                detail_kv(ui, t!("workspace.detail.description").as_ref(), Some(&item.description), false, pal);
-                detail_kv(ui, "MD5", item.md5.as_deref(), true, pal);
-                detail_kv(ui, "SHA256", item.sha256.as_deref(), true, pal);
-
-                render_matched_rules_section(ui, &matched, pal);
-                if let Some(t_tab) = render_association_section(ui, &assoc, pal) {
-                    jump_tab = Some(t_tab);
-                }
-
-                ui.add_space(8.0);
-                widgets::separator(ui, pal.border);
-                ui.add_space(8.0);
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Trash),
-                        t!("workspace.detail.delete").as_ref(),
-                        pal.danger.bg,
-                        pal.hover,
-                        pal.danger.fg,
-                        Some(pal.danger.border),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.pending_delete_id = Some(item.id);
-                        self.delete_confirm_open = true;
-                    }
-                    if (item.location.contains("HKLM") || item.location.contains("HKCU"))
-                        && widgets::flat_button(
-                            ui,
-                            None,
-                            t!("workspace.detail.jump-registry").as_ref(),
-                            pal.bg_base,
-                            pal.hover,
-                            pal.fg_primary,
-                            Some(pal.border),
-                            true,
-                        )
-                        .clicked()
-                    {
-                        if let Err(e) = AutorunsService::open_regedit(item.location.clone()) {
-                            self.last_error = Some(e.to_string());
-                        }
-                    }
-                    if item.image_path.is_some()
-                        && item.file_exists
-                        && widgets::flat_button(
-                            ui,
-                            None,
-                            t!("workspace.detail.open-explorer").as_ref(),
-                            pal.bg_base,
-                            pal.hover,
-                            pal.fg_primary,
-                            Some(pal.border),
-                            true,
-                        )
-                        .clicked()
-                    {
-                        if let Some(ref path) = item.image_path {
-                            if let Err(e) = AutorunsService::open_explorer(path.clone()) {
-                                self.last_error = Some(e.to_string());
-                            }
-                        }
-                    }
-
-                    if let Some(ref path) = item.image_path {
-                        if widgets::flat_button(
-                            ui,
-                            None,
-                            t!("workspace.detail.remove-hidden").as_ref(),
-                            pal.bg_base,
-                            pal.hover,
-                            pal.fg_secondary,
-                            Some(pal.border),
-                            true,
-                        )
-                        .clicked()
-                        {
-                            let p = path.clone();
-                            let tx = self.refresh_tx.clone();
-                            let cmd_name = t!("workspace.detail.remove-hidden").to_string();
-                            rt.spawn_blocking(move || match WorkspaceService::unhide_path(p) {
-                                Ok(_) => {
-                                    if let Some(tx) = tx {
-                                        let _ = tx.send(WorkspaceRefresh {
-                                            feedback: Some(
-                                                t!("workspace.detail.command-success", command = cmd_name).to_string(),
-                                            ),
-                                            ..Default::default()
-                                        });
-                                    }
-                                }
-                                Err(e) => {
-                                    if let Some(tx) = tx {
-                                        let _ = tx.send(WorkspaceRefresh {
-                                            error: Some(e.to_string()),
-                                            ..Default::default()
-                                        });
-                                    }
-                                }
-                            });
-                        }
-                        if widgets::flat_button(
-                            ui,
-                            None,
-                            t!("workspace.detail.take-ownership").as_ref(),
-                            pal.bg_base,
-                            pal.hover,
-                            pal.fg_secondary,
-                            Some(pal.border),
-                            true,
-                        )
-                        .clicked()
-                        {
-                            let p = path.clone();
-                            let tx = self.refresh_tx.clone();
-                            let cmd_name = t!("workspace.detail.take-ownership").to_string();
-                            rt.spawn_blocking(move || match WorkspaceService::take_ownership(p) {
-                                Ok(_) => {
-                                    if let Some(tx) = tx {
-                                        let _ = tx.send(WorkspaceRefresh {
-                                            feedback: Some(
-                                                t!("workspace.detail.command-success", command = cmd_name).to_string(),
-                                            ),
-                                            ..Default::default()
-                                        });
-                                    }
-                                }
-                                Err(e) => {
-                                    if let Some(tx) = tx {
-                                        let _ = tx.send(WorkspaceRefresh {
-                                            error: Some(e.to_string()),
-                                            ..Default::default()
-                                        });
-                                    }
-                                }
-                            });
-                        }
-                        if widgets::flat_button(
-                            ui,
-                            None,
-                            t!("workspace.detail.sample").as_ref(),
-                            pal.bg_base,
-                            pal.hover,
-                            pal.fg_secondary,
-                            Some(pal.border),
-                            true,
-                        )
-                        .clicked()
-                        {
-                            let p = path.clone();
-                            let output_dir = ctx.app_dirs.root().join("samples").to_string_lossy().to_string();
-                            let tx = self.refresh_tx.clone();
-                            rt.spawn_blocking(move || {
-                                match WorkspaceService::sample_path(p, output_dir, "infected".to_string()) {
-                                    Ok(_) => {
-                                        if let Some(tx) = tx {
-                                            let _ = tx.send(WorkspaceRefresh {
-                                                feedback: Some(t!("workspace.detail.sample-success").to_string()),
-                                                ..Default::default()
-                                            });
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if let Some(tx) = tx {
-                                            let _ = tx.send(WorkspaceRefresh {
-                                                error: Some(e.to_string()),
-                                                ..Default::default()
-                                            });
-                                        }
-                                    }
-                                }
-                            });
-                        }
-                    }
-                });
-            });
+            }
+        });
 
         if close_detail {
             self.detail_visible = false;
             self.selected_autorun_id = None;
+            return;
         }
+        if toggle_dock {
+            self.detail_dock = match self.detail_dock {
+                DetailDock::Right => DetailDock::Bottom,
+                DetailDock::Bottom => DetailDock::Right,
+            };
+        }
+
+        // 2. 固定底部操作栏
+        let mut del_clicked = false;
+        let mut reg_clicked = false;
+        let mut exp_clicked = false;
+        let mut unhide_clicked = false;
+        let mut takeown_clicked = false;
+        let mut sample_clicked = false;
+
+        widgets::detail_footer_bar(ui, "ws_autoruns_detail_footer", pal, |ui| {
+            if widgets::flat_button(
+                ui,
+                Some(Icon::Trash),
+                t!("workspace.detail.delete").as_ref(),
+                pal.danger.fg,
+                pal.danger_hover(),
+                pal.on_accent,
+                None,
+                true,
+            )
+            .clicked()
+            {
+                del_clicked = true;
+            }
+            if (item.location.contains("HKLM") || item.location.contains("HKCU"))
+                && widgets::flat_button(
+                    ui,
+                    None,
+                    t!("workspace.detail.jump-registry").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+            {
+                reg_clicked = true;
+            }
+            if item.image_path.is_some()
+                && item.file_exists
+                && widgets::flat_button(
+                    ui,
+                    None,
+                    t!("workspace.detail.open-explorer").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+            {
+                exp_clicked = true;
+            }
+            if item.image_path.is_some() {
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("workspace.detail.remove-hidden").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_secondary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    unhide_clicked = true;
+                }
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("workspace.detail.take-ownership").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_secondary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    takeown_clicked = true;
+                }
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("workspace.detail.sample").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_secondary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    sample_clicked = true;
+                }
+            }
+        });
+
+        if del_clicked {
+            self.pending_delete_id = Some(item.id);
+            self.delete_confirm_open = true;
+        }
+        if reg_clicked {
+            if let Err(e) = AutorunsService::open_regedit(item.location.clone()) {
+                self.last_error = Some(e.to_string());
+            }
+        }
+        if exp_clicked {
+            if let Some(ref path) = item.image_path {
+                if let Err(e) = AutorunsService::open_explorer(path.clone()) {
+                    self.last_error = Some(e.to_string());
+                }
+            }
+        }
+        if let Some(ref path) = item.image_path {
+            if unhide_clicked {
+                let p = path.clone();
+                let tx = self.refresh_tx.clone();
+                let cmd_name = t!("workspace.detail.remove-hidden").to_string();
+                rt.spawn_blocking(move || match WorkspaceService::unhide_path(p) {
+                    Ok(_) => {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(WorkspaceRefresh {
+                                feedback: Some(t!("workspace.detail.command-success", command = cmd_name).to_string()),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(WorkspaceRefresh {
+                                error: Some(e.to_string()),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                });
+            }
+            if takeown_clicked {
+                let p = path.clone();
+                let tx = self.refresh_tx.clone();
+                let cmd_name = t!("workspace.detail.take-ownership").to_string();
+                rt.spawn_blocking(move || match WorkspaceService::take_ownership(p) {
+                    Ok(_) => {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(WorkspaceRefresh {
+                                feedback: Some(t!("workspace.detail.command-success", command = cmd_name).to_string()),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(WorkspaceRefresh {
+                                error: Some(e.to_string()),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                });
+            }
+            if sample_clicked {
+                let p = path.clone();
+                let output_dir = ctx.app_dirs.root().join("samples").to_string_lossy().to_string();
+                let tx = self.refresh_tx.clone();
+                rt.spawn_blocking(move || {
+                    match WorkspaceService::sample_path(p, output_dir, "infected".to_string()) {
+                        Ok(_) => {
+                            if let Some(tx) = tx {
+                                let _ = tx.send(WorkspaceRefresh {
+                                    feedback: Some(t!("workspace.detail.sample-success").to_string()),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(tx) = tx {
+                                let _ = tx.send(WorkspaceRefresh {
+                                    error: Some(e.to_string()),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        // 3. 对称滚动正文
+        egui::ScrollArea::vertical()
+            .id_salt("ws_autoruns_detail_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 0.0;
+
+                        render_matched_rules_section(ui, &matched, pal);
+                        if let Some(t_tab) = render_association_section(ui, &assoc, pal) {
+                            jump_tab = Some(t_tab);
+                        }
+                        if !matched.is_empty()
+                            || (!assoc.source_key.is_empty()
+                                && (assoc.autoruns_count + assoc.network_count + assoc.events_count) > 0)
+                        {
+                            ui.add_space(6.0);
+                            widgets::separator(ui, pal.border);
+                            ui.add_space(4.0);
+                        }
+
+                        let enabled_lbl = if item.enabled {
+                            t!("workspace.detail.enabled")
+                        } else {
+                            t!("workspace.detail.disabled")
+                        };
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.enabled-state").as_ref(),
+                            Some(enabled_lbl.as_ref()),
+                            false,
+                            pal,
+                        );
+                        detail_kv(ui, t!("workspace.detail.image-path").as_ref(), item.image_path.as_deref(), true, pal);
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.launch-string").as_ref(),
+                            item.launch_string.as_deref(),
+                            true,
+                            pal,
+                        );
+                        detail_kv(ui, t!("workspace.detail.location").as_ref(), Some(&item.location), true, pal);
+                        detail_kv(ui, t!("workspace.detail.publisher").as_ref(), Some(&item.publisher), false, pal);
+                        detail_kv(ui, t!("workspace.detail.description").as_ref(), Some(&item.description), false, pal);
+                        detail_kv(ui, "MD5", item.md5.as_deref(), true, pal);
+                        detail_kv(ui, "SHA256", item.sha256.as_deref(), true, pal);
+                    });
+            });
+
         if let Some(tab) = jump_tab {
             self.active_tab = tab;
         }
@@ -1554,136 +1631,204 @@ impl WorkspacePageState {
         let matched = self.network_matched_rules.get(&sel_key).cloned().unwrap_or_default();
         let assoc = find_associations_for_network(&conn, &self.autorun_items, &self.network_items, &self.event_items);
 
+        let is_bottom = self.detail_dock == DetailDock::Bottom;
+        let (dock_icon, dock_tip_key) = match self.detail_dock {
+            DetailDock::Right => (Icon::PanelLeft, "network.toolbar.detail-bottom"),
+            DetailDock::Bottom => (Icon::PanelLeftOpen, "network.toolbar.detail-right"),
+        };
+        let dock_tip = t!(dock_tip_key);
         let mut close_detail = false;
+        let mut toggle_dock = false;
         let mut jump_tab: Option<WorkspaceTab> = None;
 
-        egui::ScrollArea::vertical()
-            .id_salt("ws_network_detail_scroll")
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        let proc_name = conn
-                            .process_name
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| t!("workspace.detail.unknown-process").to_string());
-                        ui.label(
-                            egui::RichText::new(proc_name)
-                                .font(fonts::section())
-                                .strong()
-                                .color(pal.fg_primary),
-                        );
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            let role = conn_state_role(&conn.state, pal);
-                            widgets::badge(ui, conn.state.as_str(), role.fg, role.bg, role.border);
-                            ui.label(
-                                egui::RichText::new(format!("{:?}", conn.proto).to_uppercase())
-                                    .font(fonts::mono_caption())
-                                    .color(pal.fg_tertiary),
-                            );
+        let proc_name = conn
+            .process_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| t!("workspace.detail.unknown-process").to_string());
+        let proto_s = format!("{:?}", conn.proto).to_uppercase();
+
+        // 1. 固定 Header
+        widgets::detail_header_bar(ui, pal, is_bottom, |ui| {
+            let role = conn_state_role(&conn.state, pal);
+            if is_bottom {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&proc_name)
+                            .font(fonts::section())
+                            .strong()
+                            .color(pal.fg_primary),
+                    )
+                    .truncate(),
+                );
+                widgets::badge(ui, conn.state.as_str(), role.fg, role.bg, role.border);
+                widgets::badge(ui, &proto_s, pal.info.fg, pal.info.bg, pal.info.border);
+                ui.label(
+                    egui::RichText::new(format!("PID {}", conn.pid))
+                        .font(fonts::mono_caption())
+                        .color(pal.fg_tertiary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                        close_detail = true;
+                    }
+                    if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
+                        toggle_dock = true;
+                    }
+                });
+            } else {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                                close_detail = true;
+                            }
+                            if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
+                                toggle_dock = true;
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&proc_name)
+                                            .font(fonts::section())
+                                            .strong()
+                                            .color(pal.fg_primary),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, pal).clicked() {
-                            close_detail = true;
-                        }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        widgets::badge(ui, conn.state.as_str(), role.fg, role.bg, role.border);
+                        widgets::badge(ui, &proto_s, pal.info.fg, pal.info.bg, pal.info.border);
+                        ui.label(
+                            egui::RichText::new(format!("PID {}", conn.pid))
+                                .font(fonts::mono_caption())
+                                .color(pal.fg_tertiary),
+                        );
                     });
                 });
-
-                ui.add_space(8.0);
-                widgets::separator(ui, pal.border);
-                ui.add_space(6.0);
-
-                detail_kv(ui, t!("workspace.detail.proto").as_ref(), Some(&format!("{:?}", conn.proto)), false, pal);
-                detail_kv(
-                    ui,
-                    t!("workspace.detail.local").as_ref(),
-                    Some(&format!("{}:{}", conn.local.addr, conn.local.port)),
-                    true,
-                    pal,
-                );
-                detail_kv(
-                    ui,
-                    t!("workspace.detail.remote").as_ref(),
-                    Some(&format!("{}:{}", conn.remote.addr, conn.remote.port)),
-                    true,
-                    pal,
-                );
-                detail_kv(ui, t!("workspace.detail.state").as_ref(), Some(conn.state.as_str()), false, pal);
-                detail_kv(ui, t!("workspace.detail.pid").as_ref(), Some(&conn.pid.to_string()), true, pal);
-                detail_kv(ui, t!("workspace.detail.process").as_ref(), conn.process_name.as_deref(), false, pal);
-                detail_kv(ui, t!("workspace.detail.path").as_ref(), conn.process_path.as_deref(), true, pal);
-                detail_kv(ui, t!("workspace.detail.cmdline").as_ref(), conn.process_cmdline.as_deref(), true, pal);
-                detail_kv(
-                    ui,
-                    t!("workspace.detail.first-seen").as_ref(),
-                    Some(&theme::fmt_time(conn.first_seen)),
-                    true,
-                    pal,
-                );
-                detail_kv(
-                    ui,
-                    t!("workspace.detail.last-seen").as_ref(),
-                    Some(&theme::fmt_time(conn.last_seen)),
-                    true,
-                    pal,
-                );
-
-                render_matched_rules_section(ui, &matched, pal);
-                if let Some(t_tab) = render_association_section(ui, &assoc, pal) {
-                    jump_tab = Some(t_tab);
-                }
-
-                ui.add_space(8.0);
-                widgets::separator(ui, pal.border);
-                ui.add_space(8.0);
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Square),
-                        t!("workspace.detail.kill").as_ref(),
-                        pal.danger.bg,
-                        pal.hover,
-                        pal.danger.fg,
-                        Some(pal.danger.border),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.pending_kill_pid = Some(conn.pid);
-                        self.kill_confirm_open = true;
-                    }
-                    if let Some(ref path) = conn.process_path {
-                        if !path.is_empty()
-                            && widgets::flat_button(
-                                ui,
-                                None,
-                                t!("workspace.detail.open-explorer").as_ref(),
-                                pal.bg_base,
-                                pal.hover,
-                                pal.fg_primary,
-                                Some(pal.border),
-                                true,
-                            )
-                            .clicked()
-                        {
-                            if let Err(e) = AutorunsService::open_explorer(path.clone()) {
-                                self.last_error = Some(e.to_string());
-                            }
-                        }
-                    }
-                });
-            });
+            }
+        });
 
         if close_detail {
             self.detail_visible = false;
             self.selected_network_key = None;
+            return;
         }
+        if toggle_dock {
+            self.detail_dock = match self.detail_dock {
+                DetailDock::Right => DetailDock::Bottom,
+                DetailDock::Bottom => DetailDock::Right,
+            };
+        }
+
+        // 2. 固定底部操作栏
+        let mut kill_clicked = false;
+        let mut exp_clicked = false;
+        widgets::detail_footer_bar(ui, "ws_network_detail_footer", pal, |ui| {
+            if widgets::flat_button(
+                ui,
+                Some(Icon::Square),
+                t!("workspace.detail.kill").as_ref(),
+                pal.danger.fg,
+                pal.danger_hover(),
+                pal.on_accent,
+                None,
+                true,
+            )
+            .clicked()
+            {
+                kill_clicked = true;
+            }
+            if conn.process_path.as_deref().is_some_and(|p| !p.is_empty())
+                && widgets::flat_button(
+                    ui,
+                    None,
+                    t!("workspace.detail.open-explorer").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+            {
+                exp_clicked = true;
+            }
+        });
+
+        if kill_clicked {
+            self.pending_kill_pid = Some(conn.pid);
+            self.kill_confirm_open = true;
+        }
+        if exp_clicked {
+            if let Some(ref path) = conn.process_path {
+                if let Err(e) = AutorunsService::open_explorer(path.clone()) {
+                    self.last_error = Some(e.to_string());
+                }
+            }
+        }
+
+        // 3. 对称滚动正文
+        egui::ScrollArea::vertical()
+            .id_salt("ws_network_detail_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 0.0;
+
+                        detail_kv(ui, t!("workspace.detail.proto").as_ref(), Some(&format!("{:?}", conn.proto)), false, pal);
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.local").as_ref(),
+                            Some(&format!("{}:{}", conn.local.addr, conn.local.port)),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.remote").as_ref(),
+                            Some(&format!("{}:{}", conn.remote.addr, conn.remote.port)),
+                            true,
+                            pal,
+                        );
+                        detail_kv(ui, t!("workspace.detail.state").as_ref(), Some(conn.state.as_str()), false, pal);
+                        detail_kv(ui, t!("workspace.detail.pid").as_ref(), Some(&conn.pid.to_string()), true, pal);
+                        detail_kv(ui, t!("workspace.detail.process").as_ref(), conn.process_name.as_deref(), false, pal);
+                        detail_kv(ui, t!("workspace.detail.path").as_ref(), conn.process_path.as_deref(), true, pal);
+                        detail_kv(ui, t!("workspace.detail.cmdline").as_ref(), conn.process_cmdline.as_deref(), true, pal);
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.first-seen").as_ref(),
+                            Some(&theme::fmt_time(conn.first_seen)),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.last-seen").as_ref(),
+                            Some(&theme::fmt_time(conn.last_seen)),
+                            true,
+                            pal,
+                        );
+
+                        render_matched_rules_section(ui, &matched, pal);
+                        if let Some(t_tab) = render_association_section(ui, &assoc, pal) {
+                            jump_tab = Some(t_tab);
+                        }
+                    });
+            });
+
         if let Some(tab) = jump_tab {
             self.active_tab = tab;
         }
@@ -1702,80 +1847,138 @@ impl WorkspacePageState {
         let matched = self.event_matched_rules.get(&sel_key).cloned().unwrap_or_default();
         let assoc = find_associations_for_event(&event, &self.autorun_items, &self.network_items, &self.event_items);
 
+        let is_bottom = self.detail_dock == DetailDock::Bottom;
+        let (dock_icon, dock_tip_key) = match self.detail_dock {
+            DetailDock::Right => (Icon::PanelLeft, "network.toolbar.detail-bottom"),
+            DetailDock::Bottom => (Icon::PanelLeftOpen, "network.toolbar.detail-right"),
+        };
+        let dock_tip = t!(dock_tip_key);
         let mut close_detail = false;
+        let mut toggle_dock = false;
         let mut jump_tab: Option<WorkspaceTab> = None;
 
-        egui::ScrollArea::vertical()
-            .id_salt("ws_events_detail_scroll")
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            let role = event_type_role(&event.event_type, pal);
-                            widgets::badge(ui, event.event_type.label(), role.fg, role.bg, role.border);
-                            ui.label(
-                                egui::RichText::new(format!("EventID {}", event.event_id))
-                                    .font(fonts::mono_caption())
-                                    .color(pal.fg_tertiary),
+        let ts = if event.timestamp_valid && event.timestamp_epoch > 0.0 {
+            theme::fmt_time(event.timestamp_epoch as u64)
+        } else {
+            event.timestamp.clone()
+        };
+
+        // 1. 固定 Header
+        widgets::detail_header_bar(ui, pal, is_bottom, |ui| {
+            let role = event_type_role(&event.event_type, pal);
+            if is_bottom {
+                widgets::badge(ui, event.event_type.label(), role.fg, role.bg, role.border);
+                ui.label(
+                    egui::RichText::new(format!("EventID {}", event.event_id))
+                        .font(fonts::mono_caption())
+                        .color(pal.fg_tertiary),
+                );
+                if event.is_suspicious {
+                    widgets::badge(
+                        ui,
+                        t!("workspace.detail.suspicious").as_ref(),
+                        pal.danger.fg,
+                        pal.danger.bg,
+                        pal.danger.border,
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(&ts)
+                        .font(fonts::mono_caption())
+                        .color(pal.fg_secondary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                        close_detail = true;
+                    }
+                    if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
+                        toggle_dock = true;
+                    }
+                });
+            } else {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        widgets::badge(ui, event.event_type.label(), role.fg, role.bg, role.border);
+                        ui.label(
+                            egui::RichText::new(format!("EventID {}", event.event_id))
+                                .font(fonts::mono_caption())
+                                .color(pal.fg_tertiary),
+                        );
+                        if event.is_suspicious {
+                            widgets::badge(
+                                ui,
+                                t!("workspace.detail.suspicious").as_ref(),
+                                pal.danger.fg,
+                                pal.danger.bg,
+                                pal.danger.border,
                             );
-                            if event.is_suspicious {
-                                widgets::badge(
-                                    ui,
-                                    t!("workspace.detail.suspicious").as_ref(),
-                                    pal.danger.fg,
-                                    pal.danger.bg,
-                                    pal.danger.border,
-                                );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                                close_detail = true;
+                            }
+                            if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
+                                toggle_dock = true;
                             }
                         });
-                        ui.add_space(2.0);
-                        let ts = if event.timestamp_valid && event.timestamp_epoch > 0.0 {
-                            theme::fmt_time(event.timestamp_epoch as u64)
-                        } else {
-                            event.timestamp.clone()
-                        };
-                        ui.label(
-                            egui::RichText::new(ts)
-                                .font(fonts::mono_caption())
-                                .color(pal.fg_secondary),
-                        );
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, pal).clicked() {
-                            close_detail = true;
-                        }
-                    });
+                    ui.label(
+                        egui::RichText::new(&ts)
+                            .font(fonts::mono_caption())
+                            .color(pal.fg_secondary),
+                    );
                 });
-
-                ui.add_space(8.0);
-                widgets::separator(ui, pal.border);
-                ui.add_space(6.0);
-
-                detail_kv(ui, t!("workspace.detail.type").as_ref(), Some(event.event_type.label()), false, pal);
-                detail_kv(ui, t!("workspace.detail.time").as_ref(), Some(&event.timestamp), true, pal);
-                detail_kv(ui, t!("workspace.detail.process").as_ref(), Some(&event.process_name), false, pal);
-                detail_kv(ui, t!("workspace.detail.path").as_ref(), Some(&event.process_path), true, pal);
-                detail_kv(ui, t!("workspace.detail.user").as_ref(), Some(&event.user), false, pal);
-                detail_kv(ui, t!("workspace.detail.domain").as_ref(), Some(&event.query_name), true, pal);
-                let dst = if event.destination_ip.is_empty() {
-                    String::new()
-                } else {
-                    format!("{}:{}", event.destination_ip, event.destination_port)
-                };
-                detail_kv(ui, t!("workspace.detail.destination-ip").as_ref(), Some(&dst), true, pal);
-                detail_kv(ui, t!("workspace.detail.proto").as_ref(), Some(&event.protocol), false, pal);
-
-                render_matched_rules_section(ui, &matched, pal);
-                if let Some(t_tab) = render_association_section(ui, &assoc, pal) {
-                    jump_tab = Some(t_tab);
-                }
-            });
+            }
+        });
 
         if close_detail {
             self.detail_visible = false;
             self.selected_event_key = None;
+            return;
         }
+        if toggle_dock {
+            self.detail_dock = match self.detail_dock {
+                DetailDock::Right => DetailDock::Bottom,
+                DetailDock::Bottom => DetailDock::Right,
+            };
+        }
+
+        // 2. 对称滚动正文
+        egui::ScrollArea::vertical()
+            .id_salt("ws_events_detail_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 0.0;
+
+                        detail_kv(ui, t!("workspace.detail.type").as_ref(), Some(event.event_type.label()), false, pal);
+                        detail_kv(ui, t!("workspace.detail.time").as_ref(), Some(&event.timestamp), true, pal);
+                        detail_kv(ui, t!("workspace.detail.process").as_ref(), Some(&event.process_name), false, pal);
+                        detail_kv(ui, t!("workspace.detail.path").as_ref(), Some(&event.process_path), true, pal);
+                        detail_kv(ui, t!("workspace.detail.user").as_ref(), Some(&event.user), false, pal);
+                        detail_kv(ui, t!("workspace.detail.domain").as_ref(), Some(&event.query_name), true, pal);
+                        let dst = if event.destination_ip.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}:{}", event.destination_ip, event.destination_port)
+                        };
+                        detail_kv(ui, t!("workspace.detail.destination-ip").as_ref(), Some(&dst), true, pal);
+                        detail_kv(ui, t!("workspace.detail.proto").as_ref(), Some(&event.protocol), false, pal);
+
+                        render_matched_rules_section(ui, &matched, pal);
+                        if let Some(t_tab) = render_association_section(ui, &assoc, pal) {
+                            jump_tab = Some(t_tab);
+                        }
+                    });
+            });
+
         if let Some(tab) = jump_tab {
             self.active_tab = tab;
         }
@@ -1887,29 +2090,30 @@ impl WorkspacePageState {
         let mut toggle_changed = false;
         let mut save_iocs = false;
 
-        egui::Window::new(t!("workspace.rules.title").as_ref())
-            .id(egui::Id::new("ws_rule_manager_dlg"))
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(580.0)
-            .show(ui.ctx(), |ui| {
-                {
-                    let v = &mut ui.style_mut().visuals;
-                    v.extreme_bg_color = pal.bg_base;
-                    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, pal.border);
-                    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, pal.border_strong);
-                    v.widgets.active.bg_stroke = egui::Stroke::new(1.0, pal.accent);
-                }
+        let mut close_clicked = false;
 
+        let rm_title = t!("workspace.rules.title");
+        widgets::show_modal(
+            ui.ctx(),
+            pal,
+            widgets::ModalConfig {
+                id: "ws_rule_manager_dlg",
+                title: rm_title.as_ref(),
+                icon: Some(Icon::Sliders),
+                icon_color: Some(pal.accent),
+                width: 600.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.rule_search_query)
-                            .desired_width(210.0)
-                            .font(fonts::table())
-                            .hint_text(t!("workspace.rules.search-placeholder").as_ref()),
+                    widgets::search_input(
+                        ui,
+                        &mut self.rule_search_query,
+                        210.0,
+                        t!("workspace.rules.search-placeholder").as_ref(),
+                        pal,
                     );
                     if widgets::flat_button(
                         ui,
@@ -1966,10 +2170,10 @@ impl WorkspacePageState {
                             ui,
                             Some(arrow),
                             t!("workspace.rules.ioc-title").as_ref(),
-                            pal.bg_base,
+                            pal.bg_elev1,
                             pal.hover,
                             pal.fg_primary,
-                            None,
+                            Some(pal.border),
                             true,
                         )
                         .clicked()
@@ -2024,7 +2228,7 @@ impl WorkspacePageState {
                 } else {
                     egui::ScrollArea::vertical()
                         .id_salt("ws_rule_manager_scroll")
-                        .max_height(320.0)
+                        .max_height(300.0)
                         .show(ui, |ui| {
                             let q = self.rule_search_query.trim().to_lowercase();
                             for rule in self.rules.iter_mut() {
@@ -2108,7 +2312,27 @@ impl WorkspacePageState {
                             }
                         });
                 }
-            });
+            },
+            |ui| {
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("common.close").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    close_clicked = true;
+                }
+            },
+        );
+        if close_clicked {
+            open = false;
+        }
 
         let config_dir = ctx.app_dirs.config_dir();
         if toggle_changed {
@@ -2185,22 +2409,19 @@ impl WorkspacePageState {
             t!("workspace.rules.edit-rule")
         };
 
-        egui::Window::new(title.as_ref())
-            .id(egui::Id::new("ws_rule_edit_dlg"))
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(480.0)
-            .show(ui.ctx(), |ui| {
-                {
-                    let v = &mut ui.style_mut().visuals;
-                    v.extreme_bg_color = pal.bg_base;
-                    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, pal.border);
-                    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, pal.border_strong);
-                    v.widgets.active.bg_stroke = egui::Stroke::new(1.0, pal.accent);
-                }
-
+        widgets::show_modal(
+            ui.ctx(),
+            pal,
+            widgets::ModalConfig {
+                id: "ws_rule_edit_dlg",
+                title: title.as_ref(),
+                icon: Some(Icon::Sliders),
+                icon_color: Some(pal.accent),
+                width: 500.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
                 ui.horizontal(|ui| {
                     form_label(ui, t!("workspace.rules.rule-name").as_ref(), pal);
                     ui.add(
@@ -2440,41 +2661,38 @@ impl WorkspacePageState {
                             );
                         }
                     });
-
-                ui.add_space(10.0);
-                widgets::separator(ui, pal.border);
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Check),
-                        t!("workspace.rules.apply").as_ref(),
-                        pal.accent,
-                        pal.accent_hover(),
-                        pal.on_accent,
-                        None,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        save = true;
-                    }
-                    if widgets::flat_button(
-                        ui,
-                        None,
-                        t!("common.cancel").as_ref(),
-                        pal.bg_elev1,
-                        pal.hover,
-                        pal.fg_primary,
-                        Some(pal.border),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        cancel = true;
-                    }
-                });
-            });
+            },
+            |ui| {
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Check),
+                    t!("workspace.rules.apply").as_ref(),
+                    pal.accent,
+                    pal.accent_hover(),
+                    pal.on_accent,
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    save = true;
+                }
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("common.cancel").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    cancel = true;
+                }
+            },
+        );
 
         if add_condition {
             let default_field = fields_for_target(rule.target).first().copied().unwrap_or_default();
@@ -2520,52 +2738,57 @@ impl WorkspacePageState {
         let mut confirmed = false;
         let mut cancelled = false;
 
-        egui::Window::new(t!("workspace.confirm.delete-title").as_ref())
-            .id(egui::Id::new("ws_delete_confirm_dlg"))
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(340.0)
-            .show(ui.ctx(), |ui| {
-                ui.add_space(4.0);
+        let del_title = t!("workspace.confirm.delete-title");
+        widgets::show_modal(
+            ui.ctx(),
+            pal,
+            widgets::ModalConfig {
+                id: "ws_delete_confirm_dlg",
+                title: del_title.as_ref(),
+                icon: Some(Icon::Trash),
+                icon_color: Some(pal.danger.fg),
+                width: 400.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
                 ui.label(
                     egui::RichText::new(t!("workspace.confirm.delete-desc").as_ref())
                         .font(fonts::body())
                         .color(pal.fg_primary),
                 );
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Trash),
-                        t!("workspace.confirm.delete-ok").as_ref(),
-                        pal.danger.fg,
-                        pal.danger_hover(),
-                        pal.on_accent,
-                        None,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        confirmed = true;
-                    }
-                    if widgets::flat_button(
-                        ui,
-                        None,
-                        t!("common.cancel").as_ref(),
-                        pal.bg_elev1,
-                        pal.hover,
-                        pal.fg_primary,
-                        Some(pal.border),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        cancelled = true;
-                    }
-                });
-            });
+            },
+            |ui| {
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Trash),
+                    t!("workspace.confirm.delete-ok").as_ref(),
+                    pal.danger.fg,
+                    pal.danger_hover(),
+                    pal.on_accent,
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    confirmed = true;
+                }
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("common.cancel").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    cancelled = true;
+                }
+            },
+        );
 
         if confirmed {
             if let Some(entry_id) = self.pending_delete_id {
@@ -2627,52 +2850,57 @@ impl WorkspacePageState {
         let mut cancelled = false;
         let pid_val = self.pending_kill_pid.unwrap_or(0);
 
-        egui::Window::new(t!("workspace.confirm.kill-title").as_ref())
-            .id(egui::Id::new("ws_kill_confirm_dlg"))
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(340.0)
-            .show(ui.ctx(), |ui| {
-                ui.add_space(4.0);
+        let kill_title = t!("workspace.confirm.kill-title");
+        widgets::show_modal(
+            ui.ctx(),
+            pal,
+            widgets::ModalConfig {
+                id: "ws_kill_confirm_dlg",
+                title: kill_title.as_ref(),
+                icon: Some(Icon::Square),
+                icon_color: Some(pal.danger.fg),
+                width: 400.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
                 ui.label(
                     egui::RichText::new(t!("workspace.confirm.kill-desc", pid = pid_val).as_ref())
                         .font(fonts::body())
                         .color(pal.fg_primary),
                 );
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Square),
-                        t!("workspace.confirm.kill-ok").as_ref(),
-                        pal.danger.fg,
-                        pal.danger_hover(),
-                        pal.on_accent,
-                        None,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        confirmed = true;
-                    }
-                    if widgets::flat_button(
-                        ui,
-                        None,
-                        t!("common.cancel").as_ref(),
-                        pal.bg_elev1,
-                        pal.hover,
-                        pal.fg_primary,
-                        Some(pal.border),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        cancelled = true;
-                    }
-                });
-            });
+            },
+            |ui| {
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Square),
+                    t!("workspace.confirm.kill-ok").as_ref(),
+                    pal.danger.fg,
+                    pal.danger_hover(),
+                    pal.on_accent,
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    confirmed = true;
+                }
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("common.cancel").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    cancelled = true;
+                }
+            },
+        );
 
         if confirmed {
             if let Some(pid) = self.pending_kill_pid {
@@ -2899,33 +3127,13 @@ fn render_empty_state(ui: &mut egui::Ui, title: &str, hint: &str, pal: &Palette)
 }
 
 fn detail_kv(ui: &mut egui::Ui, label: &str, val: Option<&str>, mono: bool, pal: &Palette) {
-    let Some(v) = val.filter(|s| !s.is_empty()) else {
-        return;
-    };
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(82.0, 18.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.add(
-                    egui::Label::new(egui::RichText::new(label).font(fonts::caption()).color(pal.fg_tertiary))
-                        .selectable(false),
-                );
-            },
-        );
-        let font = if mono { fonts::mono_table() } else { fonts::table() };
-        ui.add(egui::Label::new(egui::RichText::new(v).font(font).color(pal.fg_primary)).wrap());
-    });
-    ui.add_space(4.0);
+    widgets::detail_kv_row(ui, label, val, mono, t!("common.click-copy").as_ref(), pal);
 }
 
 fn render_matched_rules_section(ui: &mut egui::Ui, matched: &[Rule], pal: &Palette) {
     if matched.is_empty() {
         return;
     }
-    ui.add_space(8.0);
-    widgets::separator(ui, pal.border);
-    ui.add_space(6.0);
     ui.label(
         egui::RichText::new(t!("workspace.detail.matched-rules").as_ref())
             .font(fonts::caption())
@@ -2940,6 +3148,7 @@ fn render_matched_rules_section(ui: &mut egui::Ui, matched: &[Rule], pal: &Palet
             widgets::badge(ui, &rule.name, role.fg, role.bg, role.border);
         }
     });
+    ui.add_space(8.0);
 }
 
 fn render_association_section(ui: &mut egui::Ui, assoc: &AssociationSummary, pal: &Palette) -> Option<WorkspaceTab> {

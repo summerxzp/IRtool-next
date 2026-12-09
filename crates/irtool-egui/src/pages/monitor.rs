@@ -1092,52 +1092,60 @@ impl MonitorPageState {
         let mut confirmed = false;
         let mut cancelled = false;
 
-        egui::Window::new(t!("monitor-page.bg-dialog.title").as_ref())
-            .id(egui::Id::new("monitor_enter_bg_dlg"))
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(380.0)
-            .show(ui.ctx(), |ui| {
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(t!("monitor-page.bg-dialog.desc").as_ref())
-                        .font(fonts::body())
-                        .color(pal.fg_primary),
+        let title = t!("monitor-page.bg-dialog.title");
+        widgets::show_modal(
+            ui.ctx(),
+            pal,
+            widgets::ModalConfig {
+                id: "monitor_enter_bg_dlg",
+                title: title.as_ref(),
+                icon: Some(Icon::Play),
+                icon_color: Some(pal.accent),
+                width: 400.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(t!("monitor-page.bg-dialog.desc").as_ref())
+                            .font(fonts::body())
+                            .color(pal.fg_primary),
+                    )
+                    .wrap(),
                 );
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Play),
-                        t!("monitor-page.bg-dialog.confirm").as_ref(),
-                        pal.accent,
-                        pal.accent_hover(),
-                        pal.on_accent,
-                        None,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        confirmed = true;
-                    }
-                    if widgets::flat_button(
-                        ui,
-                        None,
-                        t!("common.cancel").as_ref(),
-                        pal.bg_elev1,
-                        pal.hover,
-                        pal.fg_primary,
-                        Some(pal.border),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        cancelled = true;
-                    }
-                });
-            });
+            },
+            |ui| {
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Play),
+                    t!("monitor-page.bg-dialog.confirm").as_ref(),
+                    pal.accent,
+                    pal.accent_hover(),
+                    pal.on_accent,
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    confirmed = true;
+                }
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("common.cancel").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border_ctrl),
+                    true,
+                )
+                .clicked()
+                {
+                    cancelled = true;
+                }
+            },
+        );
 
         if cancelled {
             open = false;
@@ -1178,68 +1186,85 @@ impl MonitorPageState {
         let mut open = self.dns_sni_dialog_open;
         let mut close = false;
 
-        egui::Window::new(t!("monitor-page.dns-sni-dialog.title").as_ref())
-            .id(egui::Id::new("monitor_dns_sni_dlg"))
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(380.0)
-            .show(ui.ctx(), |ui| {
-                ui.label(
-                    egui::RichText::new(t!("monitor-page.dns-sni-dialog.desc").as_ref())
-                        .font(fonts::caption())
-                        .color(pal.fg_tertiary),
+        let title = t!("monitor-page.dns-sni-dialog.title");
+        widgets::show_modal(
+            ui.ctx(),
+            pal,
+            widgets::ModalConfig {
+                id: "monitor_dns_sni_dlg",
+                title: title.as_ref(),
+                icon: Some(Icon::Sliders),
+                icon_color: Some(pal.accent),
+                width: 420.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(t!("monitor-page.dns-sni-dialog.desc").as_ref())
+                            .font(fonts::table())
+                            .color(pal.fg_secondary),
+                    )
+                    .wrap(),
                 );
-                ui.add_space(10.0);
+                ui.add_space(4.0);
 
-                ui.horizontal(|ui| {
-                    ui.checkbox(
-                        &mut self.config.enable_dns_pcap,
-                        t!("monitor-page.dns-sni-dialog.pcap-dns").as_ref(),
-                    );
-                    widgets::badge(
-                        ui,
-                        t!("monitor-page.dns-sni-dialog.high-cost").as_ref(),
-                        pal.warning.fg,
-                        pal.warning.bg,
-                        pal.warning.border,
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.add_space(22.0);
-                    ui.label(
-                        egui::RichText::new(t!("monitor-page.dns-sni-dialog.pcap-dns-desc").as_ref())
-                            .font(fonts::caption())
-                            .color(pal.fg_tertiary),
-                    );
-                });
+                egui::Frame::new()
+                    .fill(pal.bg_subtle)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut self.config.enable_dns_pcap,
+                                t!("monitor-page.dns-sni-dialog.pcap-dns").as_ref(),
+                            );
+                            widgets::badge(
+                                ui,
+                                t!("monitor-page.dns-sni-dialog.high-cost").as_ref(),
+                                pal.warning.fg,
+                                pal.warning.bg,
+                                pal.warning.border,
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(t!("monitor-page.dns-sni-dialog.pcap-dns-desc").as_ref())
+                                .font(fonts::caption())
+                                .color(pal.fg_tertiary),
+                        );
+                    });
 
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    ui.checkbox(
-                        &mut self.config.enable_sni,
-                        t!("monitor-page.dns-sni-dialog.tls-sni").as_ref(),
-                    );
-                    widgets::badge(
-                        ui,
-                        t!("monitor-page.dns-sni-dialog.high-cost").as_ref(),
-                        pal.warning.fg,
-                        pal.warning.bg,
-                        pal.warning.border,
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.add_space(22.0);
-                    ui.label(
-                        egui::RichText::new(t!("monitor-page.dns-sni-dialog.tls-sni-desc").as_ref())
-                            .font(fonts::caption())
-                            .color(pal.fg_tertiary),
-                    );
-                });
-
-                ui.add_space(12.0);
+                egui::Frame::new()
+                    .fill(pal.bg_subtle)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut self.config.enable_sni,
+                                t!("monitor-page.dns-sni-dialog.tls-sni").as_ref(),
+                            );
+                            widgets::badge(
+                                ui,
+                                t!("monitor-page.dns-sni-dialog.high-cost").as_ref(),
+                                pal.warning.fg,
+                                pal.warning.bg,
+                                pal.warning.border,
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(t!("monitor-page.dns-sni-dialog.tls-sni-desc").as_ref())
+                                .font(fonts::caption())
+                                .color(pal.fg_tertiary),
+                        );
+                    });
+            },
+            |ui| {
                 if widgets::flat_button(
                     ui,
                     None,
@@ -1247,14 +1272,15 @@ impl MonitorPageState {
                     pal.bg_elev1,
                     pal.hover,
                     pal.fg_primary,
-                    Some(pal.border),
+                    Some(pal.border_ctrl),
                     true,
                 )
                 .clicked()
                 {
                     close = true;
                 }
-            });
+            },
+        );
 
         if close {
             open = false;

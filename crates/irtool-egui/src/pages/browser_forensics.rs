@@ -2419,163 +2419,234 @@ impl BrowserForensicsPageState {
             return;
         };
 
+        let is_bottom = self.detail_dock == DetailDock::Bottom;
+        let (dock_icon, dock_tip_key) = match self.detail_dock {
+            DetailDock::Right => (Icon::PanelLeft, "network.toolbar.detail-bottom"),
+            DetailDock::Bottom => (Icon::PanelLeftOpen, "network.toolbar.detail-right"),
+        };
+        let dock_tip = t!(dock_tip_key);
         let mut close = false;
+        let mut toggle_dock = false;
         let yes = t!("browser-forensics.detail.yes");
         let no = t!("browser-forensics.detail.no");
 
-        egui::ScrollArea::vertical()
-            .id_salt("bf_ext_detail_scroll")
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(&ext.name)
-                                .font(fonts::section())
-                                .strong()
-                                .color(pal.fg_primary),
-                        );
-                        ui.add_space(2.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if ext.enabled {
-                                widgets::badge(
-                                    ui,
-                                    t!("browser-forensics.enabled").as_ref(),
-                                    pal.success.fg,
-                                    pal.success.bg,
-                                    pal.success.border,
-                                );
-                            } else {
-                                widgets::badge(
-                                    ui,
-                                    t!("browser-forensics.disabled").as_ref(),
-                                    pal.neutral.fg,
-                                    pal.neutral.bg,
-                                    pal.neutral.border,
-                                );
+        // 1. 固定 Header
+        widgets::detail_header_bar(ui, pal, is_bottom, |ui| {
+            if is_bottom {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&ext.name)
+                            .font(fonts::section())
+                            .strong()
+                            .color(pal.fg_primary),
+                    )
+                    .truncate(),
+                );
+                if ext.enabled {
+                    widgets::badge(
+                        ui,
+                        t!("browser-forensics.enabled").as_ref(),
+                        pal.success.fg,
+                        pal.success.bg,
+                        pal.success.border,
+                    );
+                } else {
+                    widgets::badge(
+                        ui,
+                        t!("browser-forensics.disabled").as_ref(),
+                        pal.neutral.fg,
+                        pal.neutral.bg,
+                        pal.neutral.border,
+                    );
+                }
+                for f in &ext.risk_flags {
+                    let lbl = risk_flag_label(f);
+                    widgets::badge(ui, &lbl, pal.warning.fg, pal.warning.bg, pal.warning.border);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                        close = true;
+                    }
+                    if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
+                        toggle_dock = true;
+                    }
+                });
+            } else {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                                close = true;
                             }
-                            for f in &ext.risk_flags {
-                                let lbl = risk_flag_label(f);
-                                widgets::badge(ui, &lbl, pal.warning.fg, pal.warning.bg, pal.warning.border);
+                            if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
+                                toggle_dock = true;
                             }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&ext.name)
+                                            .font(fonts::section())
+                                            .strong()
+                                            .color(pal.fg_primary),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, pal).clicked() {
-                            close = true;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        if ext.enabled {
+                            widgets::badge(
+                                ui,
+                                t!("browser-forensics.enabled").as_ref(),
+                                pal.success.fg,
+                                pal.success.bg,
+                                pal.success.border,
+                            );
+                        } else {
+                            widgets::badge(
+                                ui,
+                                t!("browser-forensics.disabled").as_ref(),
+                                pal.neutral.fg,
+                                pal.neutral.bg,
+                                pal.neutral.border,
+                            );
+                        }
+                        for f in &ext.risk_flags {
+                            let lbl = risk_flag_label(f);
+                            widgets::badge(ui, &lbl, pal.warning.fg, pal.warning.bg, pal.warning.border);
                         }
                     });
                 });
-
-                ui.add_space(8.0);
-                widgets::separator(ui, pal.border);
-                ui.add_space(6.0);
-
-                detail_kv(ui, "ID", Some(&ext.id), true, pal);
-                detail_kv(ui, t!("browser-forensics.col.version").as_ref(), Some(&ext.version), true, pal);
-                detail_kv(ui, t!("browser-forensics.detail.description").as_ref(), ext.description.as_deref(), false, pal);
-                let path_str = ext.path.display().to_string();
-                detail_kv(ui, t!("browser-forensics.detail.path").as_ref(), Some(&path_str), true, pal);
-                detail_kv(
-                    ui,
-                    t!("browser-forensics.detail.install-source").as_ref(),
-                    ext.install_source.as_deref(),
-                    false,
-                    pal,
-                );
-                let inst_time = ext.install_time.as_deref().map(format_rfc3339);
-                detail_kv(
-                    ui,
-                    t!("browser-forensics.detail.install-time").as_ref(),
-                    inst_time.as_deref(),
-                    true,
-                    pal,
-                );
-                detail_kv(ui, t!("browser-forensics.detail.update-url").as_ref(), ext.update_url.as_deref(), true, pal);
-                detail_kv(
-                    ui,
-                    t!("browser-forensics.detail.has-content-scripts").as_ref(),
-                    Some(if ext.has_content_scripts { yes.as_ref() } else { no.as_ref() }),
-                    false,
-                    pal,
-                );
-                detail_kv(
-                    ui,
-                    t!("browser-forensics.detail.has-background").as_ref(),
-                    Some(if ext.has_background { yes.as_ref() } else { no.as_ref() }),
-                    false,
-                    pal,
-                );
-                detail_kv(
-                    ui,
-                    t!("browser-forensics.detail.preferences-tampered").as_ref(),
-                    Some(if ext.preferences_tampered { yes.as_ref() } else { no.as_ref() }),
-                    false,
-                    pal,
-                );
-
-                if !ext.permissions.is_empty() {
-                    ui.add_space(6.0);
-                    widgets::separator(ui, pal.border);
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(t!("browser-forensics.detail.permissions").as_ref())
-                            .font(fonts::caption())
-                            .strong()
-                            .color(pal.fg_secondary),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                        for perm in &ext.permissions {
-                            widgets::badge(ui, perm, pal.neutral.fg, pal.neutral.bg, pal.neutral.border);
-                        }
-                    });
-                }
-
-                if !ext.host_permissions.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(t!("browser-forensics.detail.host-permissions").as_ref())
-                            .font(fonts::caption())
-                            .strong()
-                            .color(pal.fg_secondary),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                        for perm in &ext.host_permissions {
-                            widgets::badge(ui, perm, pal.warning.fg, pal.warning.bg, pal.warning.border);
-                        }
-                    });
-                }
-
-                if !ext.ioc_matches.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(t!("browser-forensics.detail.ioc-matches").as_ref())
-                            .font(fonts::caption())
-                            .strong()
-                            .color(pal.danger.fg),
-                    );
-                    ui.add_space(4.0);
-                    for m in &ext.ioc_matches {
-                        ui.horizontal(|ui| {
-                            widgets::badge(ui, &m.ioc_type, pal.danger.fg, pal.danger.bg, pal.danger.border);
-                            ui.label(
-                                egui::RichText::new(&m.value)
-                                    .font(fonts::mono_caption())
-                                    .color(pal.fg_primary),
-                            );
-                        });
-                    }
-                }
-            });
+            }
+        });
 
         if close {
             self.detail_visible = false;
             self.selected_ext_id = None;
+            return;
         }
+        if toggle_dock {
+            self.detail_dock = match self.detail_dock {
+                DetailDock::Right => DetailDock::Bottom,
+                DetailDock::Bottom => DetailDock::Right,
+            };
+        }
+
+        // 2. 对称滚动正文
+        egui::ScrollArea::vertical()
+            .id_salt("bf_ext_detail_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 0.0;
+
+                        detail_kv(ui, "ID", Some(&ext.id), true, pal);
+                        detail_kv(ui, t!("browser-forensics.col.version").as_ref(), Some(&ext.version), true, pal);
+                        detail_kv(ui, t!("browser-forensics.detail.description").as_ref(), ext.description.as_deref(), false, pal);
+                        let path_str = ext.path.display().to_string();
+                        detail_kv(ui, t!("browser-forensics.detail.path").as_ref(), Some(&path_str), true, pal);
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.detail.install-source").as_ref(),
+                            ext.install_source.as_deref(),
+                            false,
+                            pal,
+                        );
+                        let inst_time = ext.install_time.as_deref().map(format_rfc3339);
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.detail.install-time").as_ref(),
+                            inst_time.as_deref(),
+                            true,
+                            pal,
+                        );
+                        detail_kv(ui, t!("browser-forensics.detail.update-url").as_ref(), ext.update_url.as_deref(), true, pal);
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.detail.has-content-scripts").as_ref(),
+                            Some(if ext.has_content_scripts { yes.as_ref() } else { no.as_ref() }),
+                            false,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.detail.has-background").as_ref(),
+                            Some(if ext.has_background { yes.as_ref() } else { no.as_ref() }),
+                            false,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.detail.preferences-tampered").as_ref(),
+                            Some(if ext.preferences_tampered { yes.as_ref() } else { no.as_ref() }),
+                            false,
+                            pal,
+                        );
+
+                        if !ext.permissions.is_empty() {
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(t!("browser-forensics.detail.permissions").as_ref())
+                                    .font(fonts::caption())
+                                    .strong()
+                                    .color(pal.fg_secondary),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                for perm in &ext.permissions {
+                                    widgets::badge(ui, perm, pal.neutral.fg, pal.neutral.bg, pal.neutral.border);
+                                }
+                            });
+                        }
+
+                        if !ext.host_permissions.is_empty() {
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(t!("browser-forensics.detail.host-permissions").as_ref())
+                                    .font(fonts::caption())
+                                    .strong()
+                                    .color(pal.fg_secondary),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                for perm in &ext.host_permissions {
+                                    widgets::badge(ui, perm, pal.warning.fg, pal.warning.bg, pal.warning.border);
+                                }
+                            });
+                        }
+
+                        if !ext.ioc_matches.is_empty() {
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(t!("browser-forensics.detail.ioc-matches").as_ref())
+                                    .font(fonts::caption())
+                                    .strong()
+                                    .color(pal.danger.fg),
+                            );
+                            ui.add_space(4.0);
+                            for m in &ext.ioc_matches {
+                                ui.horizontal(|ui| {
+                                    widgets::badge(ui, &m.ioc_type, pal.danger.fg, pal.danger.bg, pal.danger.border);
+                                    ui.label(
+                                        egui::RichText::new(&m.value)
+                                            .font(fonts::mono_caption())
+                                            .color(pal.fg_primary),
+                                    );
+                                });
+                            }
+                        }
+                    });
+            });
     }
 
     fn render_download_detail(&mut self, ui: &mut egui::Ui, pal: &Palette) {
@@ -2588,55 +2659,107 @@ impl BrowserForensicsPageState {
             return;
         };
 
+        let is_bottom = self.detail_dock == DetailDock::Bottom;
+        let (dock_icon, dock_tip_key) = match self.detail_dock {
+            DetailDock::Right => (Icon::PanelLeft, "network.toolbar.detail-bottom"),
+            DetailDock::Bottom => (Icon::PanelLeftOpen, "network.toolbar.detail-right"),
+        };
+        let dock_tip = t!(dock_tip_key);
         let mut close = false;
+        let mut toggle_dock = false;
         let yes = t!("browser-forensics.detail.yes");
         let no = t!("browser-forensics.detail.no");
 
-        egui::ScrollArea::vertical()
-            .id_salt("bf_dl_detail_scroll")
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(&dl.filename)
-                                .font(fonts::section())
-                                .strong()
-                                .color(pal.fg_primary),
-                        );
-                        ui.add_space(2.0);
-                        let role = danger_role(&dl.danger_type, pal);
-                        widgets::badge(ui, danger_label(&dl.danger_type), role.fg, role.bg, role.border);
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, pal).clicked() {
-                            close = true;
-                        }
-                    });
-                });
-
-                ui.add_space(8.0);
-                widgets::separator(ui, pal.border);
-                ui.add_space(6.0);
-
-                detail_kv(ui, t!("browser-forensics.detail.target-path").as_ref(), Some(&dl.local_path), true, pal);
-                detail_kv(ui, t!("browser-forensics.detail.url").as_ref(), Some(&dl.download_url), true, pal);
-                detail_kv(ui, t!("browser-forensics.col.referrer").as_ref(), dl.referrer.as_deref(), true, pal);
-                let sz = dl.total_bytes.filter(|&b| b > 0).map(|b| theme::fmt_bytes(b as u64));
-                detail_kv(ui, t!("browser-forensics.col.size").as_ref(), sz.as_deref(), true, pal);
-                detail_kv(
-                    ui,
-                    t!("browser-forensics.col.opened").as_ref(),
-                    Some(if dl.opened { yes.as_ref() } else { no.as_ref() }),
-                    false,
-                    pal,
+        // 1. 固定 Header
+        widgets::detail_header_bar(ui, pal, is_bottom, |ui| {
+            let role = danger_role(&dl.danger_type, pal);
+            if is_bottom {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&dl.filename)
+                            .font(fonts::section())
+                            .strong()
+                            .color(pal.fg_primary),
+                    )
+                    .truncate(),
                 );
-            });
+                widgets::badge(ui, danger_label(&dl.danger_type), role.fg, role.bg, role.border);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                        close = true;
+                    }
+                    if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
+                        toggle_dock = true;
+                    }
+                });
+            } else {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                                close = true;
+                            }
+                            if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
+                                toggle_dock = true;
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&dl.filename)
+                                            .font(fonts::section())
+                                            .strong()
+                                            .color(pal.fg_primary),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                    });
+                    widgets::badge(ui, danger_label(&dl.danger_type), role.fg, role.bg, role.border);
+                });
+            }
+        });
 
         if close {
             self.detail_visible = false;
             self.selected_download_idx = None;
+            return;
         }
+        if toggle_dock {
+            self.detail_dock = match self.detail_dock {
+                DetailDock::Right => DetailDock::Bottom,
+                DetailDock::Bottom => DetailDock::Right,
+            };
+        }
+
+        // 2. 对称滚动正文
+        egui::ScrollArea::vertical()
+            .id_salt("bf_dl_detail_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 0.0;
+
+                        detail_kv(ui, t!("browser-forensics.detail.target-path").as_ref(), Some(&dl.local_path), true, pal);
+                        detail_kv(ui, t!("browser-forensics.detail.url").as_ref(), Some(&dl.download_url), true, pal);
+                        detail_kv(ui, t!("browser-forensics.col.referrer").as_ref(), dl.referrer.as_deref(), true, pal);
+                        let sz = dl.total_bytes.filter(|&b| b > 0).map(|b| theme::fmt_bytes(b as u64));
+                        detail_kv(ui, t!("browser-forensics.col.size").as_ref(), sz.as_deref(), true, pal);
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.col.opened").as_ref(),
+                            Some(if dl.opened { yes.as_ref() } else { no.as_ref() }),
+                            false,
+                            pal,
+                        );
+                    });
+            });
     }
 
     // ── 安装 Helper Extension 引导弹窗 ──────────────────────
@@ -2658,17 +2781,25 @@ impl BrowserForensicsPageState {
 
         let helper_path = (BrowserForensicsService { ctx }).helper_extension_path();
 
-        egui::Window::new(t!("browser-forensics.install-helper.title").as_ref())
-            .id(egui::Id::new("bf_install_helper_dlg"))
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(520.0)
-            .show(ui.ctx(), |ui| {
+        let mut close_clicked = false;
+
+        let ih_title = t!("browser-forensics.install-helper.title");
+        widgets::show_modal(
+            ui.ctx(),
+            pal,
+            widgets::ModalConfig {
+                id: "bf_install_helper_dlg",
+                title: ih_title.as_ref(),
+                icon: Some(Icon::Download),
+                icon_color: Some(pal.accent),
+                width: 540.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("bf_install_helper_scroll")
-                    .max_height(520.0)
+                    .max_height(460.0)
                     .show(ui, |ui| {
                         // Step 1: 选择浏览器
                         ui.label(
@@ -2681,12 +2812,12 @@ impl BrowserForensicsPageState {
                         ui.horizontal(|ui| {
                             for kind in BrowserKind::all() {
                                 let active = self.install_browser == *kind;
-                                let (rest, fg, outline) = if active {
-                                    (pal.accent, pal.on_accent, None)
+                                let (rest, hover, fg, outline) = if active {
+                                    (pal.accent, pal.accent_hover(), pal.on_accent, None)
                                 } else {
-                                    (pal.bg_elev1, pal.fg_primary, Some(pal.border))
+                                    (pal.bg_elev1, pal.hover, pal.fg_primary, Some(pal.border))
                                 };
-                                if widgets::flat_button(ui, None, kind.display_name(), rest, pal.hover, fg, outline, true)
+                                if widgets::flat_button(ui, None, kind.display_name(), rest, hover, fg, outline, true)
                                     .clicked()
                                 {
                                     self.install_browser = *kind;
@@ -2723,21 +2854,18 @@ impl BrowserForensicsPageState {
                         });
 
                         // 高级选项：自定义扩展 ID
-                        if widgets::flat_button(
+                        if widgets::ghost_action_button(
                             ui,
-                            None,
                             t!("browser-forensics.install-helper.advanced-toggle").as_ref(),
-                            pal.bg_base,
-                            pal.hover,
-                            pal.fg_tertiary,
-                            None,
-                            true,
+                            pal.fg_secondary,
+                            pal,
                         )
                         .clicked()
                         {
                             self.install_show_advanced = !self.install_show_advanced;
                         }
                         if self.install_show_advanced {
+                            ui.add_space(4.0);
                             ui.label(
                                 egui::RichText::new(t!("browser-forensics.install-helper.advanced-extid-desc").as_ref())
                                     .font(fonts::caption())
@@ -2898,7 +3026,27 @@ impl BrowserForensicsPageState {
                             });
                         });
                     });
-            });
+            },
+            |ui| {
+                if widgets::flat_button(
+                    ui,
+                    None,
+                    t!("common.close").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    close_clicked = true;
+                }
+            },
+        );
+        if close_clicked {
+            open = false;
+        }
 
         if do_install_nmh {
             let ext_override = self.install_ext_id_override.trim();
@@ -3054,24 +3202,7 @@ fn render_empty_state(ui: &mut egui::Ui, title: &str, hint: &str, pal: &Palette)
 }
 
 fn detail_kv(ui: &mut egui::Ui, label: &str, val: Option<&str>, mono: bool, pal: &Palette) {
-    let Some(v) = val.filter(|s| !s.is_empty()) else {
-        return;
-    };
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(86.0, 18.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.add(
-                    egui::Label::new(egui::RichText::new(label).font(fonts::caption()).color(pal.fg_tertiary))
-                        .selectable(false),
-                );
-            },
-        );
-        let font = if mono { fonts::mono_table() } else { fonts::table() };
-        ui.add(egui::Label::new(egui::RichText::new(v).font(font).color(pal.fg_primary)).wrap());
-    });
-    ui.add_space(4.0);
+    widgets::detail_kv_row(ui, label, val, mono, t!("common.click-copy").as_ref(), pal);
 }
 
 fn format_rfc3339(ts: &str) -> String {

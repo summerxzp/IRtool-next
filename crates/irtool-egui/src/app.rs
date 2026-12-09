@@ -984,201 +984,130 @@ impl IrtoolApp {
         }
 
         // 4b. Detail panel (bottom, above stats bar — declared after so it stacks above)
-        if self.current_page == Page::Network && self.network.detail_visible {
-            // 详情可切右/底（Design v2 零外边距全铺三段式：固定顶栏 + 自适应内容区 + 固定底栏）
+        // Design v2 统一右/底双停靠外壳（零外边距 + 1px 齐边顶线与分隔线，全 7 页完全一致）
+        let show_detail_dock = |ui: &mut egui::Ui,
+                                dock: DetailDock,
+                                right_id: &'static str,
+                                bottom_id: &'static str,
+                                body: &mut dyn FnMut(&mut egui::Ui)| {
             let pal = dtheme::palette();
             let frame = egui::Frame::new()
                 .fill(pal.bg_elev1)
                 .inner_margin(egui::Margin::ZERO)
                 .outer_margin(egui::Margin::ZERO)
                 .stroke(egui::Stroke::NONE);
-            match self.network.detail_dock {
+            match dock {
                 DetailDock::Right => {
-                    egui::Panel::right("detail_panel_right")
-                        .default_size(368.0)
-                        .size_range(300.0..=580.0)
+                    egui::Panel::right(right_id)
+                        .default_size(380.0)
+                        .size_range(300.0..=620.0)
                         .resizable(true)
                         .frame(frame)
                         .show_separator_line(true)
                         .show(ui, |ui| {
-                            // 顶部 1px border 与主工作区页片顶缘齐平
                             let top_r = ui.max_rect();
                             ui.painter().hline(
                                 top_r.x_range(),
                                 top_r.top() + 0.5,
                                 egui::Stroke::new(1.0, pal.border),
                             );
-                            self.network.render_detail_panel(ui, &self.ctx, self.rt.handle());
+                            body(ui);
                         });
                 }
                 DetailDock::Bottom => {
-                    egui::Panel::bottom("detail_panel_bottom")
-                        .default_size(240.0)
-                        .size_range(190.0..=440.0)
+                    egui::Panel::bottom(bottom_id)
+                        .default_size(248.0)
+                        .size_range(190.0..=460.0)
                         .resizable(true)
                         .frame(frame)
                         .show_separator_line(true)
-                        .show(ui, |ui| {
-                            self.network.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                        });
+                        .show(ui, body);
                 }
             }
+        };
+
+        if self.current_page == Page::Network && self.network.detail_visible {
+            let dock = self.network.detail_dock;
+            show_detail_dock(ui, dock, "detail_panel_right", "detail_panel_bottom", &mut |ui| {
+                self.network.render_detail_panel(ui, &self.ctx, self.rt.handle());
+            });
         } else if self.current_page == Page::Process
             && self.process.detail_visible
             && self.process.selected_pid.is_some()
         {
-            let frame = theme::panel_frame(egui::Margin::symmetric(8, 4));
-            match self.process.detail_dock {
-                DetailDock::Right => {
-                    egui::Panel::right("process_detail_panel_right")
-                        .default_size(420.0)
-                        .size_range(320.0..=680.0)
-                        .resizable(true)
-                        .frame(frame)
-                        .show(ui, |ui| {
-                            self.process
-                                .render_detail_panel(ui, &self.ctx, self.rt.handle(), &self.sysmon.events);
-                        });
-                }
-                DetailDock::Bottom => {
-                    egui::Panel::bottom("process_detail_panel_bottom")
-                        .default_size(280.0)
-                        .size_range(160.0..=520.0)
-                        .resizable(true)
-                        .frame(frame)
-                        .show(ui, |ui| {
-                            self.process
-                                .render_detail_panel(ui, &self.ctx, self.rt.handle(), &self.sysmon.events);
-                        });
-                }
-            }
+            let dock = self.process.detail_dock;
+            show_detail_dock(
+                ui,
+                dock,
+                "process_detail_panel_right",
+                "process_detail_panel_bottom",
+                &mut |ui| {
+                    self.process
+                        .render_detail_panel(ui, &self.ctx, self.rt.handle(), &self.sysmon.events);
+                },
+            );
         } else if self.current_page == Page::Autoruns
             && self.autoruns.detail_visible
             && self.autoruns.selected_id.is_some()
         {
-            let frame = theme::panel_frame(egui::Margin::symmetric(8, 4));
-            match self.autoruns.detail_dock {
-                DetailDock::Right => {
-                    egui::Panel::right("autoruns_detail_panel_right")
-                        .default_size(420.0)
-                        .size_range(320.0..=680.0)
-                        .resizable(true)
-                        .frame(frame)
-                        .show(ui, |ui| {
-                            self.autoruns.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                        });
-                }
-                DetailDock::Bottom => {
-                    egui::Panel::bottom("autoruns_detail_panel_bottom")
-                        .default_size(280.0)
-                        .size_range(160.0..=520.0)
-                        .resizable(true)
-                        .frame(frame)
-                        .show(ui, |ui| {
-                            self.autoruns.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                        });
-                }
-            }
+            let dock = self.autoruns.detail_dock;
+            show_detail_dock(
+                ui,
+                dock,
+                "autoruns_detail_panel_right",
+                "autoruns_detail_panel_bottom",
+                &mut |ui| {
+                    self.autoruns.render_detail_panel(ui, &self.ctx, self.rt.handle());
+                },
+            );
             if let Some(path) = self.autoruns.take_nav_process_path() {
                 self.process.set_search(path);
                 self.current_page = Page::Process;
             }
         } else if self.current_page == Page::Sysmon && self.sysmon.detail_visible {
-            let frame = theme::panel_frame(egui::Margin::symmetric(8, 4));
-            match self.sysmon.detail_dock {
-                DetailDock::Right => {
-                    egui::Panel::right("sysmon_detail_panel_right")
-                        .default_size(420.0)
-                        .size_range(320.0..=680.0)
-                        .resizable(true)
-                        .frame(frame)
-                        .show(ui, |ui| {
-                            self.sysmon.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                        });
-                }
-                DetailDock::Bottom => {
-                    egui::Panel::bottom("sysmon_detail_panel_bottom")
-                        .default_size(280.0)
-                        .size_range(160.0..=520.0)
-                        .resizable(true)
-                        .frame(frame)
-                        .show(ui, |ui| {
-                            self.sysmon.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                        });
-                }
-            }
+            let dock = self.sysmon.detail_dock;
+            show_detail_dock(
+                ui,
+                dock,
+                "sysmon_detail_panel_right",
+                "sysmon_detail_panel_bottom",
+                &mut |ui| {
+                    self.sysmon.render_detail_panel(ui, &self.ctx, self.rt.handle());
+                },
+            );
         } else if self.current_page == Page::Database && self.database.detail_visible {
-            let frame = theme::panel_frame(egui::Margin::symmetric(8, 4));
-            match self.database.detail_dock {
-                DetailDock::Right => {
-                    egui::Panel::right("database_detail_panel_right")
-                        .default_size(420.0)
-                        .size_range(320.0..=680.0)
-                        .resizable(true)
-                        .frame(frame)
-                        .show(ui, |ui| {
-                            self.database.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                        });
-                }
-                DetailDock::Bottom => {
-                    egui::Panel::bottom("database_detail_panel_bottom")
-                        .default_size(280.0)
-                        .size_range(160.0..=520.0)
-                        .resizable(true)
-                        .frame(frame)
-                        .show(ui, |ui| {
-                            self.database.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                        });
-                }
-            }
+            let dock = self.database.detail_dock;
+            show_detail_dock(
+                ui,
+                dock,
+                "database_detail_panel_right",
+                "database_detail_panel_bottom",
+                &mut |ui| {
+                    self.database.render_detail_panel(ui, &self.ctx, self.rt.handle());
+                },
+            );
         } else if self.current_page == Page::Workspace && self.workspace.detail_visible {
-            let frame = theme::panel_frame(egui::Margin::symmetric(8, 4));
-            match self.workspace.detail_dock {
-                DetailDock::Right => {
-                    egui::Panel::right("workspace_detail_panel_right")
-                        .default_size(400.0)
-                        .size_range(300.0..=660.0)
-                        .resizable(true)
-                        .frame(frame)
-                        .show(ui, |ui| {
-                            self.workspace.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                        });
-                }
-                DetailDock::Bottom => {
-                    egui::Panel::bottom("workspace_detail_panel_bottom")
-                        .default_size(280.0)
-                        .size_range(160.0..=520.0)
-                        .resizable(true)
-                        .frame(frame)
-                        .show(ui, |ui| {
-                            self.workspace.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                        });
-                }
-            }
+            let dock = self.workspace.detail_dock;
+            show_detail_dock(
+                ui,
+                dock,
+                "workspace_detail_panel_right",
+                "workspace_detail_panel_bottom",
+                &mut |ui| {
+                    self.workspace.render_detail_panel(ui, &self.ctx, self.rt.handle());
+                },
+            );
         } else if self.current_page == Page::BrowserForensics && self.browser_forensics.detail_visible {
-            let frame = theme::panel_frame(egui::Margin::symmetric(8, 4));
-            match self.browser_forensics.detail_dock {
-                DetailDock::Right => {
-                    egui::Panel::right("bf_detail_panel_right")
-                        .default_size(400.0)
-                        .size_range(300.0..=660.0)
-                        .resizable(true)
-                        .frame(frame)
-                        .show(ui, |ui| {
-                            self.browser_forensics.render_detail_panel(ui);
-                        });
-                }
-                DetailDock::Bottom => {
-                    egui::Panel::bottom("bf_detail_panel_bottom")
-                        .default_size(260.0)
-                        .size_range(160.0..=500.0)
-                        .resizable(true)
-                        .frame(frame)
-                        .show(ui, |ui| {
-                            self.browser_forensics.render_detail_panel(ui);
-                        });
-                }
-            }
+            let dock = self.browser_forensics.detail_dock;
+            show_detail_dock(
+                ui,
+                dock,
+                "bf_detail_panel_right",
+                "bf_detail_panel_bottom",
+                &mut |ui| {
+                    self.browser_forensics.render_detail_panel(ui);
+                },
+            );
         }
 
         // 5. Content area（方案 B Fluent 左上圆角内容页片，嵌在 bg_base 壳体上）
