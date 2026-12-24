@@ -2571,7 +2571,7 @@ checksum = "cf370abdafd54d13e54a620e8c3e1145f28e46cc9d704bc6d94414559df41763"
 
 [[package]]
 name = "irtool-autoruns"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "base64",
  "csv",
@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "irtool-browser-forensics"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "encoding_rs",
@@ -2614,7 +2614,7 @@ dependencies = [
 
 [[package]]
 name = "irtool-cdp"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -2629,7 +2629,7 @@ dependencies = [
 
 [[package]]
 name = "irtool-core"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "dashmap",
  "dirs",
@@ -2644,7 +2644,7 @@ dependencies = [
 
 [[package]]
 name = "irtool-egui"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "arboard",
  "base64",
@@ -2681,7 +2681,7 @@ dependencies = [
 
 [[package]]
 name = "irtool-monitor"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "aho-corasick",
  "chrono",
@@ -2705,7 +2705,7 @@ dependencies = [
 
 [[package]]
 name = "irtool-native-messaging"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "irtool-core",
@@ -2719,7 +2719,7 @@ dependencies = [
 
 [[package]]
 name = "irtool-net-monitor"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "dashmap",
  "irtool-core",
@@ -2736,7 +2736,7 @@ dependencies = [
 
 [[package]]
 name = "irtool-pcap"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "irtool-core",
@@ -2751,7 +2751,7 @@ dependencies = [
 
 [[package]]
 name = "irtool-process"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "dashmap",
  "irtool-core",
@@ -2766,7 +2766,7 @@ dependencies = [
 
 [[package]]
 name = "irtool-rules"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "irtool-core",
  "serde",
@@ -2775,7 +2775,7 @@ dependencies = [
 
 [[package]]
 name = "irtool-service"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "irtool-autoruns",
@@ -2803,7 +2803,7 @@ dependencies = [
 
 [[package]]
 name = "irtool-sysmon"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "dashmap",
@@ -2820,7 +2820,7 @@ dependencies = [
 
 [[package]]
 name = "irtool-threat-intel"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "async-trait",
  "irtool-core",
@@ -2831,7 +2831,7 @@ dependencies = [
 
 [[package]]
 name = "irtool-tools"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "futures-util",
  "irtool-core",

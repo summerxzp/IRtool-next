@@ -21,14 +21,94 @@ use irtool_egui::pages::network::{DetailDock, NetworkPageState};
 
 fn sample_live_snapshot() -> NetworkSnapshotPayload {
     let rows = vec![
-        (780, "wininit.exe", "0.0.0.0", 49664, "*", 0, ConnState::Listen, Proto::Tcp, r"C:\Windows\System32\wininit.exe"),
-        (28316, "Antigravity.exe", "127.0.0.1", 44517, "127.0.0.1", 20701, ConnState::Established, Proto::Tcp, r"C:\Users\SUMMER\AppData\Local\Programs\Antigravity\Antigravity.exe"),
-        (27852, "FlClashCore.exe", "127.0.0.1", 7890, "127.0.0.1", 54332, ConnState::Established, Proto::Tcp, r"D:\Software\FlClash\FlClashCore.exe"),
-        (14920, "powershell.exe", "192.168.1.11", 58312, "198.51.100.42", 443, ConnState::CloseWait, Proto::Tcp, r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
-        (12144, "GameViewerServer.exe", "127.0.0.1", 45886, "*", 0, ConnState::Listen, Proto::Tcp, r"D:\Software\UU\GameViewer\bin\GameViewerServer.exe"),
-        (8268, "wetype_renderer.exe", "192.168.1.11", 60587, "101.91.29.17", 443, ConnState::Established, Proto::Tcp, r"C:\Program Files\Tencent\WeType\3.0.1\wetype_renderer.exe"),
-        (0, "System Idle", "192.168.1.11", 60660, "23.220.70.144", 80, ConnState::TimeWait, Proto::Tcp, ""),
-        (3504, "svchost.exe", "*", 5353, "*", 0, ConnState::None, Proto::Udp, r"C:\Windows\System32\svchost.exe"),
+        (
+            780,
+            "wininit.exe",
+            "0.0.0.0",
+            49664,
+            "*",
+            0,
+            ConnState::Listen,
+            Proto::Tcp,
+            r"C:\Windows\System32\wininit.exe",
+        ),
+        (
+            28316,
+            "Antigravity.exe",
+            "127.0.0.1",
+            44517,
+            "127.0.0.1",
+            20701,
+            ConnState::Established,
+            Proto::Tcp,
+            r"C:\Users\SUMMER\AppData\Local\Programs\Antigravity\Antigravity.exe",
+        ),
+        (
+            27852,
+            "FlClashCore.exe",
+            "127.0.0.1",
+            7890,
+            "127.0.0.1",
+            54332,
+            ConnState::Established,
+            Proto::Tcp,
+            r"D:\Software\FlClash\FlClashCore.exe",
+        ),
+        (
+            14920,
+            "powershell.exe",
+            "192.168.1.11",
+            58312,
+            "198.51.100.42",
+            443,
+            ConnState::CloseWait,
+            Proto::Tcp,
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        ),
+        (
+            12144,
+            "GameViewerServer.exe",
+            "127.0.0.1",
+            45886,
+            "*",
+            0,
+            ConnState::Listen,
+            Proto::Tcp,
+            r"D:\Software\UU\GameViewer\bin\GameViewerServer.exe",
+        ),
+        (
+            8268,
+            "wetype_renderer.exe",
+            "192.168.1.11",
+            60587,
+            "101.91.29.17",
+            443,
+            ConnState::Established,
+            Proto::Tcp,
+            r"C:\Program Files\Tencent\WeType\3.0.1\wetype_renderer.exe",
+        ),
+        (
+            0,
+            "System Idle",
+            "192.168.1.11",
+            60660,
+            "23.220.70.144",
+            80,
+            ConnState::TimeWait,
+            Proto::Tcp,
+            "",
+        ),
+        (
+            3504,
+            "svchost.exe",
+            "*",
+            5353,
+            "*",
+            0,
+            ConnState::None,
+            Proto::Udp,
+            r"C:\Windows\System32\svchost.exe",
+        ),
     ];
     let items: Vec<NetConn> = rows
         .into_iter()
@@ -84,13 +164,26 @@ fn render_mock_shell(ui: &mut egui::Ui, f: &mut ShellFixture) {
                 let (lr, _) = ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
                 ui.painter().rect_filled(lr, egui::CornerRadius::same(4), pal.accent);
                 icon::draw(ui, Icon::Shield, lr.center(), 11.0, pal.on_accent);
-                ui.label(egui::RichText::new("IRtool").font(fonts::body()).strong().color(pal.fg_primary));
-                ui.label(egui::RichText::new("v2.0.3").font(fonts::mono_caption()).color(pal.fg_tertiary));
+                ui.label(
+                    egui::RichText::new("IRtool")
+                        .font(fonts::body())
+                        .strong()
+                        .color(pal.fg_primary),
+                );
+                ui.label(
+                    egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                        .font(fonts::mono_caption())
+                        .color(pal.fg_tertiary),
+                );
                 let (sr, _) = ui.allocate_exact_size(egui::vec2(1.0, 14.0), egui::Sense::hover());
                 ui.painter().rect_filled(sr, 0.0, pal.border);
                 let (dr, _) = ui.allocate_exact_size(egui::Vec2::splat(7.0), egui::Sense::hover());
                 ui.painter().circle_filled(dr.center(), 3.5, pal.success.fg);
-                ui.label(egui::RichText::new("管理员").font(fonts::table()).color(pal.fg_secondary));
+                ui.label(
+                    egui::RichText::new("管理员")
+                        .font(fonts::table())
+                        .color(pal.fg_secondary),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     for ic in [Icon::X, Icon::Square] {
@@ -133,7 +226,13 @@ fn render_mock_shell(ui: &mut egui::Ui, f: &mut ShellFixture) {
                     p.rect_filled(btn, rad, pal.nav_active_bg);
                     p.rect_stroke(btn, rad, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
                 }
-                icon::draw(ui, ic, btn.center(), 18.0, if active { pal.accent } else { pal.fg_secondary });
+                icon::draw(
+                    ui,
+                    ic,
+                    btn.center(),
+                    18.0,
+                    if active { pal.accent } else { pal.fg_secondary },
+                );
                 ui.add_space(4.0);
             }
         });
@@ -170,11 +269,8 @@ fn render_mock_shell(ui: &mut egui::Ui, f: &mut ShellFixture) {
                     .show_separator_line(true)
                     .show(ui, |ui| {
                         let top_r = ui.max_rect();
-                        ui.painter().hline(
-                            top_r.x_range(),
-                            top_r.top() + 0.5,
-                            egui::Stroke::new(1.0, pal.border),
-                        );
+                        ui.painter()
+                            .hline(top_r.x_range(), top_r.top() + 0.5, egui::Stroke::new(1.0, pal.border));
                         f.network.render_detail_panel(ui, &f.ctx, f.rt.handle());
                     });
             }
@@ -237,9 +333,11 @@ fn render_mock_shell(ui: &mut egui::Ui, f: &mut ShellFixture) {
             |ui| {
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new("以下工具需要从 Microsoft 官方下载，IRtool 不会内置或二次分发这些二进制文件。")
-                            .font(fonts::table())
-                            .color(pal.fg_secondary),
+                        egui::RichText::new(
+                            "以下工具需要从 Microsoft 官方下载，IRtool 不会内置或二次分发这些二进制文件。",
+                        )
+                        .font(fonts::table())
+                        .color(pal.fg_secondary),
                     )
                     .wrap(),
                 );
@@ -258,7 +356,8 @@ fn render_mock_shell(ui: &mut egui::Ui, f: &mut ShellFixture) {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 let (ir, _) = ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::hover());
-                                ui.painter().rect_filled(ir, egui::CornerRadius::same(metrics::RADIUS_CTRL), role.bg);
+                                ui.painter()
+                                    .rect_filled(ir, egui::CornerRadius::same(metrics::RADIUS_CTRL), role.bg);
                                 ui.painter().rect_stroke(
                                     ir,
                                     egui::CornerRadius::same(metrics::RADIUS_CTRL),
@@ -268,8 +367,17 @@ fn render_mock_shell(ui: &mut egui::Ui, f: &mut ShellFixture) {
                                 icon::draw(ui, Icon::Shield, ir.center(), 14.0, role.fg);
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.label(egui::RichText::new(name).font(fonts::control()).strong().color(pal.fg_primary));
-                                    ui.label(egui::RichText::new(file).font(fonts::mono_caption()).color(pal.fg_tertiary));
+                                    ui.label(
+                                        egui::RichText::new(name)
+                                            .font(fonts::control())
+                                            .strong()
+                                            .color(pal.fg_primary),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(file)
+                                            .font(fonts::mono_caption())
+                                            .color(pal.fg_tertiary),
+                                    );
                                 });
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     widgets::badge(
@@ -357,14 +465,12 @@ fn p8_design_v2_shell_light_dark_and_modal() {
         primary_clicked: false,
     };
 
-    let mut harness = Harness::builder()
-        .with_size(egui::vec2(1280.0, 720.0))
-        .build_ui_state(
-            |ui, f: &mut ShellFixture| {
-                render_mock_shell(ui, f);
-            },
-            fixture,
-        );
+    let mut harness = Harness::builder().with_size(egui::vec2(1280.0, 720.0)).build_ui_state(
+        |ui, f: &mut ShellFixture| {
+            render_mock_shell(ui, f);
+        },
+        fixture,
+    );
 
     // Light mode baseline + click a row to show 3px left selection bar + Right Detail Panel
     dtheme::init(dtheme::ThemeMode::Light);
