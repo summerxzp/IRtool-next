@@ -18,8 +18,11 @@ use irtool_browser_forensics::{
     ExtensionInventory, HistoryAttribution, HistoryEntry, HistoryList, IocMatch, RecentActivity, RecoveredTab,
     SessionRecoveryResult, TimeTier,
 };
+use irtool_net_monitor::{Family, NetEndpoint};
 use irtool_service::context::AppContext;
 use irtool_service::dto::browser_forensics::ExtensionAttributionPayload;
+use irtool_service::dto::network::NetworkSnapshotPayload;
+use irtool_service::types::{CmdlineStatus, ConnState, NetConn, Proto};
 
 use irtool_egui::pages::browser_forensics::{BrowserForensicsMsg, BrowserForensicsPageState, CdpUiState, SubTab};
 use irtool_egui::pages::network::DetailDock;
@@ -112,6 +115,42 @@ impl Bench {
             target_type: Some("service_worker".to_string()),
             target_title: None,
             initiator_type: Some("script".to_string()),
+            tab_id: None,
+            tab_url: None,
+            frame_id: None,
+            document_url: None,
+            redirect_from: None,
+            server_ip: None,
+            call_stack: None,
+            status_code: None,
+            error_text: None,
+            is_update: false,
+        });
+        // 模拟 onResponseStarted 异步回填状态码 200 与远端真实 IP（用于与系统网络连接自动关联）
+        self.page.push_extension_event(ExtensionAttributionPayload {
+            timestamp: 1_787_003_612_300,
+            request_id: "req-1".to_string(),
+            url: "https://c2.evil.example/exfil".to_string(),
+            method: "POST".to_string(),
+            resource_type: None,
+            initiator: None,
+            attribution_status: "page-originated".to_string(),
+            extension_id: None,
+            extension_name: None,
+            level: AttributionLevel::Possible,
+            target_type: None,
+            target_title: None,
+            initiator_type: None,
+            tab_id: None,
+            tab_url: None,
+            frame_id: None,
+            document_url: None,
+            redirect_from: None,
+            server_ip: Some("198.51.100.77".to_string()),
+            call_stack: None,
+            status_code: Some(200),
+            error_text: None,
+            is_update: true,
         });
         self.page.push_extension_event(ExtensionAttributionPayload {
             timestamp: 1_787_003_600_000,
@@ -127,6 +166,65 @@ impl Bench {
             target_type: Some("page".to_string()),
             target_title: Some("Docs".to_string()),
             initiator_type: Some("parser".to_string()),
+            tab_id: Some(12),
+            tab_url: Some("https://docs.example.com/index.html".to_string()),
+            frame_id: Some(0),
+            document_url: Some("https://docs.example.com/index.html".to_string()),
+            redirect_from: None,
+            server_ip: Some("93.184.216.34".to_string()),
+            call_stack: None,
+            status_code: Some(200),
+            error_text: None,
+            is_update: false,
+        });
+        self.page.handle_network_snapshot(&NetworkSnapshotPayload {
+            timestamp: 1_787_003_613,
+            items: vec![
+                NetConn {
+                    proto: Proto::Tcp,
+                    family: Family::V4,
+                    local: NetEndpoint {
+                        addr: "192.168.1.10".to_string(),
+                        port: 54321,
+                    },
+                    remote: NetEndpoint {
+                        addr: "198.51.100.77".to_string(),
+                        port: 443,
+                    },
+                    state: ConnState::Established,
+                    pid: 14200,
+                    process_name: Some("chrome.exe".to_string()),
+                    process_path: Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string()),
+                    process_cmdline: Some(
+                        r#"chrome.exe --type=utility --utility-sub-type=network.mojom.NetworkService"#.to_string(),
+                    ),
+                    cmdline_status: CmdlineStatus::Ready,
+                    first_seen: 1_787_003_610,
+                    last_seen: 1_787_003_613,
+                    is_current: true,
+                },
+                NetConn {
+                    proto: Proto::Tcp,
+                    family: Family::V4,
+                    local: NetEndpoint {
+                        addr: "192.168.1.10".to_string(),
+                        port: 54322,
+                    },
+                    remote: NetEndpoint {
+                        addr: "223.5.5.5".to_string(),
+                        port: 443,
+                    },
+                    state: ConnState::Established,
+                    pid: 14200,
+                    process_name: Some("chrome.exe".to_string()),
+                    process_path: Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string()),
+                    process_cmdline: None,
+                    cmdline_status: CmdlineStatus::Ready,
+                    first_seen: 1_787_003_600,
+                    last_seen: 1_787_003_613,
+                    is_current: true,
+                },
+            ],
         });
 
         self.page.apply_msg(BrowserForensicsMsg::Extensions(ExtensionInventory {
@@ -340,20 +438,72 @@ fn browser_forensics_all_tabs_cdp_helper_dialog_and_details() {
 
     harness.run_steps(3);
 
-    // 1. 验证默认 Tab（上下文归因）+ CDP 抓包状态 + 实时扩展归因事件流
+    // 1. 验证默认 Tab（上下文归因）+ 顶栏直达「连接扩展」按钮 + CDP 抓包状态 + 实时扩展归因事件流
     assert_eq!(harness.state().page.active_tab, SubTab::ContextAttribution);
+    harness.get_by_label("连接扩展");
     harness.get_by_label("CDP 抓包中 :9222");
     harness.get_by_label("https://c2.evil.example/exfil");
     harness.get_by_label("ShadowProxy Helper");
     save_shot(&mut harness, "01_context_attribution_events.png");
 
-    // 2. 打开「安装 Helper Extension」向导弹窗
+    // 1b. 点击事件流某行应展开右侧「请求归因详情」面板并展示快捷下钻按钮与回填的远端 IP
+    harness.get_by_label("200 · 198.51.100.77");
+    harness.get_by_label("https://c2.evil.example/exfil").click();
+    harness.run_steps(3);
+    assert!(harness.state().page.detail_visible);
+    harness.get_by_label("请求归因详情");
+    harness.get_by_label("查询此域名归因");
+    harness.get_by_label("查看扩展详情");
+    save_shot(&mut harness, "01b_event_detail_panel.png");
+    harness.state_mut().page.detail_visible = false;
+    harness.state_mut().page.selected_event_seq = None;
+    harness.run_steps(2);
+
+    // 1c. 切到「实时连接」Tab，验证系统层浏览器连接自动关联 HTTP 请求域名/扩展与 DoH 加密通道
+    harness.get_by_label("实时连接 (2)").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().page.active_tab, SubTab::LiveConnections);
+    harness.get_by_label("198.51.100.77:443");
+    harness.get_by_label("c2.evil.example");
+    harness.get_by_label("DoH · AliDNS");
+    harness.get_by_label("加密 DNS (DoH)");
+    harness.get_by_label("198.51.100.77:443").click();
+    harness.run_steps(3);
+    assert!(harness.state().page.detail_visible);
+    harness.get_by_label("浏览器网络连接详情");
+    save_shot(&mut harness, "01c_live_connections.png");
+    harness.state_mut().page.detail_visible = false;
+    harness.state_mut().page.selected_conn_key = None;
+    harness.run_steps(2);
+
+    // 2. 打开「安装 Helper Extension」向导弹窗，验证弹窗内状态与就近提示（不被遮罩遮挡）
     harness.get_by_label("安装 Helper Extension").click();
     harness.run_steps(3);
     assert!(harness.state().page.install_dialog_open);
     harness.get_by_label("安装 Helper Extension 引导");
+    harness.get_by_label("当前连接状态");
+    harness.get_by_label("复制路径").click();
+    harness.run_steps(2);
+    assert!(harness.state().page.modal_notice().is_some());
+    assert!(harness.state().page.active_notice().is_none());
+    harness.get_by_label("扩展目录路径已复制到剪贴板");
     save_shot(&mut harness, "02_install_helper_dialog.png");
     harness.state_mut().page.install_dialog_open = false;
+    harness.state_mut().page.dismiss_modal_notice();
+    harness.run_steps(2);
+
+    // 2b. 验证主界面提示横幅自动消失机制
+    harness
+        .state_mut()
+        .page
+        .apply_msg(BrowserForensicsMsg::Feedback("测试提示自动消失".to_string()));
+    harness.run_steps(2);
+    assert!(harness.state().page.active_notice().is_some());
+    harness.get_by_label("测试提示自动消失");
+    let future = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    assert!(harness.state_mut().page.expire_notices_at(future).is_none());
+    assert!(harness.state().page.active_notice().is_none());
+    assert!(harness.state().page.last_feedback.is_none());
     harness.run_steps(2);
 
     // 3. 切到「扩展清单」Tab 并选中高危扩展打开右侧详情

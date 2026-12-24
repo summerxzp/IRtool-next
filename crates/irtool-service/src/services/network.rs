@@ -309,6 +309,23 @@ async fn run_polling_loop(
                             });
                         }
 
+                        // T3: 持续刷新所有浏览器进程的远程 IP → PID 索引（不依赖 IP 告警），
+                        // 确保纯域名规则触发 pcap SNI/DNS 告警时能准确反查到浏览器进程。
+                        {
+                            let now_ms = (now_secs as i64) * 1000;
+                            let mut idx = browser_ip_index.lock().await;
+                            for conn in &merged {
+                                let proc_name = conn.process_name.as_deref().unwrap_or("");
+                                if !conn.remote.addr.is_empty()
+                                    && conn.remote.addr != "0.0.0.0"
+                                    && conn.remote.addr != "::"
+                                    && browser_kind_from_process_name(proc_name).is_some()
+                                {
+                                    idx.insert(&conn.remote.addr, conn.pid, proc_name, now_ms);
+                                }
+                            }
+                        }
+
                         // Forward new connections to alert engine
                         for conn in &merged {
                             if conn.first_seen == now_secs {
@@ -320,17 +337,9 @@ async fn run_polling_loop(
                                     // 检查是否为浏览器进程的恶意连接（覆盖 Chrome/Edge）
                                     let proc_name = conn.process_name.as_deref().unwrap_or("");
                                     if browser_kind_from_process_name(proc_name).is_some() {
-                                        // T3: 写入 IP→浏览器进程索引，供 pcap 域名事件反查
-                                        let now_ms = (now_secs as i64) * 1000;
-                                        browser_ip_index
-                                            .lock()
-                                            .await
-                                            .insert(&conn.remote.addr, conn.pid, proc_name, now_ms);
-
                                         let payload = BrowserMaliciousConnectionPayload {
                                             // net-monitor 只有 IP（NetConn.remote.addr），无域名信息；
-                                            // domain 留空，前端按 domain 非空判断是否为域名告警。
-                                            // 域名→IP 关联由 T3（pcap/sysmon 域名反查）或前端手动输入处理。
+                                            // domain 留空，前端在 domain 为空时回退使用 ip 做时间窗与连接归因。
                                             domain: String::new(),
                                             ip: conn.remote.addr.clone(),
                                             process_name: conn.process_name.clone().unwrap_or_default(),

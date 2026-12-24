@@ -17,10 +17,19 @@
 //! ```
 
 use serde::Deserialize;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use tracing::{error, info};
+use tracing::{error, info, warn};
+
+/// Windows Named Pipe 通道名（与 `irtool-service` 服务端保持一致）
+///
+/// 优势：
+/// 1. 零文件 truncate 竞态，毫秒级实时双工通信；
+/// 2. 跨 UAC 账号/完整性级别互通（服务端配置 `D:(A;;GRGW;;;AU)S:(ML;;NW;;;ME)`）；
+/// 3. 主进程 `IRtool.exe` 退出时管道立即消失，NMH 立刻感知离线并退出，
+///    让 Helper Extension 的 Self-Cleanup 定时自清理机制准确生效！
+pub const IRTOOL_PIPE_NAME: &str = r"\\.\pipe\irtool-attribution-v1";
 
 /// Chrome Native Messaging 消息，实际取值为来自扩展的任意 JSON 对象。
 ///
@@ -95,23 +104,14 @@ pub fn read_message() -> Result<Option<NativeMessage>, NativeMessagingError> {
     Ok(Some(msg))
 }
 
-/// 将消息追加写入 JSONL 队列文件。
-///
-/// 队列文件路径: `{queue_dir}/attr-queue.jsonl`
-/// 每条记录为一行完整的 JSON，追加写入。
-pub fn append_to_queue(queue_dir: &Path, msg: &NativeMessage) -> Result<(), NativeMessagingError> {
-    std::fs::create_dir_all(queue_dir)?;
-
-    let queue_path = queue_dir.join("attr-queue.jsonl");
-
-    // 将 NativeMessage 还原为完整 JSON 再写入（保留 `type` 字段名而非 `msg_type`）
+/// 序列化 `NativeMessage` 为完整 JSON 行（保留 `type` 字段）
+fn serialize_native_message(msg: &NativeMessage) -> Result<String, NativeMessagingError> {
     let full_json = serde_json::json!({
         "type": msg.msg_type,
     })
     .as_object()
     .map(|obj| {
         let mut obj = obj.clone();
-        // 合并 payload 中的字段
         if let serde_json::Value::Object(payload_obj) = &msg.payload {
             for (k, v) in payload_obj {
                 obj.insert(k.clone(), v.clone());
@@ -121,8 +121,19 @@ pub fn append_to_queue(queue_dir: &Path, msg: &NativeMessage) -> Result<(), Nati
     })
     .unwrap_or(serde_json::Value::Null);
 
-    let line = serde_json::to_string(&full_json)
-        .map_err(|e| NativeMessagingError::InvalidMessage(format!("JSON serialize error: {}", e)))?;
+    serde_json::to_string(&full_json)
+        .map_err(|e| NativeMessagingError::InvalidMessage(format!("JSON serialize error: {}", e)))
+}
+
+/// 将消息追加写入 JSONL 队列文件（仅非 Windows 或单元测试回退使用）。
+///
+/// 队列文件路径: `{queue_dir}/attr-queue.jsonl`
+/// 每条记录为一行完整的 JSON，追加写入。
+pub fn append_to_queue(queue_dir: &Path, msg: &NativeMessage) -> Result<(), NativeMessagingError> {
+    std::fs::create_dir_all(queue_dir)?;
+
+    let queue_path = queue_dir.join("attr-queue.jsonl");
+    let line = serialize_native_message(msg)?;
 
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -286,13 +297,118 @@ fn check_and_forward_config(
     Ok(())
 }
 
+/// Windows 下优先通过 Named Pipe 连接正在运行的 `IRtool.exe` 主进程。
+///
+/// - 若管道不存在（`IRtool.exe` 未运行），立即返回 `Ok(false)`，调用方应优雅退出，
+///   让浏览器立刻触发 `port.onDisconnect`（确保 Helper Extension Self-Cleanup 离线判定准确！）。
+/// - 若管道连接成功，全双工流式转发上行事件（stdin → pipe）与下行配置（pipe → stdout），
+///   当 `IRtool.exe` 退出导致管道断开或浏览器关闭 stdin 时退出并返回 `Ok(true)`。
+#[cfg(windows)]
+fn try_run_named_pipe_loop() -> Result<bool, NativeMessagingError> {
+    use std::fs::OpenOptions;
+
+    let pipe = match OpenOptions::new().read(true).write(true).open(IRTOOL_PIPE_NAME) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            info!(
+                pipe = IRTOOL_PIPE_NAME,
+                "IRtool Named Pipe not found (IRtool.exe is offline), exiting cleanly"
+            );
+            return Ok(false);
+        }
+        Err(e) => {
+            warn!(
+                pipe = IRTOOL_PIPE_NAME,
+                error = %e,
+                "failed to open IRtool Named Pipe, exiting cleanly"
+            );
+            return Ok(false);
+        }
+    };
+
+    info!(pipe = IRTOOL_PIPE_NAME, "connected to IRtool Named Pipe");
+
+    let pipe_reader_file = pipe.try_clone()?;
+    let mut pipe_writer = pipe;
+
+    // 下行转发线程：读取 IRtool 服务端推送的配置 JSON 行，写入 stdout 交给扩展
+    let downlink_handle = std::thread::spawn(move || {
+        let reader = BufReader::new(pipe_reader_file);
+        for line_res in reader.lines() {
+            match line_res {
+                Ok(line) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Err(e) = write_message_to_stdout(trimmed) {
+                        error!("failed to forward downlink message to stdout: {:?}", e);
+                        break;
+                    }
+                }
+                Err(e) => {
+                    info!("IRtool Named Pipe closed by server: {}", e);
+                    break;
+                }
+            }
+        }
+        // 主进程已关闭管道 → 立刻终止 NMH 进程，使浏览器触发 port.onDisconnect
+        std::process::exit(0);
+    });
+
+    // 上行主循环：读取扩展 stdin 消息，实时写入 Named Pipe
+    let mut message_count = 0u64;
+    loop {
+        match read_message()? {
+            Some(msg) => {
+                message_count += 1;
+                trace_event(&msg);
+                let line = serialize_native_message(&msg)?;
+                if let Err(e) = writeln!(pipe_writer, "{}", line).and_then(|_| pipe_writer.flush()) {
+                    info!(
+                        "Named Pipe write failed (IRtool exited): {} (forwarded {} messages)",
+                        e, message_count
+                    );
+                    break;
+                }
+            }
+            None => {
+                info!(
+                    "stdin closed, Native Messaging Host exiting (forwarded {} messages)",
+                    message_count
+                );
+                break;
+            }
+        }
+    }
+
+    let _ = downlink_handle;
+    Ok(true)
+}
+
 /// 运行 Native Messaging 事件循环（阻塞）。
 ///
-/// 从 stdin 持续读取消息，写入队列文件。
-/// 当 stdin 关闭（浏览器进程退出）时优雅返回。
+/// Windows 平台走 Named Pipe 全双工直连 `IRtool.exe`（主进程离线时立刻退出以支持 Self-Cleanup）；
+/// 非 Windows 平台保留文件队列模式。
 pub fn run_event_loop(queue_dir: &Path, config_dir: &Path) -> Result<(), NativeMessagingError> {
+    #[cfg(windows)]
+    {
+        let _ = (queue_dir, config_dir);
+        let _ = try_run_named_pipe_loop()?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        run_file_queue_event_loop(queue_dir, config_dir)
+    }
+}
+
+/// 传统文件队列事件循环（非 Windows 回退）
+#[allow(dead_code)]
+fn run_file_queue_event_loop(queue_dir: &Path, config_dir: &Path) -> Result<(), NativeMessagingError> {
     info!(
-        "Native Messaging Host started, queue dir: {:?}, config dir: {:?}",
+        "Native Messaging Host started (file queue mode), queue dir: {:?}, config dir: {:?}",
         queue_dir, config_dir
     );
 

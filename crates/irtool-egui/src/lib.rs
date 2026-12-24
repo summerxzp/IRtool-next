@@ -25,6 +25,7 @@ use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use eframe::wgpu;
 use irtool_core::AppDirs;
 use irtool_service::context::AppContext;
+use irtool_service::services::browser_forensics::BrowserForensicsService;
 use irtool_service::services::network::NetworkService;
 use tracing::{error, info, warn};
 
@@ -237,6 +238,9 @@ pub fn run() {
 
     // Start default network polling
     NetworkService { ctx: &ctx }.start_default_polling(rt.handle().clone());
+
+    // Start Native Messaging queue polling (Helper Extension → EventBus)
+    BrowserForensicsService { ctx: &ctx }.start_native_queue_polling(rt.handle().clone());
 
     // Create EventBus bridge
     let bridge = event_bridge::EventBridge::new(&ctx, rt.handle());

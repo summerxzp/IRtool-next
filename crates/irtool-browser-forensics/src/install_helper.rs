@@ -183,14 +183,18 @@ pub fn install_native_messaging_host(
         .to_str()
         .ok_or_else(|| "json path is not valid unicode".to_string())?;
 
-    let output = std::process::Command::new("reg")
-        .args(["add", &reg_key, "/ve", "/d", json_path_str, "/f"])
-        .output()
-        .map_err(|e| {
-            let msg = format!("failed to run reg add: {}", e);
-            tracing::error!(error = %msg, reg_key = %reg_key, "install NMH failed");
-            msg
-        })?;
+    let mut reg_cmd = std::process::Command::new("reg");
+    reg_cmd.args(["add", &reg_key, "/ve", "/d", json_path_str, "/f"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        reg_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let output = reg_cmd.output().map_err(|e| {
+        let msg = format!("failed to run reg add: {}", e);
+        tracing::error!(error = %msg, reg_key = %reg_key, "install NMH failed");
+        msg
+    })?;
 
     if !output.status.success() {
         // reg.exe 在中文 Windows 上以 GBK（CP936）编码输出错误信息，
@@ -220,6 +224,44 @@ pub fn install_native_messaging_host(
         json_path_str,
         extension_id,
     ))
+}
+
+/// 检测指定浏览器的 Native Messaging Host 是否已完成注册且宿主可执行文件存在。
+pub fn is_native_messaging_host_installed(browser: BrowserKind) -> bool {
+    let json_path = nm_host_json_path(browser).join(format!("{}.json", NM_HOST_NAME));
+    if !json_path.is_file() {
+        return false;
+    }
+    let Ok(content) = std::fs::read_to_string(&json_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return false;
+    };
+    let Some(host_exe) = val.get("path").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if !std::path::Path::new(host_exe).is_file() {
+        return false;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let reg_key = format!(r"{}\{}", nm_host_reg_path(browser), NM_HOST_NAME);
+        let ok = std::process::Command::new("reg")
+            .args(["query", &reg_key, "/ve"])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return false;
+        }
+    }
+
+    true
 }
 
 #[cfg(test)]

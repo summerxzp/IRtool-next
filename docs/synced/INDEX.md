@@ -32,6 +32,7 @@ IRtool-next/
 |---|---|---|
 | [egui-ui-rework-plan.md](egui-ui-rework-plan.md) | 前端统一 egui 重构总方案（双轨策略/8 阶段/范式） | 阶段推进时更新勾选与范式回填 |
 | [ui-design-spec.md](ui-design-spec.md) | UI 设计规范（令牌三层/语义角色/字体/组件/硬约束） | demo 定稿、role 新增时 |
+| [browser-forensics-review.md](browser-forensics-review.md) | 浏览器取证技术原理、代码审查清单与端到端测试方案 | 浏览器取证修复与演进时 |
 | INDEX.md | 本文件 | 新文档登记、结构变更 |
 
 ### 根级

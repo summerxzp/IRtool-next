@@ -45,7 +45,7 @@ pub enum AppEvent {
     BrowserMaliciousConnection(BrowserMaliciousConnectionPayload),
 
     /// Helper Extension 上报的扩展归因网络请求
-    ExtensionAttribution(ExtensionAttributionPayload),
+    ExtensionAttribution(Box<ExtensionAttributionPayload>),
 
     // Pcap
     PcapEvent(PcapEvent),

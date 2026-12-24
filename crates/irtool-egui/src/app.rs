@@ -236,12 +236,14 @@ impl IrtoolApp {
     fn handle_event(&mut self, event: AppEvent, ctx: &egui::Context) {
         match event {
             AppEvent::NetworkSnapshot(payload) => {
+                self.browser_forensics.handle_network_snapshot(&payload);
                 self.network.handle_snapshot(payload);
             }
             AppEvent::NetworkError(err) => {
                 self.network.handle_error(err);
             }
             AppEvent::NetworkEnrichment(enrichment) => {
+                self.browser_forensics.handle_network_enrichment(&enrichment);
                 self.network.handle_enrichment(enrichment);
             }
             AppEvent::MonitorAlert(alert) => {
@@ -274,7 +276,7 @@ impl IrtoolApp {
                     payload.attribution_status,
                     payload.extension_name,
                 );
-                self.browser_forensics.push_extension_event(payload);
+                self.browser_forensics.push_extension_event(*payload);
             }
             AppEvent::AutorunsProgress(p) => {
                 self.autoruns.handle_scan_progress(p);
@@ -313,9 +315,11 @@ impl IrtoolApp {
                 self.autoruns.handle_scan_failed(task_id, error);
             }
             AppEvent::SysmonEvent(ev) => {
+                self.browser_forensics.handle_sysmon_event(&ev);
                 self.sysmon.handle_sysmon_event(*ev);
             }
             AppEvent::PcapEvent(ev) => {
+                self.browser_forensics.handle_pcap_event(&ev);
                 self.sysmon.handle_pcap_event(ev);
             }
             AppEvent::ToolsDownloadProgress {
@@ -553,11 +557,7 @@ impl IrtoolApp {
                             .corner_radius(egui::CornerRadius::same(metrics::RADIUS_CTRL))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.label(
-                                    egui::RichText::new(msg)
-                                        .font(fonts::caption())
-                                        .color(pal.danger.fg),
-                                );
+                                ui.label(egui::RichText::new(msg).font(fonts::caption()).color(pal.danger.fg));
                             });
                     }
                 }
@@ -575,11 +575,7 @@ impl IrtoolApp {
                             .corner_radius(egui::CornerRadius::same(metrics::RADIUS_CTRL))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.label(
-                                    egui::RichText::new(msg)
-                                        .font(fonts::caption())
-                                        .color(pal.danger.fg),
-                                );
+                                ui.label(egui::RichText::new(msg).font(fonts::caption()).color(pal.danger.fg));
                             });
                     }
                 }
@@ -1006,11 +1002,8 @@ impl IrtoolApp {
                         .show_separator_line(true)
                         .show(ui, |ui| {
                             let top_r = ui.max_rect();
-                            ui.painter().hline(
-                                top_r.x_range(),
-                                top_r.top() + 0.5,
-                                egui::Stroke::new(1.0, pal.border),
-                            );
+                            ui.painter()
+                                .hline(top_r.x_range(), top_r.top() + 0.5, egui::Stroke::new(1.0, pal.border));
                             body(ui);
                         });
                 }
@@ -1099,15 +1092,9 @@ impl IrtoolApp {
             );
         } else if self.current_page == Page::BrowserForensics && self.browser_forensics.detail_visible {
             let dock = self.browser_forensics.detail_dock;
-            show_detail_dock(
-                ui,
-                dock,
-                "bf_detail_panel_right",
-                "bf_detail_panel_bottom",
-                &mut |ui| {
-                    self.browser_forensics.render_detail_panel(ui);
-                },
-            );
+            show_detail_dock(ui, dock, "bf_detail_panel_right", "bf_detail_panel_bottom", &mut |ui| {
+                self.browser_forensics.render_detail_panel(ui);
+            });
         }
 
         // 5. Content area（方案 B Fluent 左上圆角内容页片，嵌在 bg_base 壳体上）
@@ -1443,9 +1430,7 @@ fn create_tray() -> (Option<tray_icon::TrayIcon>, muda::MenuId, muda::MenuId) {
     });
 
     let tooltip = format!("{} - {}", rust_i18n::t!("app.name"), rust_i18n::t!("app.tagline"));
-    let mut builder = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip(tooltip);
+    let mut builder = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(tooltip);
 
     if let Some(icon) = icon {
         builder = builder.with_icon(icon);

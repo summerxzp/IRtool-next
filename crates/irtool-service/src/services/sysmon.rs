@@ -128,6 +128,19 @@ impl<'a> SysmonService<'a> {
                 if let Some(chain) = chain {
                     event.raw_data.insert("process_chain".to_string(), chain);
                 }
+                // T3: 对所有浏览器 NetworkConnect/DNS 事件刷新 IP→进程索引（不依赖是否已命中告警），
+                // 供 pcap SNI/DNS 告警反查浏览器进程。
+                if browser_kind_from_process_name(&event.process_name).is_some() {
+                    if let Some((_, ref ip)) = extract_browser_connection_from_sysmon(&event) {
+                        if !ip.is_empty() {
+                            let now_ms = chrono::Utc::now().timestamp_millis();
+                            browser_ip_index
+                                .lock()
+                                .await
+                                .insert(ip, event.process_id, &event.process_name, now_ms);
+                        }
+                    }
+                }
                 // Rule engine always processes
                 let alerts = monitor_engine.lock().await.process_sysmon_event(&event).await;
                 for alert in &alerts {
@@ -136,22 +149,13 @@ impl<'a> SysmonService<'a> {
                     // 浏览器进程的告警 → 触发 BrowserMaliciousConnection（让浏览器取证模块自动归因）
                     if let Some((domain, ip)) = extract_browser_connection_from_sysmon(&event) {
                         if browser_kind_from_process_name(&event.process_name).is_some() {
-                            // T3: 写入 IP→浏览器进程索引，供 pcap 域名事件反查
-                            if !ip.is_empty() {
-                                let now_ms = chrono::Utc::now().timestamp_millis();
-                                browser_ip_index.lock().await.insert(
-                                    &ip,
-                                    event.process_id,
-                                    &event.process_name,
-                                    now_ms,
-                                );
-                            }
                             let payload = BrowserMaliciousConnectionPayload {
                                 domain,
                                 ip,
                                 process_name: event.process_name.clone(),
                                 pid: event.process_id,
-                                cmdline: Some(event.process_path.clone()),
+                                // Sysmon NetworkConnect/DNS 事件不含命令行参数，传 None 以扫描该浏览器全部 Profile
+                                cmdline: None,
                                 alert_id: alert.id.to_string(),
                             };
                             event_bus.publish(AppEvent::BrowserMaliciousConnection(payload));

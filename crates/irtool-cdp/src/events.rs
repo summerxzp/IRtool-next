@@ -39,8 +39,71 @@ pub struct CdpRequest {
     pub frame_id: String,
     /// loader ID
     pub loader_id: String,
-    /// CDP 时间戳（秒，浮点）
+    /// CDP 单调时钟时间戳（MonotonicTime，秒）
     pub timestamp: f64,
+    /// CDP Unix 纪元挂钟时间戳（wallTime，秒，用于与系统告警时间比对）
+    #[serde(default)]
+    pub wall_time: Option<f64>,
+    /// 若本次请求由 HTTP 30x 重定向触发，记录上一跳 URL（来自 `redirectResponse.url`）
+    #[serde(default)]
+    pub redirect_from_url: Option<String>,
+}
+
+impl CdpRequest {
+    /// 返回用于与系统 Unix 时间戳比较的秒级时间（优先使用 `wallTime`）
+    pub fn event_epoch_secs(&self) -> f64 {
+        self.wall_time.unwrap_or(self.timestamp)
+    }
+
+    /// 提取发起脚本 URL：优先 `initiator.url`，缺失时回退到 `initiator.stack.callFrames[0].url`
+    pub fn effective_initiator_url(&self) -> Option<String> {
+        if let Some(ref u) = self.initiator.url {
+            if !u.is_empty() {
+                return Some(u.clone());
+            }
+        }
+        self.initiator
+            .stack
+            .as_ref()
+            .and_then(|s| s.get("callFrames"))
+            .and_then(|f| f.as_array())
+            .and_then(|frames| {
+                frames.iter().find_map(|frame| {
+                    frame
+                        .get("url")
+                        .and_then(|u| u.as_str())
+                        .filter(|u| !u.is_empty())
+                        .map(String::from)
+                })
+            })
+    }
+
+    /// 格式化 JS 调用栈前 `max_frames` 帧（`fnName @ url:line`），用于快速定位恶意脚本行号
+    pub fn format_call_stack(&self, max_frames: usize) -> Option<String> {
+        let frames = self.initiator.stack.as_ref()?.get("callFrames")?.as_array()?;
+        let formatted: Vec<String> = frames
+            .iter()
+            .filter_map(|f| {
+                let url = f.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+                let func = f
+                    .get("functionName")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("(anonymous)");
+                let line = f.get("lineNumber").and_then(|v| v.as_u64()).map(|n| n + 1);
+                match line {
+                    Some(ln) => Some(format!("{} @ {}:{}", func, url, ln)),
+                    None => Some(format!("{} @ {}", func, url)),
+                }
+            })
+            .take(max_frames)
+            .collect();
+        if formatted.is_empty() {
+            None
+        } else {
+            Some(formatted.join(" <- "))
+        }
+    }
 }
 
 // ── P2.4 parse_request_will_be_sent ─────────────────────────────
@@ -99,6 +162,13 @@ pub fn parse_request_will_be_sent(params: &serde_json::Value) -> Result<CdpReque
         .unwrap_or("")
         .to_string();
     let timestamp = params.get("timestamp").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let wall_time = params.get("wallTime").and_then(|v| v.as_f64());
+    let redirect_from_url = params
+        .get("redirectResponse")
+        .and_then(|r| r.get("url"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
 
     Ok(CdpRequest {
         request_id,
@@ -109,6 +179,8 @@ pub fn parse_request_will_be_sent(params: &serde_json::Value) -> Result<CdpReque
         frame_id,
         loader_id,
         timestamp,
+        wall_time,
+        redirect_from_url,
     })
 }
 

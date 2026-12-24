@@ -46,32 +46,52 @@ pub fn match_domain_to_extensions(domain: &str, extensions: &[ExtensionInfo]) ->
     }
 }
 
-/// 检查单个扩展是否匹配目标域名
+/// 检查单个扩展是否匹配目标域名（包含 MV3 host_permissions、MV2 permissions 中的 host pattern，以及扩展目录源码静态域名检索）
 fn match_extension(domain: &str, ext: &ExtensionInfo) -> Option<MatchedExtension> {
     let mut matched_patterns: Vec<String> = Vec::new();
+    let mut risk_flags = ext.risk_flags.clone();
 
-    // 检查 host_permissions 中的每个模式
+    // 1. 检查 host_permissions（MV3）
     for pattern in &ext.host_permissions {
-        if domain_matches_host_pattern(domain, pattern) {
+        if domain_matches_host_pattern(domain, pattern) && !matched_patterns.contains(pattern) {
             matched_patterns.push(pattern.clone());
         }
     }
 
-    // 也检查 permissions 中的 <all_urls>（MV2 中可能放在 permissions 里）
-    if ext.permissions.iter().any(|p| p == "<all_urls>") && !matched_patterns.iter().any(|p| p == "<all_urls>") {
-        matched_patterns.push("<all_urls>".to_string());
+    // 2. 检查 permissions 中的 host pattern（MV2 中 *://*.evil.com/*、*://*/*、<all_urls> 常位于 permissions）
+    for pattern in &ext.permissions {
+        if (pattern == "<all_urls>" || pattern.contains("://"))
+            && domain_matches_host_pattern(domain, pattern)
+            && !matched_patterns.contains(pattern)
+        {
+            matched_patterns.push(pattern.clone());
+        }
     }
 
-    // 敏感权限组合：webRequest + <all_urls>
+    // 3. 静态源码检索：PUA 扩展用 fetch(no-cors)/img/sendBeacon 偷发请求无需声明目标域名 host_permissions，
+    //    直接扫描扩展目录 JS/JSON/HTML 文件中是否出现目标域名。
+    if !domain.trim().is_empty() && ext.path.is_dir() {
+        let source_hits = scan_extension_dir_for_domain(&ext.path, domain);
+        if !source_hits.is_empty() {
+            for rel in source_hits {
+                matched_patterns.push(format!("source:{}", rel));
+            }
+            if !risk_flags.iter().any(|f| f == "source_domain_match") {
+                risk_flags.push("source_domain_match".to_string());
+            }
+        }
+    }
+
+    // 敏感权限组合：webRequest + 广域 host 权限（<all_urls> / *://*/*）
     let has_webrequest = ext.permissions.iter().any(|p| p == "webRequest");
     let has_all_urls = ext
         .host_permissions
         .iter()
         .chain(ext.permissions.iter())
-        .any(|p| p == "<all_urls>");
+        .any(|p| matches!(p.as_str(), "<all_urls>" | "*://*/*"));
     let has_sensitive_permissions = has_webrequest && has_all_urls;
 
-    // 即使 host_permissions 不匹配，拥有 webRequest + <all_urls> 的扩展也应包含
+    // 即使 host_permissions 不匹配，拥有 webRequest + <all_urls> 或源码直接命中目标域名的扩展也应包含
     if matched_patterns.is_empty() && !has_sensitive_permissions {
         return None;
     }
@@ -80,10 +100,80 @@ fn match_extension(domain: &str, ext: &ExtensionInfo) -> Option<MatchedExtension
         id: ext.id.clone(),
         name: ext.name.clone(),
         version: ext.version.clone(),
-        risk_flags: ext.risk_flags.clone(),
+        risk_flags,
         matched_patterns,
         has_sensitive_permissions,
     })
+}
+
+/// 在扩展目录的脚本/配置文件（.js/.mjs/.cjs/.json/.html）中静态检索目标域名
+///
+/// 限制单文件最大 2MB、最多扫描 100 个文件、最多返回 5 条命中路径，防止大扩展阻塞。
+fn scan_extension_dir_for_domain(root: &std::path::Path, domain: &str) -> Vec<String> {
+    let needle = domain.trim().to_lowercase();
+    if needle.len() < 3 {
+        return vec![];
+    }
+
+    let mut hits = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut scanned = 0usize;
+    const MAX_FILES: usize = 100;
+    const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_HITS: usize = 5;
+
+    while let Some(dir) = stack.pop() {
+        if scanned >= MAX_FILES || hits.len() >= MAX_HITS {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if scanned >= MAX_FILES || hits.len() >= MAX_HITS {
+                break;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                // 跳过 _locales 和常见静态资源目录
+                let dir_name = entry.file_name();
+                let dir_str = dir_name.to_string_lossy();
+                if !matches!(
+                    dir_str.as_ref(),
+                    "_locales" | "_metadata" | "icons" | "images" | "fonts"
+                ) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let ext_ok = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "js" | "mjs" | "cjs" | "json" | "html" | "htm"
+                )
+            });
+            if !ext_ok {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.len() > MAX_FILE_BYTES {
+                continue;
+            }
+            scanned += 1;
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                if content.to_lowercase().contains(&needle) {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    hits.push(rel);
+                }
+            }
+        }
+    }
+
+    hits
 }
 
 /// 检查域名是否匹配某个 host_permissions 模式
@@ -132,12 +222,15 @@ fn match_host_pattern(domain: &str, host_pattern: &str) -> bool {
         return true;
     }
 
-    if let Some(suffix) = host_pattern.strip_prefix("*.") {
+    let domain_lower = domain.to_lowercase();
+    let pattern_lower = host_pattern.to_lowercase();
+
+    if let Some(suffix) = pattern_lower.strip_prefix("*.") {
         // *.example.com 匹配 example.com 及其子域名
-        domain == suffix || domain.ends_with(&format!(".{}", suffix))
+        domain_lower == suffix || domain_lower.ends_with(&format!(".{}", suffix))
     } else {
         // 精确匹配
-        domain == host_pattern
+        domain_lower == pattern_lower
     }
 }
 
@@ -201,10 +294,11 @@ pub fn match_pattern_to_regex(pattern: &str) -> Option<Regex> {
 /// 风险标志的排序优先级
 fn risk_flag_priority(flag: &str) -> u32 {
     match flag {
-        "high_privilege_combo" => 0,
-        "broad_host_access" => 1,
-        "content_script_inject" => 2,
-        _ => 3,
+        "source_domain_match" => 0,
+        "high_privilege_combo" => 1,
+        "broad_host_access" => 2,
+        "content_script_inject" => 3,
+        _ => 4,
     }
 }
 

@@ -25,10 +25,24 @@ const BATCH_WINDOW_MS = 500;     // 时间窗口：500ms 后发送
 // 心跳间隔
 const HEARTBEAT_INTERVAL_MS = 30_000;
 
-// ── 扩展信息缓存 ──────────────────────────────────────────────
+// ── 扩展信息与标签页缓存 ──────────────────────────────────────
 
 /** @type {Map<string, chrome.management.ExtensionInfo>} */
 const extensionCache = new Map();
+
+/** @type {Map<number, { url: string, title: string }>} tabId -> 当前标签页 URL/标题 */
+const tabCache = new Map();
+
+/** @type {Map<string, string>} requestId -> 上一跳重定向 URL */
+const redirectMap = new Map();
+const MAX_REDIRECT_ENTRIES = 500;
+
+/** @type {Map<string, object>} requestId -> 仍在 ringBuffer 中待发送的事件引用，用于回填 onResponseStarted.ip/statusCode */
+const pendingEventsByReqId = new Map();
+
+/** @type {Map<string, { url: string, method: string }>} requestId -> 已发送请求的轻量索引，用于慢响应(>500ms)增量回填 IP 与状态码 */
+const flushedReqIndex = new Map();
+const MAX_FLUSHED_INDEX = 1000;
 
 // ── Ring Buffer ───────────────────────────────────────────────
 
@@ -110,20 +124,23 @@ function hostnameFromUrl(url) {
   }
 }
 
-/** 判断 hostname 是否匹配过滤规则 */
+/** 判断 hostname 是否匹配过滤规则（大小写不敏感） */
 function matchesFilter(hostname) {
   if (filterDomains === null) return true;
   if (filterDomains.size === 0) return true;
+  const hostLower = (hostname || "").toLowerCase();
+  if (!hostLower) return false;
   for (const domain of filterDomains) {
-    if (domain.startsWith("*.")) {
+    const d = domain.toLowerCase();
+    if (d.startsWith("*.")) {
       // 通配符：*.bad.net 匹配 sub.bad.net（不匹配 bad.net 本身）
-      const suffix = domain.slice(2);
-      if (hostname.endsWith("." + suffix)) {
+      const suffix = d.slice(2);
+      if (hostLower.endsWith("." + suffix)) {
         return true;
       }
     } else {
       // 精确匹配或父域名匹配（保持原语义）
-      if (hostname === domain || hostname.endsWith("." + domain)) {
+      if (hostLower === d || hostLower.endsWith("." + d)) {
         return true;
       }
     }
@@ -162,11 +179,19 @@ function connectNative() {
       scheduleSelfCleanup();
     });
 
-    // 连接成功，重置失败计数
+    // 连接成功，重置失败计数并立即上报一次心跳，使 IRtool 毫秒级感知在线状态
     sendFailCount = 0;
     console.log("[IRTool] Native messaging connected");
     // IRtool 在线，取消自我清理定时器（防误删）
     cancelSelfCleanup();
+    try {
+      nativePort.postMessage({
+        type: "heartbeat",
+        timestamp: Date.now(),
+      });
+    } catch (e) {
+      console.warn("[IRTool] Immediate heartbeat failed:", e);
+    }
   } catch (e) {
     console.warn("[IRTool] Failed to connect native messaging:", e);
     nativePort = null;
@@ -194,7 +219,11 @@ function scheduleReconnect() {
     reconnectTimer = null;
   }
 
-  const delayMs = Math.min(1000 * Math.pow(2, sendFailCount), 60_000);
+  // 首次断开后 500ms 快速试连（配合 IRtool 重启或「重新连接」按钮秒级恢复），后续指数退避
+  const delayMs =
+    sendFailCount <= 1
+      ? 500
+      : Math.min(1000 * Math.pow(2, sendFailCount - 1), 60_000);
 
   if (delayMs <= 30_000) {
     // 30s 内用 setTimeout（service worker 通常不会在 30s 内挂起）
@@ -421,11 +450,25 @@ function applyConfig(msg) {
   }
 
   if (msg.filterDomains && Array.isArray(msg.filterDomains)) {
-    filterDomains = new Set(msg.filterDomains);
-    console.log("[IRTool] Filter applied:", msg.filterDomains.length, "domains");
+    filterDomains = new Set(
+      msg.filterDomains
+        .filter((d) => typeof d === "string" && d.trim().length > 0)
+        .map((d) => d.trim().toLowerCase())
+    );
+    console.log("[IRTool] Filter applied:", filterDomains.size, "domains");
   } else if (msg.filterDomains === null || msg.filterDomains === false) {
     filterDomains = null;
     console.log("[IRTool] Filter cleared");
+  }
+
+  // 每次收到下行配置（含初始握手与重连探测）均回执一次心跳，确保主程序立即确认双向连通
+  if (nativePort) {
+    try {
+      nativePort.postMessage({
+        type: "heartbeat",
+        timestamp: Date.now(),
+      });
+    } catch (e) {}
   }
 
   // 处理自我清理超时配置（IRtool 下发，0=禁用，>0=启用）
@@ -508,6 +551,7 @@ function flush() {
 
   const batch = ringBuffer;
   ringBuffer = [];
+  pendingEventsByReqId.clear();
 
   const message = {
     type: "network_batch",
@@ -546,27 +590,147 @@ function flush() {
 }
 
 // ============================================================
+// 标签页缓存（用于将 tabId 映射到具体标签页 URL 与标题）
+// ============================================================
+
+async function warmTabCache() {
+  try {
+    if (!chrome.tabs || !chrome.tabs.query) return;
+    const tabs = await chrome.tabs.query({});
+    tabCache.clear();
+    for (const tab of tabs) {
+      if (typeof tab.id === "number" && tab.id >= 0) {
+        tabCache.set(tab.id, {
+          url: tab.url || tab.pendingUrl || "",
+          title: tab.title || "",
+        });
+      }
+    }
+  } catch (e) {
+    console.warn("[IRTool] warmTabCache failed:", e);
+  }
+}
+
+function resolveTabInfoSync(tabId) {
+  if (typeof tabId !== "number" || tabId < 0) return null;
+  const cached = tabCache.get(tabId);
+  if (cached) return cached;
+  // 缓存未命中（SW 刚唤醒）时异步预热，不阻塞本次事件
+  if (chrome.tabs && chrome.tabs.get) {
+    chrome.tabs.get(tabId, (tab) => {
+      if (!chrome.runtime.lastError && tab) {
+        tabCache.set(tabId, {
+          url: tab.url || tab.pendingUrl || "",
+          title: tab.title || "",
+        });
+      }
+    });
+  }
+  return null;
+}
+
+/** 追踪 301/302/307/308 重定向链的上一跳 URL */
+function onBeforeRedirect(details) {
+  const { requestId, url } = details;
+  if (!requestId || !url) return;
+  if (redirectMap.size >= MAX_REDIRECT_ENTRIES) {
+    const oldestKey = redirectMap.keys().next().value;
+    if (oldestKey !== undefined) redirectMap.delete(oldestKey);
+  }
+  redirectMap.set(requestId, url);
+}
+
+/** 回填服务端真实 IP 与 HTTP 状态码（DoH 下关联系统层活跃网络连接的关键字段） */
+function onResponseStarted(details) {
+  const { requestId, ip, statusCode, url } = details;
+  if (!requestId) return;
+  const code = typeof statusCode === "number" ? statusCode : null;
+  if (!ip && code === null) return;
+
+  const pending = pendingEventsByReqId.get(requestId);
+  if (pending) {
+    if (ip) pending.serverIp = ip;
+    if (code !== null) pending.statusCode = code;
+    return;
+  }
+
+  // 首包已随上一批 flush 发出（如慢请求 >500ms），补发一条轻量增量更新回填 IP 与状态码
+  const seen = flushedReqIndex.get(requestId);
+  if (seen) {
+    enqueue({
+      timestamp: Date.now(),
+      requestId,
+      url: url || seen.url,
+      method: seen.method,
+      serverIp: ip || null,
+      statusCode: code,
+      errorText: null,
+      isUpdate: true,
+      attribution: {
+        status: "page-originated",
+        extensionId: null,
+        extensionName: null,
+      },
+    });
+  }
+}
+
+/** 请求正常完成时清理索引 */
+function onRequestCompleted(details) {
+  if (details && details.requestId) {
+    redirectMap.delete(details.requestId);
+    flushedReqIndex.delete(details.requestId);
+  }
+}
+
+/** 请求失败（如 DNSLog 无 HTTP 服务导致的 ERR_NAME_NOT_RESOLVED / 连接拒绝）时回填错误原因 */
+function onRequestError(details) {
+  if (!details || !details.requestId) return;
+  const { requestId, error, url } = details;
+  redirectMap.delete(requestId);
+
+  if (error) {
+    const pending = pendingEventsByReqId.get(requestId);
+    if (pending) {
+      pending.errorText = error;
+    } else {
+      const seen = flushedReqIndex.get(requestId);
+      if (seen) {
+        enqueue({
+          timestamp: Date.now(),
+          requestId,
+          url: url || seen.url,
+          method: seen.method,
+          serverIp: null,
+          statusCode: null,
+          errorText: error,
+          isUpdate: true,
+          attribution: {
+            status: "page-originated",
+            extensionId: null,
+            extensionName: null,
+          },
+        });
+      }
+    }
+  }
+  flushedReqIndex.delete(requestId);
+}
+
+// ============================================================
 // 网络请求归因（chrome.webRequest）
 // ============================================================
 
 /**
  * chrome.webRequest.onBeforeRequest 回调。
  *
- * 提取 initiator 字段判断归因类型，加入 Ring Buffer。
- *
- * 归因规则：
- * - initiator 为 chrome-extension://<id>/ → high-confidence（扩展发起）
- * - initiator 为 http/https → page-originated（页面发起）
- * - 无 initiator → browser-owned（浏览器自身）
- *
- * 注意：webRequest 只能抓页面上下文的请求，扩展 service worker 自身发起的
- * 请求不可见。如需抓扩展 SW 流量，使用 IRtool 的 CDP 远程调试模式。
+ * 提取 tabId/frameId/documentUrl/initiator/redirectFrom 实现标签页与扩展归因。
  */
 function onBeforeRequest(details) {
-  const { requestId, url, method, initiator, type } = details;
+  const { requestId, url, method, initiator, type, tabId, frameId, documentUrl } = details;
 
-  // 过滤：仅关注 http/https 请求
-  if (!url.startsWith("http")) return;
+  // 过滤：关注 http/https/ws/wss 请求（覆盖常规 Web 与 WebSocket）
+  if (!/^(https?|wss?):\/\//i.test(url)) return;
 
   // 过滤：域名过滤
   const hostname = hostnameFromUrl(url);
@@ -580,10 +744,8 @@ function onBeforeRequest(details) {
   let attribution;
 
   if (initiator && initiator.startsWith("chrome-extension://")) {
-    // 从 initiator 中提取 extension ID
-    // 格式：chrome-extension://<extension-id>/
-    const match = initiator.match(/^chrome-extension:\/\/([a-z]{32})/);
-    const extensionId = match ? match[1] : null;
+    const match = initiator.match(/^chrome-extension:\/\/([a-p]{32})/i);
+    const extensionId = match ? match[1].toLowerCase() : null;
 
     if (extensionId) {
       const extInfo = extensionCache.get(extensionId);
@@ -599,15 +761,20 @@ function onBeforeRequest(details) {
         extensionName: "Unknown",
       };
     }
-  } else if (initiator && initiator.startsWith("http")) {
-    // 页面 origin 发起的请求
+  } else if (initiator && /^https?:\/\//i.test(initiator)) {
+    attribution = {
+      status: "page-originated",
+      extensionId: null,
+      extensionName: null,
+    };
+  } else if (typeof tabId === "number" && tabId >= 0) {
+    // 顶层导航（main_frame）或无 initiator 但明确归属某标签页
     attribution = {
       status: "page-originated",
       extensionId: null,
       extensionName: null,
     };
   } else {
-    // 无 initiator 或其他情况
     attribution = {
       status: "browser-owned",
       extensionId: null,
@@ -615,26 +782,38 @@ function onBeforeRequest(details) {
     };
   }
 
-  // 调试日志
-  console.log(
-    "[IRTool] onBeforeRequest:",
-    method,
-    url,
-    "| type:", type,
-    "| hostname:", hostname,
-    "| initiator:", initiator || "(none)",
-    "| nativePort:", nativePort ? "connected" : "disconnected"
-  );
+  const tabInfo = resolveTabInfoSync(tabId);
+  const effectiveTabUrl =
+    type === "main_frame" ? url : tabInfo?.url || documentUrl || null;
+  const redirectFrom = redirectMap.get(requestId) || null;
 
-  enqueue({
+  const event = {
     timestamp: Date.now(),
     requestId,
     url,
     method,
-    resourceType: type,  // webRequest 资源类型：main_frame/sub_frame/xmlhttprequest/script/image/...
+    resourceType: type,
     initiator: initiator || null,
+    tabId: typeof tabId === "number" ? tabId : null,
+    tabUrl: effectiveTabUrl,
+    tabTitle: tabInfo?.title || null,
+    frameId: typeof frameId === "number" ? frameId : null,
+    documentUrl: documentUrl || null,
+    redirectFrom,
+    serverIp: null,
+    statusCode: null,
+    errorText: null,
+    isUpdate: false,
     attribution,
-  });
+  };
+
+  pendingEventsByReqId.set(requestId, event);
+  if (flushedReqIndex.size >= MAX_FLUSHED_INDEX) {
+    const oldest = flushedReqIndex.keys().next().value;
+    if (oldest !== undefined) flushedReqIndex.delete(oldest);
+  }
+  flushedReqIndex.set(requestId, { url, method });
+  enqueue(event);
 }
 
 // ============================================================
@@ -749,12 +928,45 @@ function init() {
     // 1. 连接 Native Messaging Host
     connectNative();
 
-    // 2. 监听网络请求（页面上下文发起的所有 http/https 请求）
+    // 2. 监听网络请求 + 重定向链 + 响应 IP
     chrome.webRequest.onBeforeRequest.addListener(
       onBeforeRequest,
       { urls: ["<all_urls>"] },
       []
     );
+    chrome.webRequest.onBeforeRedirect.addListener(
+      onBeforeRedirect,
+      { urls: ["<all_urls>"] }
+    );
+    chrome.webRequest.onResponseStarted.addListener(
+      onResponseStarted,
+      { urls: ["<all_urls>"] }
+    );
+    chrome.webRequest.onCompleted.addListener(
+      onRequestCompleted,
+      { urls: ["<all_urls>"] }
+    );
+    chrome.webRequest.onErrorOccurred.addListener(
+      onRequestError,
+      { urls: ["<all_urls>"] }
+    );
+
+    // 2b. 维护标签页缓存（tabId → URL / Title）
+    if (chrome.tabs) {
+      warmTabCache();
+      chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+        if (typeof tabId === "number" && tabId >= 0) {
+          const prev = tabCache.get(tabId) || { url: "", title: "" };
+          tabCache.set(tabId, {
+            url: changeInfo.url || tab?.url || prev.url,
+            title: changeInfo.title || tab?.title || prev.title,
+          });
+        }
+      });
+      chrome.tabs.onRemoved.addListener((tabId) => {
+        tabCache.delete(tabId);
+      });
+    }
 
     // 3. 监听扩展安装/卸载（更新缓存 + 上报清单）
     chrome.management.onInstalled.addListener(onExtensionInstalled);

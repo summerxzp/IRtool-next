@@ -8,40 +8,61 @@
 //! - 5 张表格全部升级 `TableShell`（列宽/排序/密度持久化、零分配预格式化行闭包、右键复制菜单）；
 //! - 详情面板支持 `DetailDock::Right / Bottom` 切换，零硬编码色值、零裸字号、零裸 Unicode 符号。
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use irtool_browser_forensics::{
-    AttributionLevel, BrowserKind, BrowserProfile, DangerType, DomainAttribution, DownloadAttribution, DownloadInfo,
-    EvidenceObject, ExtensionInfo, ExtensionInventory, HistoryAttribution, HistoryEntry as RawHistoryEntry,
-    HistoryList, RecoveredTab, SessionRecoveryResult, TimeTier,
+    browser_kind_from_process_name, domain_matches_url, AttributionLevel, BrowserKind, BrowserProfile, DangerType,
+    DomainAttribution, DownloadAttribution, DownloadInfo, EvidenceObject, ExtensionInfo, ExtensionInventory,
+    HistoryAttribution, HistoryEntry as RawHistoryEntry, HistoryList, NetLogAnalysisResult, RecoveredTab,
+    SessionRecoveryResult, TimeTier,
 };
 use irtool_service::context::AppContext;
 use irtool_service::dto::browser_forensics::{BrowserMaliciousConnectionPayload, ExtensionAttributionPayload};
+use irtool_service::dto::network::{NetworkEnrichmentPayload, NetworkSnapshotPayload};
 use irtool_service::services::browser_forensics::{
-    get_native_config_filter_domains, get_self_cleanup_timeout, send_config, send_self_uninstall_signal,
-    set_self_cleanup_timeout, BrowserForensicsService, CdpCaptureStatus,
+    get_native_watch_config, get_self_cleanup_timeout, send_self_uninstall_signal, send_watch_config,
+    set_self_cleanup_timeout, BrowserForensicsService, CdpCaptureStatus, ExtensionReconnectOutcome,
 };
 use irtool_service::services::extension_connection::ExtensionConnectionStatus;
+use irtool_service::types::{ConnState, NetConn, PcapEvent, PcapEventKind, Proto, SysmonEvent, SysmonEventType};
 use rust_i18n::t;
 
 use crate::design::icon::Icon;
 use crate::design::table::{self, TableColumn, TableDensity, TableShell};
-use crate::design::tokens::{Palette, RoleColors};
+use crate::design::tokens::{metrics, Palette, RoleColors};
 use crate::design::{fonts, theme as dtheme, widgets};
 use crate::pages::network::DetailDock;
 use crate::theme;
-use crate::widgets::banner;
 
 const MAX_EXT_EVENTS: usize = 500;
+const NOTICE_SUCCESS_TTL_SECS: f32 = 4.5;
+const NOTICE_WARN_TTL_SECS: f32 = 7.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoticeKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct TimedNotice {
+    pub text: String,
+    pub kind: NoticeKind,
+    pub created_at: Instant,
+    pub ttl_secs: f32,
+}
 
 // ── 子页签 ─────────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SubTab {
     ContextAttribution,
+    LiveConnections,
     Extensions,
     History,
     Downloads,
@@ -52,12 +73,33 @@ impl SubTab {
     fn all() -> &'static [SubTab] {
         &[
             SubTab::ContextAttribution,
+            SubTab::LiveConnections,
             SubTab::Extensions,
             SubTab::History,
             SubTab::Downloads,
             SubTab::Tabs,
         ]
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReqSourceFilter {
+    All,
+    Extension,
+    Subframe,
+    Redirect,
+    Page,
+    Error,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReqTypeFilter {
+    All,
+    DocFrame,
+    XhrFetch,
+    Script,
+    Media,
+    Other,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -98,21 +140,114 @@ pub enum BrowserForensicsMsg {
     Tabs(SessionRecoveryResult),
     ContextEvidence(Box<EvidenceObject>),
     DomainAttribution(Vec<DomainAttribution>),
+    NetLogImported(NetLogAnalysisResult),
     CdpState(CdpUiState),
+    ReconnectDone {
+        browser: BrowserKind,
+        outcome: ExtensionReconnectOutcome,
+    },
+    NmhStatus {
+        browser: BrowserKind,
+        registered: bool,
+    },
     Feedback(String),
     Error(String),
+}
+
+// ── 实时远端 IP ↔ 浏览器请求/SNI/DNS 关联缓存 ─────────────
+
+#[derive(Clone, Debug)]
+struct IpRequestHit {
+    request_id: String,
+    method: String,
+    url: String,
+    owner_label: String,
+    status_code: Option<u16>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct IpCorrelation {
+    domain: Option<String>,
+    domain_source: &'static str,
+    latest_owner: Option<String>,
+    is_extension: bool,
+    recent_hits: VecDeque<IpRequestHit>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct LiveConnKey {
+    pub proto: Proto,
+    pub local_addr: String,
+    pub local_port: u16,
+    pub remote_addr: String,
+    pub remote_port: u16,
+    pub pid: u32,
+}
+
+impl LiveConnKey {
+    fn of(c: &NetConn) -> Self {
+        Self {
+            proto: c.proto,
+            local_addr: c.local.addr.clone(),
+            local_port: c.local.port,
+            remote_addr: c.remote.addr.clone(),
+            remote_port: c.remote.port,
+            pid: c.pid,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReqBadgeKind {
+    Extension,
+    Subframe,
+    Redirect,
+    Page,
+    Browser,
+    Error,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConnOwnerKind {
+    Extension,
+    TabOrPage,
+    DohTunnel,
+    Unmatched,
+    None,
 }
 
 // ── 零分配预格式化表格行 ───────────────────────────────────
 
 struct ExtEventRow {
+    seq: u64,
     d_time: String,
     method: String,
+    rtype_short: String,
+    result_text: String,
+    has_error: bool,
+    is_watch_hit: bool,
+    badge_kind: ReqBadgeKind,
     level: AttributionLevel,
     status_text: String,
     ext_label: String,
     url: String,
     initiator: String,
+    copy_source: Option<String>,
+}
+
+struct LiveConnRow {
+    key: LiveConnKey,
+    d_proc: String,
+    d_proto: String,
+    d_remote: String,
+    remote_ip: String,
+    state: ConnState,
+    is_current: bool,
+    d_state: String,
+    d_domain: String,
+    owner_kind: ConnOwnerKind,
+    d_owner: String,
+    hover_tip: String,
 }
 
 struct ExtRow {
@@ -130,6 +265,7 @@ struct ExtRow {
 }
 
 struct HistoryRow {
+    raw_visit_time: String,
     visit_time: String,
     url: String,
     title: String,
@@ -157,49 +293,248 @@ struct TabRow {
 
 fn ext_events_cols() -> Vec<TableColumn> {
     vec![
-        TableColumn { id: "time", title_key: "browser-forensics.context.event-timestamp", width: 144.0, min_width: 110.0, max_width: 220.0 },
-        TableColumn { id: "method", title_key: "browser-forensics.context.event-method", width: 68.0, min_width: 54.0, max_width: 110.0 },
-        TableColumn { id: "status", title_key: "browser-forensics.context.event-status", width: 136.0, min_width: 96.0, max_width: 190.0 },
-        TableColumn { id: "ext", title_key: "browser-forensics.context.event-extension", width: 180.0, min_width: 110.0, max_width: 340.0 },
-        TableColumn { id: "url", title_key: "browser-forensics.col.url", width: 360.0, min_width: 160.0, max_width: 780.0 },
+        TableColumn {
+            id: "time",
+            title_key: "browser-forensics.context.event-timestamp",
+            width: 140.0,
+            min_width: 108.0,
+            max_width: 210.0,
+        },
+        TableColumn {
+            id: "method",
+            title_key: "browser-forensics.context.event-method",
+            width: 60.0,
+            min_width: 48.0,
+            max_width: 96.0,
+        },
+        TableColumn {
+            id: "rtype",
+            title_key: "browser-forensics.live.col-type",
+            width: 78.0,
+            min_width: 58.0,
+            max_width: 130.0,
+        },
+        TableColumn {
+            id: "result",
+            title_key: "browser-forensics.live.col-result",
+            width: 154.0,
+            min_width: 100.0,
+            max_width: 240.0,
+        },
+        TableColumn {
+            id: "status",
+            title_key: "browser-forensics.context.event-status",
+            width: 96.0,
+            min_width: 78.0,
+            max_width: 150.0,
+        },
+        TableColumn {
+            id: "ext",
+            title_key: "browser-forensics.live.col-source",
+            width: 196.0,
+            min_width: 110.0,
+            max_width: 340.0,
+        },
+        TableColumn {
+            id: "url",
+            title_key: "browser-forensics.col.url",
+            width: 340.0,
+            min_width: 160.0,
+            max_width: 780.0,
+        },
+    ]
+}
+
+fn live_conns_cols() -> Vec<TableColumn> {
+    vec![
+        TableColumn {
+            id: "proc",
+            title_key: "browser-forensics.live.conn-col-proc",
+            width: 148.0,
+            min_width: 110.0,
+            max_width: 220.0,
+        },
+        TableColumn {
+            id: "proto",
+            title_key: "browser-forensics.live.conn-col-proto",
+            width: 86.0,
+            min_width: 60.0,
+            max_width: 130.0,
+        },
+        TableColumn {
+            id: "remote",
+            title_key: "browser-forensics.live.conn-col-remote",
+            width: 176.0,
+            min_width: 120.0,
+            max_width: 260.0,
+        },
+        TableColumn {
+            id: "state",
+            title_key: "browser-forensics.live.conn-col-state",
+            width: 112.0,
+            min_width: 84.0,
+            max_width: 160.0,
+        },
+        TableColumn {
+            id: "domain",
+            title_key: "browser-forensics.live.conn-col-domain",
+            width: 196.0,
+            min_width: 120.0,
+            max_width: 360.0,
+        },
+        TableColumn {
+            id: "owner",
+            title_key: "browser-forensics.live.conn-col-owner",
+            width: 270.0,
+            min_width: 150.0,
+            max_width: 480.0,
+        },
     ]
 }
 
 fn extensions_cols() -> Vec<TableColumn> {
     vec![
-        TableColumn { id: "status", title_key: "browser-forensics.col.status", width: 76.0, min_width: 60.0, max_width: 110.0 },
-        TableColumn { id: "name", title_key: "browser-forensics.col.name", width: 200.0, min_width: 120.0, max_width: 380.0 },
-        TableColumn { id: "version", title_key: "browser-forensics.col.version", width: 88.0, min_width: 64.0, max_width: 140.0 },
-        TableColumn { id: "risk", title_key: "browser-forensics.col.risk", width: 140.0, min_width: 90.0, max_width: 260.0 },
-        TableColumn { id: "perms", title_key: "browser-forensics.col.permissions", width: 72.0, min_width: 56.0, max_width: 120.0 },
-        TableColumn { id: "source", title_key: "browser-forensics.col.install-source", width: 120.0, min_width: 80.0, max_width: 220.0 },
-        TableColumn { id: "time", title_key: "browser-forensics.col.install-time", width: 144.0, min_width: 110.0, max_width: 220.0 },
+        TableColumn {
+            id: "status",
+            title_key: "browser-forensics.col.status",
+            width: 76.0,
+            min_width: 60.0,
+            max_width: 110.0,
+        },
+        TableColumn {
+            id: "name",
+            title_key: "browser-forensics.col.name",
+            width: 200.0,
+            min_width: 120.0,
+            max_width: 380.0,
+        },
+        TableColumn {
+            id: "version",
+            title_key: "browser-forensics.col.version",
+            width: 88.0,
+            min_width: 64.0,
+            max_width: 140.0,
+        },
+        TableColumn {
+            id: "risk",
+            title_key: "browser-forensics.col.risk",
+            width: 140.0,
+            min_width: 90.0,
+            max_width: 260.0,
+        },
+        TableColumn {
+            id: "perms",
+            title_key: "browser-forensics.col.permissions",
+            width: 72.0,
+            min_width: 56.0,
+            max_width: 120.0,
+        },
+        TableColumn {
+            id: "source",
+            title_key: "browser-forensics.col.install-source",
+            width: 120.0,
+            min_width: 80.0,
+            max_width: 220.0,
+        },
+        TableColumn {
+            id: "time",
+            title_key: "browser-forensics.col.install-time",
+            width: 144.0,
+            min_width: 110.0,
+            max_width: 220.0,
+        },
     ]
 }
 
 fn history_cols() -> Vec<TableColumn> {
     vec![
-        TableColumn { id: "time", title_key: "browser-forensics.col.visit-time", width: 152.0, min_width: 110.0, max_width: 240.0 },
-        TableColumn { id: "title", title_key: "browser-forensics.col.title", width: 260.0, min_width: 140.0, max_width: 520.0 },
-        TableColumn { id: "url", title_key: "browser-forensics.col.url", width: 420.0, min_width: 180.0, max_width: 820.0 },
+        TableColumn {
+            id: "time",
+            title_key: "browser-forensics.col.visit-time",
+            width: 152.0,
+            min_width: 110.0,
+            max_width: 240.0,
+        },
+        TableColumn {
+            id: "title",
+            title_key: "browser-forensics.col.title",
+            width: 260.0,
+            min_width: 140.0,
+            max_width: 520.0,
+        },
+        TableColumn {
+            id: "url",
+            title_key: "browser-forensics.col.url",
+            width: 420.0,
+            min_width: 180.0,
+            max_width: 820.0,
+        },
     ]
 }
 
 fn downloads_cols() -> Vec<TableColumn> {
     vec![
-        TableColumn { id: "time", title_key: "browser-forensics.col.start-time", width: 152.0, min_width: 110.0, max_width: 240.0 },
-        TableColumn { id: "filename", title_key: "browser-forensics.col.filename", width: 280.0, min_width: 140.0, max_width: 540.0 },
-        TableColumn { id: "danger", title_key: "browser-forensics.col.danger-type", width: 124.0, min_width: 90.0, max_width: 220.0 },
-        TableColumn { id: "size", title_key: "browser-forensics.col.size", width: 96.0, min_width: 72.0, max_width: 160.0 },
+        TableColumn {
+            id: "time",
+            title_key: "browser-forensics.col.start-time",
+            width: 152.0,
+            min_width: 110.0,
+            max_width: 240.0,
+        },
+        TableColumn {
+            id: "filename",
+            title_key: "browser-forensics.col.filename",
+            width: 280.0,
+            min_width: 140.0,
+            max_width: 540.0,
+        },
+        TableColumn {
+            id: "danger",
+            title_key: "browser-forensics.col.danger-type",
+            width: 124.0,
+            min_width: 90.0,
+            max_width: 220.0,
+        },
+        TableColumn {
+            id: "size",
+            title_key: "browser-forensics.col.size",
+            width: 96.0,
+            min_width: 72.0,
+            max_width: 160.0,
+        },
     ]
 }
 
 fn tabs_cols() -> Vec<TableColumn> {
     vec![
-        TableColumn { id: "idx", title_key: "browser-forensics.col.tab-index", width: 64.0, min_width: 48.0, max_width: 100.0 },
-        TableColumn { id: "active", title_key: "browser-forensics.col.active", width: 72.0, min_width: 56.0, max_width: 110.0 },
-        TableColumn { id: "title", title_key: "browser-forensics.col.title", width: 260.0, min_width: 140.0, max_width: 520.0 },
-        TableColumn { id: "url", title_key: "browser-forensics.col.url", width: 420.0, min_width: 180.0, max_width: 820.0 },
+        TableColumn {
+            id: "idx",
+            title_key: "browser-forensics.col.tab-index",
+            width: 64.0,
+            min_width: 48.0,
+            max_width: 100.0,
+        },
+        TableColumn {
+            id: "active",
+            title_key: "browser-forensics.col.active",
+            width: 72.0,
+            min_width: 56.0,
+            max_width: 110.0,
+        },
+        TableColumn {
+            id: "title",
+            title_key: "browser-forensics.col.title",
+            width: 260.0,
+            min_width: 140.0,
+            max_width: 520.0,
+        },
+        TableColumn {
+            id: "url",
+            title_key: "browser-forensics.col.url",
+            width: 420.0,
+            min_width: 180.0,
+            max_width: 820.0,
+        },
     ]
 }
 
@@ -222,16 +557,33 @@ pub struct BrowserForensicsPageState {
     pub downloads: Vec<DownloadInfo>,
     pub tabs: Vec<RecoveredTab>,
 
-    // 上下文归因 & 实时扩展归因事件流
+    // 上下文归因 & 实时请求流
     pub watch_input: String,
     pub watch_targets: Vec<String>,
+    pub watch_only_mode: bool,
+    pub stream_paused: bool,
+    paused_events: VecDeque<ExtensionAttributionPayload>,
+    pub req_source_filter: ReqSourceFilter,
+    pub req_type_filter: ReqTypeFilter,
+    pub query_panel_open: bool,
     pub ctx_domain_input: String,
     pub ctx_process_input: String,
     pub ctx_pid_input: String,
     pub context_evidence: Option<EvidenceObject>,
     pub domain_attributions: Vec<DomainAttribution>,
     pub extension_events: VecDeque<ExtensionAttributionPayload>,
+    extension_event_seqs: VecDeque<u64>,
+    next_event_seq: u64,
     pub ext_events_search: String,
+
+    // 实时浏览器网络连接（系统层 TCP/UDP/QUIC ↔ 浏览器请求远端 IP / TLS SNI / DoH 自动关联）
+    browser_conns: Vec<NetConn>,
+    ip_correlations: HashMap<String, IpCorrelation>,
+    pub active_browser_conn_count: usize,
+    pub conn_all_browsers: bool,
+    pub conn_include_history: bool,
+    pub conn_paused: bool,
+    pub conn_search: String,
 
     // 历史时间锚点归因
     pub history_range: HistoryRange,
@@ -240,6 +592,7 @@ pub struct BrowserForensicsPageState {
     // CDP 抓包与 Helper Extension 状态
     pub cdp_state: CdpUiState,
     pub ext_conn_status: ExtensionConnectionStatus,
+    pub ext_reconnecting: bool,
     last_infra_poll: Option<Instant>,
 
     // 安装向导弹窗状态
@@ -248,6 +601,8 @@ pub struct BrowserForensicsPageState {
     install_ext_id_override: String,
     install_show_advanced: bool,
     cleanup_timeout_input: String,
+    install_nmh_registered: Option<(BrowserKind, bool)>,
+    install_nmh_checked_for: Option<BrowserKind>,
 
     // 过滤与下拉展开状态
     pub search: String,
@@ -255,34 +610,44 @@ pub struct BrowserForensicsPageState {
     pub ext_risk_filter: HashSet<String>,
     open_menu: Option<u8>,
 
-    // 5 张零分配表格视图 + TableShell
+    // 6 张零分配表格视图 + TableShell
     ext_event_rows: Vec<ExtEventRow>,
+    live_conn_rows: Vec<LiveConnRow>,
     ext_rows: Vec<ExtRow>,
     history_rows: Vec<HistoryRow>,
     download_rows: Vec<DownloadRow>,
     tab_rows: Vec<TabRow>,
     ext_events_dirty: bool,
+    live_conns_dirty: bool,
     ext_dirty: bool,
     history_dirty: bool,
     download_dirty: bool,
     tab_dirty: bool,
 
     ext_events_shell: TableShell,
+    live_conns_shell: TableShell,
     ext_shell: TableShell,
     history_shell: TableShell,
     download_shell: TableShell,
     tab_shell: TableShell,
 
     // 选中与详情
+    pub selected_event_seq: Option<u64>,
+    pub selected_conn_key: Option<LiveConnKey>,
     pub selected_ext_id: Option<String>,
     pub selected_download_idx: Option<usize>,
     pub detail_visible: bool,
     pub detail_dock: DetailDock,
+    pending_pivot_query: Option<String>,
 
-    // 运行态与横幅
+    // 运行态与自动消失横幅（主界面与弹窗独立承载，避免弹窗遮罩挡住反馈）
     pub loading: bool,
     pub last_error: Option<String>,
     pub last_feedback: Option<String>,
+    active_notice: Option<TimedNotice>,
+    modal_notice: Option<TimedNotice>,
+    synced_feedback_snapshot: Option<String>,
+    synced_error_snapshot: Option<String>,
 
     // 内部异步通道
     msg_rx: std::sync::mpsc::Receiver<BrowserForensicsMsg>,
@@ -292,7 +657,7 @@ pub struct BrowserForensicsPageState {
 impl Default for BrowserForensicsPageState {
     fn default() -> Self {
         let (msg_tx, msg_rx) = std::sync::mpsc::channel();
-        let watch_targets = get_native_config_filter_domains();
+        let (watch_targets, watch_only_mode) = get_native_watch_config();
         let cleanup_min = get_self_cleanup_timeout().unwrap_or(60);
         Self {
             selected_browser: BrowserKind::Chrome,
@@ -307,13 +672,28 @@ impl Default for BrowserForensicsPageState {
             tabs: Vec::new(),
             watch_input: String::new(),
             watch_targets,
+            watch_only_mode,
+            stream_paused: false,
+            paused_events: VecDeque::new(),
+            req_source_filter: ReqSourceFilter::All,
+            req_type_filter: ReqTypeFilter::All,
+            query_panel_open: false,
             ctx_domain_input: String::new(),
             ctx_process_input: "chrome.exe".to_string(),
             ctx_pid_input: String::new(),
             context_evidence: None,
             domain_attributions: Vec::new(),
             extension_events: VecDeque::new(),
+            extension_event_seqs: VecDeque::new(),
+            next_event_seq: 1,
             ext_events_search: String::new(),
+            browser_conns: Vec::new(),
+            ip_correlations: HashMap::new(),
+            active_browser_conn_count: 0,
+            conn_all_browsers: true,
+            conn_include_history: false,
+            conn_paused: false,
+            conn_search: String::new(),
             history_range: HistoryRange::All,
             anchor_time_input: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             cdp_state: CdpUiState::Idle,
@@ -322,38 +702,51 @@ impl Default for BrowserForensicsPageState {
                 last_heartbeat_ms: 0,
                 last_event_ms: 0,
             },
+            ext_reconnecting: false,
             last_infra_poll: None,
             install_dialog_open: false,
             install_browser: BrowserKind::Chrome,
             install_ext_id_override: String::new(),
             install_show_advanced: false,
             cleanup_timeout_input: cleanup_min.to_string(),
+            install_nmh_registered: None,
+            install_nmh_checked_for: None,
             search: String::new(),
             ext_status_filter: ExtStatusFilter::All,
             ext_risk_filter: HashSet::new(),
             open_menu: None,
             ext_event_rows: Vec::new(),
+            live_conn_rows: Vec::new(),
             ext_rows: Vec::new(),
             history_rows: Vec::new(),
             download_rows: Vec::new(),
             tab_rows: Vec::new(),
             ext_events_dirty: true,
+            live_conns_dirty: true,
             ext_dirty: true,
             history_dirty: true,
             download_dirty: true,
             tab_dirty: true,
-            ext_events_shell: TableShell::new("bf-ext-events", ext_events_cols()),
+            ext_events_shell: TableShell::new("bf-live-requests", ext_events_cols()),
+            live_conns_shell: TableShell::new("bf-live-conns", live_conns_cols()),
             ext_shell: TableShell::new("bf-extensions", extensions_cols()),
             history_shell: TableShell::new("bf-history", history_cols()),
             download_shell: TableShell::new("bf-downloads", downloads_cols()),
             tab_shell: TableShell::new("bf-tabs", tabs_cols()),
+            selected_event_seq: None,
+            selected_conn_key: None,
             selected_ext_id: None,
             selected_download_idx: None,
             detail_visible: false,
             detail_dock: DetailDock::Right,
+            pending_pivot_query: None,
             loading: false,
             last_error: None,
             last_feedback: None,
+            active_notice: None,
+            modal_notice: None,
+            synced_feedback_snapshot: None,
+            synced_error_snapshot: None,
             msg_rx,
             msg_tx,
         }
@@ -365,6 +758,7 @@ impl BrowserForensicsPageState {
 
     pub fn load_table_state(&mut self, config_dir: &Path) {
         self.ext_events_shell.load_table_state(config_dir);
+        self.live_conns_shell.load_table_state(config_dir);
         self.ext_shell.load_table_state(config_dir);
         self.history_shell.load_table_state(config_dir);
         self.download_shell.load_table_state(config_dir);
@@ -373,19 +767,350 @@ impl BrowserForensicsPageState {
 
     pub fn save_table_state(&self, config_dir: &Path) {
         self.ext_events_shell.save_table_state(config_dir);
+        self.live_conns_shell.save_table_state(config_dir);
         self.ext_shell.save_table_state(config_dir);
         self.history_shell.save_table_state(config_dir);
         self.download_shell.save_table_state(config_dir);
         self.tab_shell.save_table_state(config_dir);
     }
 
+    fn record_ip_from_event(&mut self, evt: &ExtensionAttributionPayload) {
+        let Some(raw_ip) = evt.server_ip.as_deref() else {
+            return;
+        };
+        let ip = raw_ip.trim().trim_matches(['[', ']']);
+        if ip.is_empty() {
+            return;
+        }
+        let host = extract_host_from_url(&evt.url).unwrap_or_default();
+        let (owner_label, is_ext) = format_event_owner_summary(evt);
+        let entry = self.ip_correlations.entry(ip.to_string()).or_default();
+        if !host.is_empty() {
+            entry.domain = Some(host.clone());
+            entry.domain_source = "HTTP";
+        }
+        if owner_label != "-" {
+            entry.latest_owner = Some(owner_label.clone());
+            entry.is_extension = is_ext;
+        }
+        if !evt.url.is_empty() {
+            if let Some(existing) = entry
+                .recent_hits
+                .iter_mut()
+                .find(|h| !evt.request_id.is_empty() && h.request_id == evt.request_id)
+            {
+                if evt.status_code.is_some() {
+                    existing.status_code = evt.status_code;
+                }
+            } else {
+                entry.recent_hits.push_front(IpRequestHit {
+                    request_id: evt.request_id.clone(),
+                    method: if evt.method.is_empty() {
+                        "GET".to_string()
+                    } else {
+                        evt.method.clone()
+                    },
+                    url: evt.url.clone(),
+                    owner_label,
+                    status_code: evt.status_code,
+                });
+                while entry.recent_hits.len() > 8 {
+                    entry.recent_hits.pop_back();
+                }
+            }
+        }
+        self.live_conns_dirty = true;
+    }
+
     /// 供 `app.rs` 在收到 `AppEvent::ExtensionAttribution`（Helper Extension 或 CDP 抓包）时调用。
     pub fn push_extension_event(&mut self, evt: ExtensionAttributionPayload) {
+        if evt.is_update {
+            // 增量回填已有请求的 server_ip / status_code / error_text，避免产生重复行
+            let mut updated_full: Option<ExtensionAttributionPayload> = None;
+            for item in self.extension_events.iter_mut().chain(self.paused_events.iter_mut()) {
+                if item.request_id == evt.request_id {
+                    if evt.server_ip.is_some() {
+                        item.server_ip = evt.server_ip.clone();
+                    }
+                    if evt.status_code.is_some() {
+                        item.status_code = evt.status_code;
+                    }
+                    if evt.error_text.is_some() {
+                        item.error_text = evt.error_text.clone();
+                    }
+                    updated_full = Some(item.clone());
+                    break;
+                }
+            }
+            if let Some(ref full) = updated_full {
+                self.record_ip_from_event(full);
+            } else {
+                self.record_ip_from_event(&evt);
+            }
+            self.ext_events_dirty = true;
+            return;
+        }
+
+        self.record_ip_from_event(&evt);
+
+        if self.stream_paused {
+            self.paused_events.push_front(evt);
+            while self.paused_events.len() > MAX_EXT_EVENTS {
+                self.paused_events.pop_back();
+            }
+            return;
+        }
+
+        self.insert_live_event(evt);
+    }
+
+    fn insert_live_event(&mut self, evt: ExtensionAttributionPayload) {
+        let seq = self.next_event_seq;
+        self.next_event_seq = self.next_event_seq.wrapping_add(1);
         self.extension_events.push_front(evt);
+        self.extension_event_seqs.push_front(seq);
         while self.extension_events.len() > MAX_EXT_EVENTS {
             self.extension_events.pop_back();
+            if let Some(evicted_seq) = self.extension_event_seqs.pop_back() {
+                if self.selected_event_seq == Some(evicted_seq) {
+                    self.selected_event_seq = None;
+                }
+            }
         }
         self.ext_events_dirty = true;
+    }
+
+    pub fn set_stream_paused(&mut self, paused: bool) {
+        self.stream_paused = paused;
+        if !paused && !self.paused_events.is_empty() {
+            let buffered: Vec<_> = self.paused_events.drain(..).rev().collect();
+            for e in buffered {
+                self.insert_live_event(e);
+            }
+        }
+    }
+
+    /// 清空当前捕获的请求归因事件流。
+    pub fn clear_extension_events(&mut self) {
+        self.extension_events.clear();
+        self.extension_event_seqs.clear();
+        self.paused_events.clear();
+        self.selected_event_seq = None;
+        if self.active_tab == SubTab::ContextAttribution {
+            self.detail_visible = false;
+        }
+        self.ext_events_dirty = true;
+    }
+
+    /// 供 `app.rs` 在收到 `AppEvent::NetworkSnapshot` 时实时更新浏览器 TCP/UDP/QUIC 网络连接。
+    pub fn handle_network_snapshot(&mut self, payload: &NetworkSnapshotPayload) {
+        let filtered: Vec<NetConn> = payload
+            .items
+            .iter()
+            .filter(|c| {
+                let Some(ref pname) = c.process_name else {
+                    return false;
+                };
+                if browser_kind_from_process_name(pname).is_none() {
+                    return false;
+                }
+                if c.state == ConnState::Listen || c.remote.port == 0 {
+                    return false;
+                }
+                let raddr = c.remote.addr.as_str();
+                !matches!(raddr, "" | "0.0.0.0" | "::" | "*")
+            })
+            .cloned()
+            .collect();
+
+        self.active_browser_conn_count = filtered
+            .iter()
+            .filter(|c| {
+                c.is_current
+                    && (c.proto == Proto::Udp
+                        || matches!(
+                            c.state,
+                            ConnState::Established | ConnState::SynSent | ConnState::SynRcvd
+                        ))
+            })
+            .count();
+
+        if !self.conn_paused {
+            self.browser_conns = filtered;
+            self.live_conns_dirty = true;
+        }
+    }
+
+    /// 供 `app.rs` 在收到进程命令行异步补全时同步更新浏览器连接命令行。
+    pub fn handle_network_enrichment(&mut self, enrichment: &NetworkEnrichmentPayload) {
+        let mut changed = false;
+        for c in &mut self.browser_conns {
+            if c.pid == enrichment.pid {
+                c.cmdline_status = enrichment.cmdline_status;
+                c.process_cmdline = enrichment.process_cmdline.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            self.live_conns_dirty = true;
+        }
+    }
+
+    /// 供 `app.rs` 注入 PCAP TLS SNI / DNS 事件，实时补充连接表中的 DoH 后真实目标域名。
+    pub fn handle_pcap_event(&mut self, ev: &PcapEvent) {
+        if ev.event_kind == PcapEventKind::TlsSni && !ev.dst_ip.is_empty() && !ev.domain.is_empty() {
+            let ip = ev.dst_ip.trim().trim_matches(['[', ']']);
+            let entry = self.ip_correlations.entry(ip.to_string()).or_default();
+            if entry.domain_source != "HTTP" {
+                entry.domain = Some(ev.domain.clone());
+                entry.domain_source = "SNI";
+                self.live_conns_dirty = true;
+            }
+        }
+    }
+
+    /// 供 `app.rs` 注入 Sysmon DNS 事件，补充系统 DNS 解析出的 IP→域名映射。
+    pub fn handle_sysmon_event(&mut self, ev: &SysmonEvent) {
+        if matches!(ev.event_type, SysmonEventType::Dns | SysmonEventType::DnsClient)
+            && !ev.query_name.is_empty()
+            && !ev.query_results.is_empty()
+        {
+            let dom = ev.query_name.trim().trim_end_matches('.').to_string();
+            if dom.is_empty() {
+                return;
+            }
+            for tok in ev.query_results.split([';', ',', ' ', '\t']) {
+                let candidate = tok.trim().trim_matches(['[', ']']);
+                if candidate.parse::<std::net::IpAddr>().is_ok() {
+                    let entry = self.ip_correlations.entry(candidate.to_string()).or_default();
+                    if entry.domain.is_none() {
+                        entry.domain = Some(dom.clone());
+                        entry.domain_source = "DNS";
+                        self.live_conns_dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 推送带自动消失定时器的反馈/诊断通知；若安装向导弹窗打开，则就近显示在弹窗内而非被遮罩挡住。
+    pub fn push_notice(&mut self, kind: NoticeKind, text: impl Into<String>) {
+        let text = text.into();
+        let ttl_secs = match kind {
+            NoticeKind::Info | NoticeKind::Success => NOTICE_SUCCESS_TTL_SECS,
+            NoticeKind::Warning | NoticeKind::Error => NOTICE_WARN_TTL_SECS,
+        };
+        let notice = TimedNotice {
+            text: text.clone(),
+            kind,
+            created_at: Instant::now(),
+            ttl_secs,
+        };
+        match kind {
+            NoticeKind::Info | NoticeKind::Success => {
+                self.last_feedback = Some(text.clone());
+                self.last_error = None;
+                self.synced_feedback_snapshot = Some(text);
+                self.synced_error_snapshot = None;
+            }
+            NoticeKind::Warning | NoticeKind::Error => {
+                self.last_error = Some(text.clone());
+                self.last_feedback = None;
+                self.synced_error_snapshot = Some(text);
+                self.synced_feedback_snapshot = None;
+            }
+        }
+        if self.install_dialog_open {
+            self.modal_notice = Some(notice);
+            self.active_notice = None;
+        } else {
+            self.active_notice = Some(notice);
+        }
+    }
+
+    pub fn dismiss_active_notice(&mut self) {
+        self.active_notice = None;
+        self.last_feedback = None;
+        self.last_error = None;
+        self.synced_feedback_snapshot = None;
+        self.synced_error_snapshot = None;
+    }
+
+    pub fn dismiss_modal_notice(&mut self) {
+        self.modal_notice = None;
+        self.last_feedback = None;
+        self.last_error = None;
+        self.synced_feedback_snapshot = None;
+        self.synced_error_snapshot = None;
+    }
+
+    /// 检查并自动过期到时的通知横幅（测试或帧渲染均可调用）。
+    pub fn expire_notices_at(&mut self, now: Instant) -> Option<Duration> {
+        // 兼容外部直接给 last_feedback / last_error 赋值的情况，自动纳管生命周期
+        if self.last_feedback != self.synced_feedback_snapshot {
+            self.synced_feedback_snapshot = self.last_feedback.clone();
+            if let Some(ref fb) = self.last_feedback {
+                let notice = TimedNotice {
+                    text: fb.clone(),
+                    kind: NoticeKind::Success,
+                    created_at: now,
+                    ttl_secs: NOTICE_SUCCESS_TTL_SECS,
+                };
+                if self.install_dialog_open {
+                    self.modal_notice = Some(notice);
+                } else {
+                    self.active_notice = Some(notice);
+                }
+            }
+        }
+        if self.last_error != self.synced_error_snapshot {
+            self.synced_error_snapshot = self.last_error.clone();
+            if let Some(ref err) = self.last_error {
+                let notice = TimedNotice {
+                    text: err.clone(),
+                    kind: NoticeKind::Error,
+                    created_at: now,
+                    ttl_secs: NOTICE_WARN_TTL_SECS,
+                };
+                if self.install_dialog_open {
+                    self.modal_notice = Some(notice);
+                } else {
+                    self.active_notice = Some(notice);
+                }
+            }
+        }
+
+        let mut next_wakeup: Option<Duration> = None;
+
+        if let Some(ref n) = self.active_notice {
+            let elapsed = now.saturating_duration_since(n.created_at).as_secs_f32();
+            if elapsed >= n.ttl_secs {
+                self.dismiss_active_notice();
+            } else {
+                let rem = Duration::from_secs_f32((n.ttl_secs - elapsed).max(0.05));
+                next_wakeup = Some(next_wakeup.map_or(rem, |cur| cur.min(rem)));
+            }
+        }
+
+        if let Some(ref n) = self.modal_notice {
+            let elapsed = now.saturating_duration_since(n.created_at).as_secs_f32();
+            if elapsed >= n.ttl_secs {
+                self.dismiss_modal_notice();
+            } else {
+                let rem = Duration::from_secs_f32((n.ttl_secs - elapsed).max(0.05));
+                next_wakeup = Some(next_wakeup.map_or(rem, |cur| cur.min(rem)));
+            }
+        }
+
+        next_wakeup
+    }
+
+    pub fn active_notice(&self) -> Option<&TimedNotice> {
+        self.active_notice.as_ref()
+    }
+
+    pub fn modal_notice(&self) -> Option<&TimedNotice> {
+        self.modal_notice.as_ref()
     }
 
     /// 供 `app.rs` 在收到 `AppEvent::BrowserMaliciousConnection` 时自动发起上下文归因。
@@ -395,7 +1120,17 @@ impl BrowserForensicsPageState {
         ctx: &AppContext,
         rt: &tokio::runtime::Handle,
     ) {
-        self.ctx_domain_input = payload.domain.clone();
+        // 若为纯 IP 告警（domain 为空、ip 非空），以 ip 作为归因目标避免被静默丢弃
+        let target = if payload.domain.trim().is_empty() {
+            payload.ip.clone()
+        } else {
+            payload.domain.clone()
+        };
+        if target.trim().is_empty() {
+            return;
+        }
+        self.query_panel_open = true;
+        self.ctx_domain_input = target.clone();
         self.ctx_process_input = payload.process_name.clone();
         self.ctx_pid_input = payload.pid.to_string();
         let browser = if payload.process_name.to_lowercase().contains("edge") {
@@ -406,7 +1141,7 @@ impl BrowserForensicsPageState {
         self.trigger_context_attribution(
             ctx,
             rt,
-            payload.domain,
+            target,
             if payload.ip.is_empty() { None } else { Some(payload.ip) },
             payload.process_name,
             payload.pid,
@@ -461,16 +1196,114 @@ impl BrowserForensicsPageState {
                 self.domain_attributions = list;
                 self.loading = false;
             }
+            BrowserForensicsMsg::NetLogImported(res) => {
+                let imported = res.entries.len();
+                for entry in res.entries.into_iter().rev() {
+                    let mut tags = Vec::new();
+                    if entry.is_doh {
+                        tags.push("DoH");
+                    }
+                    if entry.is_speculative {
+                        tags.push("dns-prefetch");
+                    }
+                    let tag_note = if tags.is_empty() {
+                        Some("NetLog".to_string())
+                    } else {
+                        Some(format!("NetLog [{}]", tags.join(" + ")))
+                    };
+                    self.push_extension_event(ExtensionAttributionPayload {
+                        timestamp: entry.timestamp_ms,
+                        request_id: format!("netlog-{}", entry.source_id),
+                        url: entry.url,
+                        method: entry.method,
+                        resource_type: Some(entry.entry_kind),
+                        initiator: entry.initiator,
+                        attribution_status: entry.attribution_status,
+                        extension_id: entry.extension_id,
+                        extension_name: entry.extension_name,
+                        level: entry.level,
+                        target_type: Some("netlog".to_string()),
+                        target_title: entry.top_site.clone(),
+                        initiator_type: None,
+                        tab_id: None,
+                        tab_url: entry.top_site,
+                        frame_id: None,
+                        document_url: None,
+                        redirect_from: entry.redirect_from,
+                        server_ip: entry.server_ip,
+                        call_stack: tag_note,
+                        status_code: None,
+                        error_text: None,
+                        is_update: false,
+                    });
+                }
+                self.active_tab = SubTab::ContextAttribution;
+                self.push_notice(
+                    NoticeKind::Success,
+                    t!(
+                        "browser-forensics.netlog.imported",
+                        count = imported,
+                        doh = res.doh_count,
+                        prefetch = res.prefetch_count,
+                        ext = res.extension_count
+                    )
+                    .to_string(),
+                );
+                self.loading = false;
+            }
             BrowserForensicsMsg::CdpState(state) => {
                 self.cdp_state = state;
             }
+            BrowserForensicsMsg::ReconnectDone { browser, outcome } => {
+                self.ext_reconnecting = false;
+                self.ext_conn_status = outcome.status;
+                self.install_nmh_registered = Some((browser, outcome.nmh_registered));
+                if outcome.connected {
+                    if outcome.killed_processes > 0 {
+                        self.push_notice(
+                            NoticeKind::Success,
+                            t!(
+                                "browser-forensics.connection.reconnect-ok-cleaned",
+                                count = outcome.killed_processes
+                            )
+                            .to_string(),
+                        );
+                    } else {
+                        self.push_notice(
+                            NoticeKind::Success,
+                            t!("browser-forensics.connection.reconnect-ok").to_string(),
+                        );
+                    }
+                } else if !outcome.nmh_registered {
+                    self.push_notice(
+                        NoticeKind::Warning,
+                        t!(
+                            "browser-forensics.connection.reconnect-fail-no-nmh",
+                            browser = browser.display_name()
+                        )
+                        .to_string(),
+                    );
+                } else {
+                    self.push_notice(
+                        NoticeKind::Warning,
+                        t!(
+                            "browser-forensics.connection.reconnect-fail-offline",
+                            count = outcome.killed_processes,
+                            browser = browser.display_name()
+                        )
+                        .to_string(),
+                    );
+                }
+            }
+            BrowserForensicsMsg::NmhStatus { browser, registered } => {
+                self.install_nmh_registered = Some((browser, registered));
+            }
             BrowserForensicsMsg::Feedback(fb) => {
-                self.last_error = None;
-                self.last_feedback = Some(fb);
+                self.push_notice(NoticeKind::Success, fb);
                 self.loading = false;
             }
             BrowserForensicsMsg::Error(err) => {
-                self.last_error = Some(err);
+                self.push_notice(NoticeKind::Error, err);
                 self.loading = false;
             }
         }
@@ -485,7 +1318,9 @@ impl BrowserForensicsPageState {
     // ── 异步服务调用 ────────────────────────────────────────
 
     fn trigger_scan_all(&mut self, ctx: &AppContext, rt: &tokio::runtime::Handle) {
-        let Some(profile_name) = self.selected_profile.clone() else { return };
+        let Some(profile_name) = self.selected_profile.clone() else {
+            return;
+        };
         let browser = self.selected_browser;
         let since = history_range_webkit_since(self.history_range);
         self.loading = true;
@@ -642,6 +1477,33 @@ impl BrowserForensicsPageState {
         });
     }
 
+    fn trigger_import_netlog(&mut self, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        let tx = self.msg_tx.clone();
+        let ctx_c = ctx.clone();
+        let browser = self.selected_browser;
+        let profile = self.selected_profile.clone();
+        let filters = self.watch_targets.clone();
+        let default_dir = ctx.app_dirs.root().to_path_buf();
+        rt.spawn(async move {
+            let picked = tokio::task::spawn_blocking(move || crate::file_dialog::pick_open_json(&default_dir))
+                .await
+                .ok()
+                .flatten();
+            let Some(path) = picked else {
+                return;
+            };
+            let svc = BrowserForensicsService { ctx: &ctx_c };
+            match svc.analyze_netlog(path, browser, profile, filters).await {
+                Ok(res) => {
+                    let _ = tx.send(BrowserForensicsMsg::NetLogImported(res));
+                }
+                Err(e) => {
+                    let _ = tx.send(BrowserForensicsMsg::Error(e.to_string()));
+                }
+            }
+        });
+    }
+
     fn trigger_launch_debug_browser(&mut self, rt: &tokio::runtime::Handle) {
         self.cdp_state = CdpUiState::LaunchingBrowser;
         let tx = self.msg_tx.clone();
@@ -666,14 +1528,141 @@ impl BrowserForensicsPageState {
         });
     }
 
+    fn trigger_scan_history_only(&mut self, ctx: &AppContext, rt: &tokio::runtime::Handle) {
+        let Some(profile_name) = self.selected_profile.clone() else {
+            return;
+        };
+        let browser = self.selected_browser;
+        let since = history_range_webkit_since(self.history_range);
+        self.loading = true;
+        let tx = self.msg_tx.clone();
+        let ctx_c = ctx.clone();
+        rt.spawn(async move {
+            let svc = BrowserForensicsService { ctx: &ctx_c };
+            match svc.scan_history(browser, &profile_name, since).await {
+                Ok(v) => {
+                    let _ = tx.send(BrowserForensicsMsg::HistoryList(v));
+                }
+                Err(e) => {
+                    let _ = tx.send(BrowserForensicsMsg::Error(e.to_string()));
+                }
+            }
+        });
+    }
+
+    fn trigger_reconnect_extension(&mut self, ctx: &AppContext, rt: &tokio::runtime::Handle, browser: BrowserKind) {
+        if self.ext_reconnecting {
+            return;
+        }
+        self.ext_reconnecting = true;
+        self.push_notice(
+            NoticeKind::Info,
+            t!("browser-forensics.connection.probing-msg").to_string(),
+        );
+        let ctx_c = ctx.clone();
+        let tx = self.msg_tx.clone();
+        rt.spawn(async move {
+            let svc = BrowserForensicsService { ctx: &ctx_c };
+            match svc.reconnect_extension(browser).await {
+                Ok(outcome) => {
+                    let _ = tx.send(BrowserForensicsMsg::ReconnectDone { browser, outcome });
+                }
+                Err(e) => {
+                    let _ = tx.send(BrowserForensicsMsg::Error(e.to_string()));
+                }
+            }
+        });
+    }
+
+    fn trigger_check_nmh(&mut self, rt: &tokio::runtime::Handle, browser: BrowserKind) {
+        self.install_nmh_checked_for = Some(browser);
+        let tx = self.msg_tx.clone();
+        rt.spawn(async move {
+            let registered = tokio::task::spawn_blocking(move || BrowserForensicsService::is_nmh_installed(browser))
+                .await
+                .unwrap_or(false);
+            let _ = tx.send(BrowserForensicsMsg::NmhStatus { browser, registered });
+        });
+    }
+
+    fn add_watch_target(&mut self, raw_domain: &str) {
+        let mut next = self.watch_targets.clone();
+        let mut added = false;
+        for part in raw_domain.split([',', ';', ' ']) {
+            let d = part.trim();
+            if !d.is_empty() && !next.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                next.push(d.to_string());
+                added = true;
+            }
+        }
+        if !added {
+            return;
+        }
+        match send_watch_config(&next, self.watch_only_mode) {
+            Ok(()) => {
+                self.watch_targets = next;
+                self.ext_events_dirty = true;
+                self.push_notice(
+                    NoticeKind::Success,
+                    t!("browser-forensics.watch.send-success").to_string(),
+                );
+            }
+            Err(e) => self.push_notice(NoticeKind::Error, e),
+        }
+    }
+
     // ── 预格式化行缓存重建 ──────────────────────────────────
 
     fn rebuild_ext_event_rows(&mut self) {
         let q = self.ext_events_search.trim().to_lowercase();
+        let lbl_badge_ext = t!("browser-forensics.live.badge-ext").to_string();
+        let lbl_badge_iframe = t!("browser-forensics.live.badge-iframe").to_string();
+        let lbl_badge_redir = t!("browser-forensics.live.badge-redirect").to_string();
+        let lbl_badge_page = t!("browser-forensics.live.badge-page").to_string();
+        let lbl_badge_browser = t!("browser-forensics.live.badge-browser").to_string();
+        let lbl_badge_watch = t!("browser-forensics.live.badge-watch").to_string();
+
         let mut rows: Vec<ExtEventRow> = self
             .extension_events
             .iter()
-            .filter(|e| {
+            .zip(self.extension_event_seqs.iter().copied())
+            .filter(|(e, _)| {
+                let is_ext =
+                    e.level == AttributionLevel::Confirmed || e.extension_id.is_some() || e.extension_name.is_some();
+                let is_subframe = e.frame_id.is_some_and(|fid| fid > 0)
+                    || e.resource_type
+                        .as_deref()
+                        .is_some_and(|rt| rt.eq_ignore_ascii_case("sub_frame"));
+                let is_redir = e.redirect_from.is_some() || e.status_code.is_some_and(|c| (300..400).contains(&c));
+                let has_err = e.error_text.is_some() || e.status_code.is_some_and(|c| c >= 400);
+
+                let src_ok = match self.req_source_filter {
+                    ReqSourceFilter::All => true,
+                    ReqSourceFilter::Extension => is_ext,
+                    ReqSourceFilter::Subframe => is_subframe,
+                    ReqSourceFilter::Redirect => is_redir,
+                    ReqSourceFilter::Page => !is_ext && e.attribution_status != "browser-owned",
+                    ReqSourceFilter::Error => has_err,
+                };
+                if !src_ok {
+                    return false;
+                }
+
+                if self.watch_only_mode
+                    && !self.watch_targets.is_empty()
+                    && !self.watch_targets.iter().any(|d| domain_matches_url(d, &e.url))
+                {
+                    return false;
+                }
+
+                let type_ok = match self.req_type_filter {
+                    ReqTypeFilter::All => true,
+                    other => classify_req_type(e.resource_type.as_deref()) == other,
+                };
+                if !type_ok {
+                    return false;
+                }
+
                 if q.is_empty() {
                     return true;
                 }
@@ -684,23 +1673,123 @@ impl BrowserForensicsPageState {
                     || e.extension_id
                         .as_deref()
                         .is_some_and(|id| id.to_lowercase().contains(&q))
+                    || e.tab_url.as_deref().is_some_and(|u| u.to_lowercase().contains(&q))
+                    || e.target_title.as_deref().is_some_and(|t| t.to_lowercase().contains(&q))
+                    || e.initiator.as_deref().is_some_and(|i| i.to_lowercase().contains(&q))
+                    || e.server_ip.as_deref().is_some_and(|ip| ip.to_lowercase().contains(&q))
+                    || e.redirect_from
+                        .as_deref()
+                        .is_some_and(|r| r.to_lowercase().contains(&q))
+                    || e.error_text.as_deref().is_some_and(|er| er.to_lowercase().contains(&q))
                     || e.method.to_lowercase().contains(&q)
             })
-            .map(|e| {
-                let ext_label = e
-                    .extension_name
-                    .clone()
-                    .or_else(|| e.extension_id.clone())
-                    .or_else(|| e.target_title.clone())
-                    .unwrap_or_else(|| "-".to_string());
+            .map(|(e, seq)| {
+                let (ext_label, _) = format_event_owner_summary(e);
+                let rtype_short = short_resource_type_label(e.resource_type.as_deref()).to_string();
+
+                let is_watch_hit =
+                    !self.watch_targets.is_empty() && self.watch_targets.iter().any(|d| domain_matches_url(d, &e.url));
+
+                let (badge_kind, base_badge) = if e.error_text.is_some() {
+                    (ReqBadgeKind::Error, "ERR")
+                } else if e.level == AttributionLevel::Confirmed
+                    || e.extension_id.is_some()
+                    || e.extension_name.is_some()
+                {
+                    (ReqBadgeKind::Extension, lbl_badge_ext.as_str())
+                } else if e.frame_id.is_some_and(|fid| fid > 0)
+                    || e.resource_type
+                        .as_deref()
+                        .is_some_and(|rt| rt.eq_ignore_ascii_case("sub_frame"))
+                {
+                    (ReqBadgeKind::Subframe, lbl_badge_iframe.as_str())
+                } else if e.redirect_from.is_some() {
+                    (ReqBadgeKind::Redirect, lbl_badge_redir.as_str())
+                } else if e.attribution_status == "browser-owned" {
+                    (ReqBadgeKind::Browser, lbl_badge_browser.as_str())
+                } else {
+                    (ReqBadgeKind::Page, lbl_badge_page.as_str())
+                };
+
+                let status_text = if is_watch_hit && !self.watch_only_mode {
+                    format!("{} · {}", lbl_badge_watch, base_badge)
+                } else {
+                    base_badge.to_string()
+                };
+
+                let has_error = e.error_text.is_some() || e.status_code.is_some_and(|c| c >= 400);
+                let result_text = if let Some(ref err) = e.error_text {
+                    err.strip_prefix("net::").unwrap_or(err).to_string()
+                } else {
+                    match (e.status_code, e.server_ip.as_deref()) {
+                        (Some(code), Some(ip)) if !ip.is_empty() => format!("{} · {}", code, ip),
+                        (Some(code), _) => code.to_string(),
+                        (None, Some(ip)) if !ip.is_empty() => ip.to_string(),
+                        _ => "-".to_string(),
+                    }
+                };
+
+                // 悬停详情：汇总标签页 URL、Frame、Initiator、重定向来源、服务端 IP、资源类型
+                let mut tip_parts: Vec<String> = Vec::new();
+                if let Some(ref tu) = e.tab_url {
+                    if let Some(tid) = e.tab_id.filter(|&id| id >= 0) {
+                        tip_parts.push(format!("Tab #{}: {}", tid, tu));
+                    } else {
+                        tip_parts.push(format!("Tab: {}", tu));
+                    }
+                }
+                if let Some(fid) = e.frame_id.filter(|&id| id > 0) {
+                    if let Some(ref du) = e.document_url {
+                        tip_parts.push(format!("iframe #{}: {}", fid, du));
+                    } else {
+                        tip_parts.push(format!("iframe #{}", fid));
+                    }
+                }
+                if let Some(ref init) = e.initiator {
+                    tip_parts.push(format!("Initiator: {}", init));
+                }
+                if let Some(ref redir) = e.redirect_from {
+                    tip_parts.push(format!("Redirect from: {}", redir));
+                }
+                if let Some(code) = e.status_code {
+                    tip_parts.push(format!("HTTP: {}", code));
+                }
+                if let Some(ref err) = e.error_text {
+                    tip_parts.push(format!("Error: {}", err));
+                }
+                if let Some(ref ip) = e.server_ip {
+                    tip_parts.push(format!("Server IP: {}", ip));
+                }
+                if let Some(ref rt) = e.resource_type {
+                    tip_parts.push(format!("Type: {}", rt));
+                }
+                if let Some(ref stack) = e.call_stack {
+                    tip_parts.push(format!("Stack/Note: {}", stack));
+                }
+
+                let copy_source = e
+                    .tab_url
+                    .as_ref()
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .or_else(|| e.document_url.as_ref().filter(|s| !s.is_empty()).cloned())
+                    .or_else(|| e.initiator.as_ref().filter(|s| !s.is_empty()).cloned());
+
                 ExtEventRow {
+                    seq,
                     d_time: theme::fmt_time_millis(e.timestamp as i64),
                     method: e.method.clone(),
+                    rtype_short,
+                    result_text,
+                    has_error,
+                    is_watch_hit,
+                    badge_kind,
                     level: e.level,
-                    status_text: e.attribution_status.clone(),
+                    status_text,
                     ext_label,
                     url: e.url.clone(),
-                    initiator: e.initiator.clone().unwrap_or_default(),
+                    initiator: tip_parts.join("\n"),
+                    copy_source,
                 }
             })
             .collect();
@@ -710,17 +1799,181 @@ impl BrowserForensicsPageState {
                 let ord = match col {
                     "time" => a.d_time.cmp(&b.d_time),
                     "method" => a.method.cmp(&b.method),
+                    "rtype" => a.rtype_short.cmp(&b.rtype_short),
+                    "result" => a.result_text.cmp(&b.result_text),
                     "status" => a.status_text.cmp(&b.status_text),
                     "ext" => a.ext_label.to_lowercase().cmp(&b.ext_label.to_lowercase()),
                     "url" => a.url.to_lowercase().cmp(&b.url.to_lowercase()),
                     _ => std::cmp::Ordering::Equal,
                 };
-                if asc { ord } else { ord.reverse() }
+                if asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
             });
         }
 
         self.ext_event_rows = rows;
         self.ext_events_dirty = false;
+    }
+
+    fn rebuild_live_conn_rows(&mut self) {
+        let q = self.conn_search.trim().to_lowercase();
+        let lbl_doh = t!("browser-forensics.live.conn-doh").to_string();
+        let lbl_unmatched = t!("browser-forensics.live.conn-unmatched").to_string();
+        let ext_online = self.ext_conn_status.connected || matches!(self.cdp_state, CdpUiState::Running { .. });
+
+        let mut rows: Vec<LiveConnRow> = self
+            .browser_conns
+            .iter()
+            .filter(|c| {
+                if !self.conn_include_history {
+                    if !c.is_current {
+                        return false;
+                    }
+                    if c.proto == Proto::Tcp
+                        && !matches!(
+                            c.state,
+                            ConnState::Established | ConnState::SynSent | ConnState::SynRcvd | ConnState::CloseWait
+                        )
+                    {
+                        return false;
+                    }
+                }
+                if !self.conn_all_browsers {
+                    let matches_sel = c.process_name.as_deref().and_then(browser_kind_from_process_name)
+                        == Some(self.selected_browser);
+                    if !matches_sel {
+                        return false;
+                    }
+                }
+                true
+            })
+            .filter_map(|c| {
+                let pname = c.process_name.as_deref().unwrap_or("browser.exe");
+                let d_proc = format!("{} · {}", pname, c.pid);
+                let d_proto = match (c.proto, c.remote.port) {
+                    (Proto::Udp, 443) => "UDP (QUIC)".to_string(),
+                    (Proto::Udp, _) => "UDP".to_string(),
+                    (Proto::Tcp, _) => "TCP".to_string(),
+                };
+                let remote_ip = c.remote.addr.trim_matches(['[', ']']).to_string();
+                let d_remote = format!("{}:{}", c.remote.addr, c.remote.port);
+                let d_state = if !c.is_current {
+                    "HISTORY".to_string()
+                } else if c.proto == Proto::Udp {
+                    "ACTIVE".to_string()
+                } else {
+                    conn_state_str(c.state).to_string()
+                };
+
+                let corr = self.ip_correlations.get(&remote_ip);
+                let doh_provider = known_doh_provider(&remote_ip, c.remote.port);
+
+                let d_domain = if let Some(dom) = corr.and_then(|x| x.domain.as_ref()) {
+                    if corr.is_some_and(|x| !x.domain_source.is_empty() && x.domain_source != "HTTP") {
+                        format!("{} ({})", dom, corr.map(|x| x.domain_source).unwrap_or(""))
+                    } else {
+                        dom.clone()
+                    }
+                } else if let Some(prov) = doh_provider {
+                    format!("DoH · {}", prov)
+                } else {
+                    "-".to_string()
+                };
+
+                let is_loopback = remote_ip == "127.0.0.1" || remote_ip == "::1";
+                let (owner_kind, d_owner) = if doh_provider.is_some() && matches!(c.remote.port, 443 | 853) {
+                    (ConnOwnerKind::DohTunnel, lbl_doh.clone())
+                } else if let Some(owner) = corr.and_then(|x| x.latest_owner.as_ref()) {
+                    let kind = if corr.is_some_and(|x| x.is_extension) {
+                        ConnOwnerKind::Extension
+                    } else {
+                        ConnOwnerKind::TabOrPage
+                    };
+                    (kind, owner.clone())
+                } else if ext_online && !is_loopback && c.is_current && matches!(c.remote.port, 80 | 443 | 8080 | 8443)
+                {
+                    (ConnOwnerKind::Unmatched, lbl_unmatched.clone())
+                } else {
+                    (ConnOwnerKind::None, "-".to_string())
+                };
+
+                if !q.is_empty() {
+                    let blob_hit = d_proc.to_lowercase().contains(&q)
+                        || d_remote.to_lowercase().contains(&q)
+                        || d_domain.to_lowercase().contains(&q)
+                        || d_owner.to_lowercase().contains(&q)
+                        || d_proto.to_lowercase().contains(&q);
+                    if !blob_hit {
+                        return None;
+                    }
+                }
+
+                let mut tip = format!("Local: {}:{}\nRemote: {}", c.local.addr, c.local.port, d_remote);
+                if let Some(ref cmd) = c.process_cmdline {
+                    if !cmd.is_empty() {
+                        tip.push_str("\nCmd: ");
+                        tip.push_str(cmd);
+                    }
+                }
+                if let Some(cr) = corr {
+                    for hit in cr.recent_hits.iter().take(4) {
+                        tip.push_str(&format!("\n→ {} {}", hit.method, hit.url));
+                    }
+                }
+
+                Some(LiveConnRow {
+                    key: LiveConnKey::of(c),
+                    d_proc,
+                    d_proto,
+                    d_remote,
+                    remote_ip,
+                    state: c.state,
+                    is_current: c.is_current,
+                    d_state,
+                    d_domain,
+                    owner_kind,
+                    d_owner,
+                    hover_tip: tip,
+                })
+            })
+            .collect();
+
+        if let Some((col, asc)) = self.live_conns_shell.sort {
+            rows.sort_by(|a, b| {
+                let ord = match col {
+                    "proc" => a.d_proc.cmp(&b.d_proc),
+                    "proto" => a.d_proto.cmp(&b.d_proto),
+                    "remote" => a.d_remote.cmp(&b.d_remote),
+                    "state" => a.d_state.cmp(&b.d_state),
+                    "domain" => a.d_domain.to_lowercase().cmp(&b.d_domain.to_lowercase()),
+                    "owner" => a.d_owner.to_lowercase().cmp(&b.d_owner.to_lowercase()),
+                    _ => std::cmp::Ordering::Equal,
+                };
+                if asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
+            });
+        } else {
+            // 默认排序：已关联扩展 > 未关联活跃外连/DoH > 已关联标签页 > 其它
+            rows.sort_by_key(|r| {
+                let prio = match r.owner_kind {
+                    ConnOwnerKind::Extension => 0u8,
+                    ConnOwnerKind::TabOrPage => 1,
+                    ConnOwnerKind::Unmatched => 2,
+                    ConnOwnerKind::DohTunnel => 3,
+                    ConnOwnerKind::None => 4,
+                };
+                (u8::from(!r.is_current), prio, r.d_remote.clone())
+            });
+        }
+
+        self.live_conn_rows = rows;
+        self.live_conns_dirty = false;
     }
 
     fn rebuild_ext_rows(&mut self) {
@@ -734,16 +1987,13 @@ impl BrowserForensicsPageState {
                 ExtStatusFilter::Disabled => !e.enabled,
             })
             .filter(|e| {
-                self.ext_risk_filter.is_empty()
-                    || e.risk_flags.iter().any(|f| self.ext_risk_filter.contains(f))
+                self.ext_risk_filter.is_empty() || e.risk_flags.iter().any(|f| self.ext_risk_filter.contains(f))
             })
             .filter(|e| {
                 q.is_empty()
                     || e.name.to_lowercase().contains(&q)
                     || e.id.to_lowercase().contains(&q)
-                    || e.description
-                        .as_deref()
-                        .is_some_and(|d| d.to_lowercase().contains(&q))
+                    || e.description.as_deref().is_some_and(|d| d.to_lowercase().contains(&q))
             })
             .map(|e| {
                 let d_risk = if e.risk_flags.is_empty() {
@@ -794,7 +2044,11 @@ impl BrowserForensicsPageState {
                     "time" => a.install_time.cmp(&b.install_time),
                     _ => std::cmp::Ordering::Equal,
                 };
-                if asc { ord } else { ord.reverse() }
+                if asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
             });
         } else {
             // 默认风险高优先
@@ -814,10 +2068,9 @@ impl BrowserForensicsPageState {
         let mut rows: Vec<HistoryRow> = self
             .history
             .iter()
-            .filter(|h| {
-                q.is_empty() || h.url.to_lowercase().contains(&q) || h.title.to_lowercase().contains(&q)
-            })
+            .filter(|h| q.is_empty() || h.url.to_lowercase().contains(&q) || h.title.to_lowercase().contains(&q))
             .map(|h| HistoryRow {
+                raw_visit_time: h.visit_time.clone(),
                 visit_time: format_rfc3339(&h.visit_time),
                 url: h.url.clone(),
                 title: h.title.clone(),
@@ -832,7 +2085,11 @@ impl BrowserForensicsPageState {
                     "url" => a.url.to_lowercase().cmp(&b.url.to_lowercase()),
                     _ => std::cmp::Ordering::Equal,
                 };
-                if asc { ord } else { ord.reverse() }
+                if asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
             });
         }
 
@@ -883,7 +2140,11 @@ impl BrowserForensicsPageState {
                     "size" => a.total_bytes.cmp(&b.total_bytes),
                     _ => std::cmp::Ordering::Equal,
                 };
-                if asc { ord } else { ord.reverse() }
+                if asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
             });
         }
 
@@ -921,7 +2182,11 @@ impl BrowserForensicsPageState {
                     "url" => a.url.to_lowercase().cmp(&b.url.to_lowercase()),
                     _ => std::cmp::Ordering::Equal,
                 };
-                if asc { ord } else { ord.reverse() }
+                if asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
             });
         }
 
@@ -947,11 +2212,13 @@ impl BrowserForensicsPageState {
             });
         }
 
-        // 每 5 秒刷新 Helper Extension 心跳 + CDP 端口探测（非忙态）
+        // 实时无锁同步 Helper Extension 连接态（纳秒级 Atomic 读取，零延迟响应上下线）
+        self.ext_conn_status = (BrowserForensicsService { ctx }).extension_status();
+
+        // 每 5 秒刷新 CDP 端口探测（非忙态）
         let should_poll_infra = self.last_infra_poll.is_none_or(|t| t.elapsed().as_secs() >= 5);
         if should_poll_infra {
             self.last_infra_poll = Some(Instant::now());
-            self.ext_conn_status = (BrowserForensicsService { ctx }).extension_status();
             if !matches!(
                 self.cdp_state,
                 CdpUiState::Starting | CdpUiState::Stopping | CdpUiState::LaunchingBrowser
@@ -961,6 +2228,22 @@ impl BrowserForensicsPageState {
         }
 
         self.poll_messages();
+
+        // 消费详情面板发起的域名离线归因下钻请求
+        if let Some(pivot_domain) = self.pending_pivot_query.take() {
+            self.active_tab = SubTab::ContextAttribution;
+            self.query_panel_open = true;
+            self.ctx_domain_input = pivot_domain.clone();
+            let proc_name = self.ctx_process_input.trim().to_string();
+            let pid = self.ctx_pid_input.trim().parse::<u32>().unwrap_or(0);
+            let browser = self.selected_browser;
+            self.trigger_context_attribution(ctx, rt, pivot_domain, None, proc_name, pid, None, browser);
+        }
+
+        // 检查并自动过期提示横幅；若仍在展示期内则预约精确重绘保证鼠标静止时也能准时消失
+        if let Some(rem) = self.expire_notices_at(Instant::now()) {
+            ui.ctx().request_repaint_after(rem);
+        }
 
         // 统一 TextEdit 边框令牌
         {
@@ -974,31 +2257,12 @@ impl BrowserForensicsPageState {
         ui.spacing_mut().item_spacing.y = 0.0;
         self.render_top_toolbar(ui, ctx, rt, &pal);
 
-        // 成功/错误横幅
-        if let Some(fb) = self.last_feedback.clone() {
-            let mut dismiss = false;
-            egui::Frame::new()
-                .fill(pal.success.bg)
-                .stroke(egui::Stroke::new(1.0, pal.success.border))
-                .inner_margin(egui::Margin::symmetric(12, 6))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&fb).font(fonts::table()).color(pal.success.fg));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, &pal).clicked() {
-                                dismiss = true;
-                            }
-                        });
-                    });
-                });
-            if dismiss {
-                self.last_feedback = None;
-            }
-        }
-        if let Some(err) = self.last_error.clone() {
-            if banner::error_banner(ui, &err) {
-                self.last_error = None;
+        // 主页面提示横幅（弹窗打开时提示直接就近呈现在弹窗内，不在遮罩底层重复闪现）
+        if !self.install_dialog_open {
+            if let Some(notice) = self.active_notice.clone() {
+                if render_notice_bar(ui, &notice, &pal, false) {
+                    self.dismiss_active_notice();
+                }
             }
         }
 
@@ -1007,6 +2271,7 @@ impl BrowserForensicsPageState {
 
         match self.active_tab {
             SubTab::ContextAttribution => self.render_context_tab(ui, ctx, rt, &pal),
+            SubTab::LiveConnections => self.render_live_connections_tab(ui, ctx, &pal),
             SubTab::Extensions => self.render_extensions_tab(ui, ctx, &pal),
             SubTab::History => self.render_history_tab(ui, ctx, rt, &pal),
             SubTab::Downloads => self.render_downloads_tab(ui, ctx, &pal),
@@ -1018,182 +2283,241 @@ impl BrowserForensicsPageState {
         }
     }
 
-    // ── 顶部工具栏（浏览器/Profile/扫描 + CDP + 扩展状态 + 安装向导） ──
+    // ── 顶部工具栏（浏览器/Profile/扫描 + CDP + 扩展状态与一键重连 + 安装向导） ──
 
-    fn render_top_toolbar(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &AppContext,
-        rt: &tokio::runtime::Handle,
-        pal: &Palette,
-    ) {
+    fn render_top_toolbar(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle, pal: &Palette) {
         let mut switch_browser: Option<BrowserKind> = None;
         let mut do_scan = false;
         let mut cdp_start = false;
         let mut cdp_stop = false;
         let mut cdp_launch = false;
+        let mut do_reconnect_ext = false;
         let mut open_install = false;
+        let mut import_netlog = false;
 
         widgets::toolbar_bar(ui, pal, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
 
-                    // Chrome / Edge 分段切换控件（30px 单槽胶囊，取代两个散落按钮）
-                    let browsers = BrowserKind::all();
-                    let browser_labels: Vec<&str> = browsers.iter().map(|b| b.display_name()).collect();
-                    let active_b = browsers
-                        .iter()
-                        .position(|b| *b == self.selected_browser)
-                        .unwrap_or(0);
-                    if let Some(next_i) = widgets::segmented_control(ui, &browser_labels, active_b, pal) {
-                        if let Some(&kind) = browsers.get(next_i) {
-                            switch_browser = Some(kind);
-                        }
+                // Chrome / Edge 分段切换控件（30px 单槽胶囊，取代两个散落按钮）
+                let browsers = BrowserKind::all();
+                let browser_labels: Vec<&str> = browsers.iter().map(|b| b.display_name()).collect();
+                let active_b = browsers.iter().position(|b| *b == self.selected_browser).unwrap_or(0);
+                if let Some(next_i) = widgets::segmented_control(ui, &browser_labels, active_b, pal) {
+                    if let Some(&kind) = browsers.get(next_i) {
+                        switch_browser = Some(kind);
                     }
+                }
 
-                    // Profile 下拉
-                    let browser_profiles: Vec<String> = self
-                        .profiles
-                        .iter()
-                        .filter(|p| p.browser == self.selected_browser)
-                        .map(|p| p.name.clone())
-                        .collect();
-                    let dd_opts = if browser_profiles.is_empty() {
-                        vec![t!("browser-forensics.select-profile").to_string()]
-                    } else {
-                        browser_profiles.clone()
-                    };
-                    let cur_idx = self
-                        .selected_profile
-                        .as_deref()
-                        .and_then(|sel| browser_profiles.iter().position(|n| n == sel))
-                        .unwrap_or(0);
-                    if let Some(next_i) = widgets::dropdown(
-                        ui,
-                        "bf_profile_dd",
-                        1,
-                        &mut self.open_menu,
-                        &dd_opts,
-                        cur_idx,
-                        126.0,
-                        pal,
-                    ) {
-                        if let Some(name) = browser_profiles.get(next_i) {
-                            self.selected_profile = Some(name.clone());
-                        }
+                // Profile 下拉
+                let browser_profiles: Vec<String> = self
+                    .profiles
+                    .iter()
+                    .filter(|p| p.browser == self.selected_browser)
+                    .map(|p| p.name.clone())
+                    .collect();
+                let dd_opts = if browser_profiles.is_empty() {
+                    vec![t!("browser-forensics.select-profile").to_string()]
+                } else {
+                    browser_profiles.clone()
+                };
+                let cur_idx = self
+                    .selected_profile
+                    .as_deref()
+                    .and_then(|sel| browser_profiles.iter().position(|n| n == sel))
+                    .unwrap_or(0);
+                if let Some(next_i) = widgets::dropdown(
+                    ui,
+                    "bf_profile_dd",
+                    1,
+                    &mut self.open_menu,
+                    &dd_opts,
+                    cur_idx,
+                    126.0,
+                    pal,
+                ) {
+                    if let Some(name) = browser_profiles.get(next_i) {
+                        self.selected_profile = Some(name.clone());
                     }
+                }
 
-                    // 扫描主按钮
-                    let can_scan = !self.loading && self.selected_profile.is_some();
-                    let scan_lbl = if self.loading {
-                        t!("browser-forensics.scanning")
-                    } else {
-                        t!("browser-forensics.scan")
-                    };
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Search),
-                        scan_lbl.as_ref(),
-                        pal.accent,
-                        pal.accent_hover(),
-                        pal.on_accent,
-                        None,
-                        can_scan,
-                    )
-                    .clicked()
-                        && can_scan
-                    {
-                        do_scan = true;
-                    }
+                // 扫描主按钮
+                let can_scan = !self.loading && self.selected_profile.is_some();
+                let scan_lbl = if self.loading {
+                    t!("browser-forensics.scanning")
+                } else {
+                    t!("browser-forensics.scan")
+                };
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Search),
+                    scan_lbl.as_ref(),
+                    pal.accent,
+                    pal.accent_hover(),
+                    pal.on_accent,
+                    None,
+                    can_scan,
+                )
+                .clicked()
+                    && can_scan
+                {
+                    do_scan = true;
+                }
 
-                    widgets::vsep(ui, pal);
+                widgets::vsep(ui, pal);
 
-                    // ── CDP 动作钮（被动状态徽章收拢至底栏右侧，保持顶栏克制）──
-                    match &self.cdp_state {
-                        CdpUiState::NoPort | CdpUiState::Error(_) => {
-                            if widgets::flat_button(
-                                ui,
-                                Some(Icon::Play),
-                                t!("browser-forensics.cdp.launch-browser").as_ref(),
-                                pal.bg_elev1,
-                                pal.hover,
-                                pal.fg_primary,
-                                Some(pal.border_ctrl),
-                                true,
-                            )
-                            .clicked()
-                            {
-                                cdp_launch = true;
-                            }
-                        }
-                        CdpUiState::Ready { .. } => {
-                            if widgets::flat_button(
-                                ui,
-                                Some(Icon::Activity),
-                                t!("browser-forensics.cdp.start").as_ref(),
-                                pal.accent,
-                                pal.accent_hover(),
-                                pal.on_accent,
-                                None,
-                                true,
-                            )
-                            .clicked()
-                            {
-                                cdp_start = true;
-                            }
-                        }
-                        CdpUiState::Running { .. }
-                            if widgets::flat_button(
-                                ui,
-                                Some(Icon::Square),
-                                t!("browser-forensics.cdp.stop").as_ref(),
-                                pal.danger.fg,
-                                pal.danger_hover(),
-                                pal.on_accent,
-                                None,
-                                true,
-                            )
-                            .clicked() =>
+                // ── CDP 动作钮（被动状态徽章收拢至底栏右侧，保持顶栏克制）──
+                match &self.cdp_state {
+                    CdpUiState::NoPort | CdpUiState::Error(_) => {
+                        if widgets::flat_button(
+                            ui,
+                            Some(Icon::Play),
+                            t!("browser-forensics.cdp.launch-browser").as_ref(),
+                            pal.bg_elev1,
+                            pal.hover,
+                            pal.fg_primary,
+                            Some(pal.border_ctrl),
+                            true,
+                        )
+                        .clicked()
                         {
-                            cdp_stop = true;
+                            cdp_launch = true;
                         }
-                        _ => {}
                     }
-
-                    // ── 安装 Helper Extension 引导按钮 ──
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Settings),
-                        t!("browser-forensics.install-helper.button").as_ref(),
-                        pal.bg_elev1,
-                        pal.hover,
-                        pal.fg_primary,
-                        Some(pal.border_ctrl),
-                        true,
-                    )
-                    .clicked()
+                    CdpUiState::Ready { .. } => {
+                        if widgets::flat_button(
+                            ui,
+                            Some(Icon::Activity),
+                            t!("browser-forensics.cdp.start").as_ref(),
+                            pal.accent,
+                            pal.accent_hover(),
+                            pal.on_accent,
+                            None,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            cdp_start = true;
+                        }
+                    }
+                    CdpUiState::Running { .. }
+                        if widgets::flat_button(
+                            ui,
+                            Some(Icon::Square),
+                            t!("browser-forensics.cdp.stop").as_ref(),
+                            pal.danger.fg,
+                            pal.danger_hover(),
+                            pal.on_accent,
+                            None,
+                            true,
+                        )
+                        .clicked() =>
                     {
-                        open_install = true;
+                        cdp_stop = true;
                     }
-                });
+                    _ => {}
+                }
+
+                // ── 导入 NetLog（edge://net-export 离线 JSON，补齐 DoH/Prefetch/扩展 SW）──
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::FileText),
+                    t!("browser-forensics.netlog.import").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border_ctrl),
+                    true,
+                )
+                .clicked()
+                {
+                    import_netlog = true;
+                }
+
+                widgets::vsep(ui, pal);
+
+                // ── 主界面直达连接/重连扩展按钮（无需打开引导弹窗即可随时探测与恢复连接）──
+                let (conn_lbl, conn_rest, conn_fg, conn_outline, conn_tip) = if self.ext_reconnecting {
+                    (
+                        t!("browser-forensics.connection.reconnecting"),
+                        pal.bg_subtle,
+                        pal.fg_tertiary,
+                        Some(pal.border),
+                        t!("browser-forensics.connection.probing-msg"),
+                    )
+                } else if self.ext_conn_status.connected {
+                    (
+                        t!("browser-forensics.connection.reconnect-online"),
+                        pal.success.bg,
+                        pal.success.fg,
+                        Some(pal.success.border),
+                        t!("browser-forensics.connection.btn-tip-online"),
+                    )
+                } else {
+                    (
+                        t!("browser-forensics.connection.connect-btn"),
+                        pal.bg_elev1,
+                        pal.accent,
+                        Some(pal.border_ctrl),
+                        t!("browser-forensics.connection.btn-tip-offline"),
+                    )
+                };
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Refresh),
+                    conn_lbl.as_ref(),
+                    conn_rest,
+                    pal.hover,
+                    conn_fg,
+                    conn_outline,
+                    !self.ext_reconnecting,
+                )
+                .on_hover_text(conn_tip.as_ref())
+                .clicked()
+                    && !self.ext_reconnecting
+                {
+                    do_reconnect_ext = true;
+                }
+
+                // ── 安装 Helper Extension 引导按钮 ──
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Settings),
+                    t!("browser-forensics.install-helper.button").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border_ctrl),
+                    true,
+                )
+                .clicked()
+                {
+                    open_install = true;
+                }
             });
+        });
 
         if let Some(kind) = switch_browser {
             self.selected_browser = kind;
-            self.selected_profile = self
-                .profiles
-                .iter()
-                .find(|p| p.browser == kind)
-                .map(|p| p.name.clone());
+            if self.ctx_process_input.eq_ignore_ascii_case("chrome.exe")
+                || self.ctx_process_input.eq_ignore_ascii_case("msedge.exe")
+                || self.ctx_process_input.trim().is_empty()
+            {
+                self.ctx_process_input = kind.process_name().to_string();
+            }
+            self.selected_profile = self.profiles.iter().find(|p| p.browser == kind).map(|p| p.name.clone());
             self.extensions.clear();
             self.history.clear();
             self.downloads.clear();
             self.tabs.clear();
             self.ext_dirty = true;
+            self.live_conns_dirty = true;
             self.history_dirty = true;
             self.download_dirty = true;
             self.tab_dirty = true;
-            self.detail_visible = false;
+            if !matches!(self.active_tab, SubTab::ContextAttribution | SubTab::LiveConnections) {
+                self.detail_visible = false;
+            }
             self.selected_ext_id = None;
             self.selected_download_idx = None;
         }
@@ -1209,9 +2533,18 @@ impl BrowserForensicsPageState {
         if cdp_launch {
             self.trigger_launch_debug_browser(rt);
         }
+        if do_reconnect_ext {
+            let browser = self.selected_browser;
+            self.trigger_reconnect_extension(ctx, rt, browser);
+        }
         if open_install {
             self.install_browser = self.selected_browser;
             self.install_dialog_open = true;
+            self.modal_notice = None;
+            self.trigger_check_nmh(rt, self.install_browser);
+        }
+        if import_netlog {
+            self.trigger_import_netlog(ctx, rt);
         }
     }
 
@@ -1236,6 +2569,11 @@ impl BrowserForensicsPageState {
                                 t!("browser-forensics.context-attribution").to_string(),
                                 self.extension_events.len(),
                             ),
+                            SubTab::LiveConnections => (
+                                Icon::Activity,
+                                t!("browser-forensics.live-connections").to_string(),
+                                self.active_browser_conn_count,
+                            ),
                             SubTab::Extensions => (
                                 Icon::Cpu,
                                 t!("browser-forensics.extensions").to_string(),
@@ -1251,11 +2589,7 @@ impl BrowserForensicsPageState {
                                 t!("browser-forensics.downloads").to_string(),
                                 self.downloads.len(),
                             ),
-                            SubTab::Tabs => (
-                                Icon::Monitor,
-                                t!("browser-forensics.tabs").to_string(),
-                                self.tabs.len(),
-                            ),
+                            SubTab::Tabs => (Icon::Monitor, t!("browser-forensics.tabs").to_string(), self.tabs.len()),
                         };
                         let label = if count > 0 {
                             format!("{} ({})", base_lbl, count)
@@ -1295,13 +2629,24 @@ impl BrowserForensicsPageState {
         ui.painter()
             .hline(resp.rect.x_range(), y, egui::Stroke::new(1.0, pal.border));
 
-        self.active_tab = next_tab;
+        if self.active_tab != next_tab {
+            self.active_tab = next_tab;
+            // 切换子页签时同步详情面板可见性：仅当目标页签已有选中项时保留详情
+            self.detail_visible = match next_tab {
+                SubTab::ContextAttribution => self.selected_event_seq.is_some(),
+                SubTab::LiveConnections => self.selected_conn_key.is_some(),
+                SubTab::Extensions => self.selected_ext_id.is_some(),
+                SubTab::Downloads => self.selected_download_idx.is_some(),
+                SubTab::History | SubTab::Tabs => false,
+            };
+        }
         if toggle_density {
             let next = match self.ext_shell.density {
                 TableDensity::Compact => TableDensity::Standard,
                 TableDensity::Standard => TableDensity::Compact,
             };
             self.ext_events_shell.density = next;
+            self.live_conns_shell.density = next;
             self.ext_shell.density = next;
             self.history_shell.density = next;
             self.download_shell.density = next;
@@ -1316,75 +2661,177 @@ impl BrowserForensicsPageState {
         }
     }
 
-    // ── Tab 1: 上下文归因 + 关注目标 + 实时扩展事件流 ───────
+    // ── Tab 1: 实时请求流（全量/关注切换 + 暂停 + 来源/类型筛选 + 可折叠离线归因查询）───────
 
-    fn render_context_tab(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &AppContext,
-        rt: &tokio::runtime::Handle,
-        pal: &Palette,
-    ) {
+    fn render_context_tab(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle, pal: &Palette) {
+        let mut toggle_watch_mode: Option<bool> = None;
+        let mut toggle_pause = false;
+        let mut toggle_query_panel = false;
         let mut send_watch = false;
         let mut clear_watch = false;
+        let mut remove_watch_idx: Option<usize> = None;
         let mut run_query = false;
         let mut clear_query = false;
+        let mut clear_events = false;
 
-        // 统一 bg_subtle 筛选查询区（全部控件严格 30px 等高，两行节奏清晰）
         let filter_resp = egui::Frame::new()
             .fill(pal.bg_subtle)
             .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
 
-                // Row 1: 上下文归因查询（左）+ 扩展事件搜索（右）
+                // 主实时流控条：捕获范围（全量 vs 关注）+ 暂停/继续 + 来源/类型下拉 + 搜索 + 清空 + 离线归因展开钮
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                    widgets::text_input(
-                        ui,
-                        &mut self.ctx_domain_input,
-                        196.0,
-                        t!("browser-forensics.context.domain-placeholder").as_ref(),
-                        true,
-                        pal,
-                    );
-                    widgets::text_input(
-                        ui,
-                        &mut self.ctx_process_input,
-                        116.0,
-                        t!("browser-forensics.context.process-name").as_ref(),
-                        true,
-                        pal,
-                    );
-                    widgets::text_input(
-                        ui,
-                        &mut self.ctx_pid_input,
-                        78.0,
-                        t!("browser-forensics.context.pid").as_ref(),
-                        true,
-                        pal,
-                    );
-                    let can_q = !self.ctx_domain_input.trim().is_empty() && !self.loading;
+
+                    let mode_all_lbl = t!("browser-forensics.live.mode-all").to_string();
+                    let mode_watch_lbl = if self.watch_targets.is_empty() {
+                        t!("browser-forensics.live.mode-watch").to_string()
+                    } else {
+                        format!(
+                            "{} ({})",
+                            t!("browser-forensics.live.mode-watch"),
+                            self.watch_targets.len()
+                        )
+                    };
+                    let mode_items = [mode_all_lbl.as_str(), mode_watch_lbl.as_str()];
+                    if let Some(next_mode) =
+                        widgets::segmented_control(ui, &mode_items, usize::from(self.watch_only_mode), pal)
+                    {
+                        toggle_watch_mode = Some(next_mode == 1);
+                    }
+
+                    let (pause_ic, pause_lbl, pause_rest, pause_fg, pause_outline) = if self.stream_paused {
+                        let lbl = if self.paused_events.is_empty() {
+                            t!("browser-forensics.live.resume").to_string()
+                        } else {
+                            t!(
+                                "browser-forensics.live.resume-buffered",
+                                count = self.paused_events.len()
+                            )
+                            .to_string()
+                        };
+                        (
+                            Icon::Play,
+                            lbl,
+                            pal.warning.bg,
+                            pal.warning.fg,
+                            Some(pal.warning.border),
+                        )
+                    } else {
+                        (
+                            Icon::Pause,
+                            t!("browser-forensics.live.pause").to_string(),
+                            pal.bg_elev1,
+                            pal.fg_primary,
+                            Some(pal.border_ctrl),
+                        )
+                    };
                     if widgets::flat_button(
                         ui,
-                        Some(Icon::Search),
-                        t!("browser-forensics.context.query").as_ref(),
-                        pal.accent,
-                        pal.accent_hover(),
-                        pal.on_accent,
-                        None,
-                        can_q,
+                        Some(pause_ic),
+                        &pause_lbl,
+                        pause_rest,
+                        pal.hover,
+                        pause_fg,
+                        pause_outline,
+                        true,
                     )
                     .clicked()
-                        && can_q
                     {
-                        run_query = true;
+                        toggle_pause = true;
                     }
-                    if self.context_evidence.is_some()
+
+                    let src_opts = [
+                        t!("browser-forensics.live.src-all").to_string(),
+                        t!("browser-forensics.live.src-ext").to_string(),
+                        t!("browser-forensics.live.src-iframe").to_string(),
+                        t!("browser-forensics.live.src-redirect").to_string(),
+                        t!("browser-forensics.live.src-page").to_string(),
+                        t!("browser-forensics.live.src-error").to_string(),
+                    ];
+                    let cur_src = match self.req_source_filter {
+                        ReqSourceFilter::All => 0,
+                        ReqSourceFilter::Extension => 1,
+                        ReqSourceFilter::Subframe => 2,
+                        ReqSourceFilter::Redirect => 3,
+                        ReqSourceFilter::Page => 4,
+                        ReqSourceFilter::Error => 5,
+                    };
+                    if let Some(next_i) = widgets::dropdown(
+                        ui,
+                        "bf_req_src_dd",
+                        10,
+                        &mut self.open_menu,
+                        &src_opts,
+                        cur_src,
+                        104.0,
+                        pal,
+                    ) {
+                        self.req_source_filter = match next_i {
+                            1 => ReqSourceFilter::Extension,
+                            2 => ReqSourceFilter::Subframe,
+                            3 => ReqSourceFilter::Redirect,
+                            4 => ReqSourceFilter::Page,
+                            5 => ReqSourceFilter::Error,
+                            _ => ReqSourceFilter::All,
+                        };
+                        self.ext_events_dirty = true;
+                    }
+
+                    let type_opts = [
+                        t!("browser-forensics.live.type-all").to_string(),
+                        t!("browser-forensics.live.type-doc").to_string(),
+                        t!("browser-forensics.live.type-xhr").to_string(),
+                        t!("browser-forensics.live.type-script").to_string(),
+                        t!("browser-forensics.live.type-media").to_string(),
+                        t!("browser-forensics.live.type-other").to_string(),
+                    ];
+                    let cur_type = match self.req_type_filter {
+                        ReqTypeFilter::All => 0,
+                        ReqTypeFilter::DocFrame => 1,
+                        ReqTypeFilter::XhrFetch => 2,
+                        ReqTypeFilter::Script => 3,
+                        ReqTypeFilter::Media => 4,
+                        ReqTypeFilter::Other => 5,
+                    };
+                    if let Some(next_i) = widgets::dropdown(
+                        ui,
+                        "bf_req_type_dd",
+                        11,
+                        &mut self.open_menu,
+                        &type_opts,
+                        cur_type,
+                        104.0,
+                        pal,
+                    ) {
+                        self.req_type_filter = match next_i {
+                            1 => ReqTypeFilter::DocFrame,
+                            2 => ReqTypeFilter::XhrFetch,
+                            3 => ReqTypeFilter::Script,
+                            4 => ReqTypeFilter::Media,
+                            5 => ReqTypeFilter::Other,
+                            _ => ReqTypeFilter::All,
+                        };
+                        self.ext_events_dirty = true;
+                    }
+
+                    let resp = widgets::search_input(
+                        ui,
+                        &mut self.ext_events_search,
+                        210.0,
+                        t!("browser-forensics.events.search").as_ref(),
+                        pal,
+                    );
+                    if resp.changed() {
+                        self.ext_events_dirty = true;
+                    }
+
+                    if !self.extension_events.is_empty()
                         && widgets::flat_button(
                             ui,
-                            None,
-                            t!("browser-forensics.context.clear").as_ref(),
+                            Some(Icon::Trash),
+                            t!("browser-forensics.events.clear-btn").as_ref(),
                             pal.bg_elev1,
                             pal.hover,
                             pal.fg_secondary,
@@ -1393,75 +2840,169 @@ impl BrowserForensicsPageState {
                         )
                         .clicked()
                     {
-                        clear_query = true;
+                        clear_events = true;
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let resp = widgets::search_input(
+                    widgets::vsep(ui, pal);
+
+                    let q_open = self.query_panel_open || self.context_evidence.is_some();
+                    let (q_rest, q_fg, q_outline) = if q_open {
+                        (pal.selected.bg, pal.accent, Some(pal.selected.border))
+                    } else {
+                        (pal.bg_elev1, pal.fg_secondary, Some(pal.border_ctrl))
+                    };
+                    if widgets::flat_button(
+                        ui,
+                        Some(Icon::Shield),
+                        t!("browser-forensics.live.query-toggle").as_ref(),
+                        q_rest,
+                        pal.hover,
+                        q_fg,
+                        q_outline,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        toggle_query_panel = true;
+                    }
+                });
+
+                // 可折叠次级抽屉：离线域名综合归因查询 + 关注目标编辑
+                if self.query_panel_open || self.context_evidence.is_some() {
+                    ui.add_space(6.0);
+                    widgets::separator(ui, pal.border);
+                    ui.add_space(6.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                        let dom_resp = widgets::text_input(
                             ui,
-                            &mut self.ext_events_search,
-                            210.0,
-                            t!("browser-forensics.events.search").as_ref(),
+                            &mut self.ctx_domain_input,
+                            196.0,
+                            t!("browser-forensics.context.domain-placeholder").as_ref(),
+                            true,
                             pal,
                         );
-                        if resp.changed() {
-                            self.ext_events_dirty = true;
-                        }
-                    });
-                });
-
-                ui.add_space(6.0);
-
-                // Row 2: 关注目标下发（Helper Extension 实时监听域名/IP）
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                    ui.label(
-                        egui::RichText::new(t!("browser-forensics.watch.label").as_ref())
-                            .font(fonts::caption())
-                            .color(pal.fg_secondary),
-                    );
-                    widgets::text_input(
-                        ui,
-                        &mut self.watch_input,
-                        210.0,
-                        t!("browser-forensics.watch.placeholder").as_ref(),
-                        true,
-                        pal,
-                    );
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Check),
-                        t!("browser-forensics.watch.send").as_ref(),
-                        pal.bg_elev1,
-                        pal.hover,
-                        pal.accent,
-                        Some(pal.border_ctrl),
-                        !self.watch_input.trim().is_empty(),
-                    )
-                    .clicked()
-                        && !self.watch_input.trim().is_empty()
-                    {
-                        send_watch = true;
-                    }
-                    if !self.watch_targets.is_empty()
-                        && widgets::flat_button(
+                        let proc_resp = widgets::text_input(
                             ui,
-                            Some(Icon::X),
-                            t!("browser-forensics.watch.clear").as_ref(),
-                            pal.bg_elev1,
-                            pal.hover,
-                            pal.fg_secondary,
-                            Some(pal.border_ctrl),
+                            &mut self.ctx_process_input,
+                            116.0,
+                            t!("browser-forensics.context.process-name").as_ref(),
                             true,
+                            pal,
+                        );
+                        let pid_resp = widgets::text_input(
+                            ui,
+                            &mut self.ctx_pid_input,
+                            78.0,
+                            t!("browser-forensics.context.pid").as_ref(),
+                            true,
+                            pal,
+                        );
+                        let can_q = !self.ctx_domain_input.trim().is_empty() && !self.loading;
+                        let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (dom_resp.lost_focus() || proc_resp.lost_focus() || pid_resp.lost_focus())
+                            && enter_pressed
+                            && can_q
+                        {
+                            run_query = true;
+                        }
+                        if widgets::flat_button(
+                            ui,
+                            Some(Icon::Search),
+                            t!("browser-forensics.context.query").as_ref(),
+                            pal.accent,
+                            pal.accent_hover(),
+                            pal.on_accent,
+                            None,
+                            can_q,
                         )
                         .clicked()
-                    {
-                        clear_watch = true;
-                    }
-                    for dom in &self.watch_targets {
-                        widgets::badge(ui, dom, pal.info.fg, pal.info.bg, pal.info.border);
-                    }
-                });
+                            && can_q
+                        {
+                            run_query = true;
+                        }
+                        if self.context_evidence.is_some()
+                            && widgets::flat_button(
+                                ui,
+                                None,
+                                t!("browser-forensics.context.clear").as_ref(),
+                                pal.bg_elev1,
+                                pal.hover,
+                                pal.fg_secondary,
+                                Some(pal.border_ctrl),
+                                true,
+                            )
+                            .clicked()
+                        {
+                            clear_query = true;
+                        }
+                    });
+
+                    ui.add_space(6.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                        ui.label(
+                            egui::RichText::new(t!("browser-forensics.watch.label").as_ref())
+                                .font(fonts::caption())
+                                .color(pal.fg_secondary),
+                        );
+                        let watch_resp = widgets::text_input(
+                            ui,
+                            &mut self.watch_input,
+                            220.0,
+                            t!("browser-forensics.watch.placeholder").as_ref(),
+                            true,
+                            pal,
+                        );
+                        let can_send_watch = !self.watch_input.trim().is_empty();
+                        if watch_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can_send_watch {
+                            send_watch = true;
+                        }
+                        if widgets::flat_button(
+                            ui,
+                            Some(Icon::Check),
+                            t!("browser-forensics.watch.send").as_ref(),
+                            pal.bg_elev1,
+                            pal.hover,
+                            pal.accent,
+                            Some(pal.border_ctrl),
+                            can_send_watch,
+                        )
+                        .clicked()
+                            && can_send_watch
+                        {
+                            send_watch = true;
+                        }
+                        if !self.watch_targets.is_empty()
+                            && widgets::flat_button(
+                                ui,
+                                Some(Icon::X),
+                                t!("browser-forensics.watch.clear").as_ref(),
+                                pal.bg_elev1,
+                                pal.hover,
+                                pal.fg_secondary,
+                                Some(pal.border_ctrl),
+                                true,
+                            )
+                            .clicked()
+                        {
+                            clear_watch = true;
+                        }
+                        let rm_tip = t!("browser-forensics.watch.remove-tip");
+                        for (idx, dom) in self.watch_targets.iter().enumerate() {
+                            let b_resp = widgets::badge(ui, dom, pal.info.fg, pal.info.bg, pal.info.border);
+                            let click_resp = ui
+                                .interact(b_resp.rect, ui.id().with(("bf_watch_rm", idx)), egui::Sense::click())
+                                .on_hover_text(rm_tip.as_ref())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if click_resp.clicked() {
+                                remove_watch_idx = Some(idx);
+                            }
+                        }
+                    });
+                }
             })
             .response;
         let ppp = ui.ctx().pixels_per_point();
@@ -1469,31 +3010,61 @@ impl BrowserForensicsPageState {
         ui.painter()
             .hline(filter_resp.rect.x_range(), fy, egui::Stroke::new(1.0, pal.border));
 
-        if send_watch {
-            let mut next = self.watch_targets.clone();
-            for part in self.watch_input.split([',', ';', ' ']) {
-                let d = part.trim();
-                if !d.is_empty() && !next.iter().any(|x| x.eq_ignore_ascii_case(d)) {
-                    next.push(d.to_string());
-                }
+        if let Some(watch_only) = toggle_watch_mode {
+            self.watch_only_mode = watch_only;
+            if watch_only && self.watch_targets.is_empty() {
+                self.query_panel_open = true;
             }
-            match send_config(&next) {
-                Ok(()) => {
-                    self.watch_targets = next;
-                    self.watch_input.clear();
-                    self.last_feedback = Some(t!("browser-forensics.watch.send-success").to_string());
+            if let Err(e) = send_watch_config(&self.watch_targets, self.watch_only_mode) {
+                self.push_notice(NoticeKind::Error, e);
+            }
+            self.ext_events_dirty = true;
+        }
+        if toggle_pause {
+            let next_paused = !self.stream_paused;
+            self.set_stream_paused(next_paused);
+        }
+        if toggle_query_panel {
+            self.query_panel_open = !self.query_panel_open;
+        }
+        if send_watch {
+            let input = std::mem::take(&mut self.watch_input);
+            self.add_watch_target(&input);
+        }
+        if let Some(rm_idx) = remove_watch_idx {
+            if rm_idx < self.watch_targets.len() {
+                let mut next = self.watch_targets.clone();
+                let removed = next.remove(rm_idx);
+                match send_watch_config(&next, self.watch_only_mode) {
+                    Ok(()) => {
+                        self.watch_targets = next;
+                        self.ext_events_dirty = true;
+                        self.push_notice(
+                            NoticeKind::Success,
+                            t!("browser-forensics.watch.removed-one", domain = removed).to_string(),
+                        );
+                    }
+                    Err(e) => self.push_notice(NoticeKind::Error, e),
                 }
-                Err(e) => self.last_error = Some(e),
             }
         }
         if clear_watch {
-            match send_config(&[]) {
+            match send_watch_config(&[], false) {
                 Ok(()) => {
                     self.watch_targets.clear();
-                    self.last_feedback = Some(t!("browser-forensics.watch.clear-success").to_string());
+                    self.watch_only_mode = false;
+                    self.ext_events_dirty = true;
+                    self.push_notice(
+                        NoticeKind::Success,
+                        t!("browser-forensics.watch.clear-success").to_string(),
+                    );
                 }
-                Err(e) => self.last_error = Some(e),
+                Err(e) => self.push_notice(NoticeKind::Error, e),
             }
+        }
+        if clear_events {
+            self.clear_extension_events();
+            self.push_notice(NoticeKind::Info, t!("browser-forensics.events.cleared-msg").to_string());
         }
         if run_query {
             let domain = self.ctx_domain_input.trim().to_string();
@@ -1507,7 +3078,9 @@ impl BrowserForensicsPageState {
             self.domain_attributions.clear();
         }
 
-        // 上下文归因证据摘要卡片（有查询/恶意连接结果时显示）
+        // 上下文归因证据摘要卡片（展示标签页、可疑/源码命中扩展、导航跳转链、历史与下载命中明细）
+        let mut jump_to_ext: Option<(String, String)> = None;
+        let mut watch_evidence_domain: Option<String> = None;
         if let Some(ref ev) = self.context_evidence {
             egui::Frame::new()
                 .fill(pal.bg_base)
@@ -1556,32 +3129,260 @@ impl BrowserForensicsPageState {
                             if !ev.navigation_chain.is_empty() {
                                 widgets::badge(
                                     ui,
-                                    &format!("{} {}", t!("browser-forensics.context.navigation-chain"), ev.navigation_chain.len()),
+                                    &format!(
+                                        "{} {}",
+                                        t!("browser-forensics.context.navigation-chain"),
+                                        ev.navigation_chain.len()
+                                    ),
                                     pal.info.fg,
                                     pal.info.bg,
                                     pal.info.border,
                                 );
                             }
+                            if !self
+                                .watch_targets
+                                .iter()
+                                .any(|w| w.eq_ignore_ascii_case(ev.domain.trim()))
+                                && widgets::ghost_action_button(
+                                    ui,
+                                    t!("browser-forensics.events.pivot-watch").as_ref(),
+                                    pal.accent,
+                                    pal,
+                                )
+                                .clicked()
+                            {
+                                watch_evidence_domain = Some(ev.domain.clone());
+                            }
                         });
 
-                        if !self.domain_attributions.is_empty() {
+                        let copy_hint = t!("common.click-copy");
+                        let mut any_offline_hit = !ev.navigation_chain.is_empty() || !ev.downloads.is_empty();
+
+                        // 1) 当前打开标签页命中
+                        let mut matched_tabs: Vec<(&str, &str, &str)> = Vec::new();
+                        for da in &self.domain_attributions {
+                            for tb in &da.related_tabs {
+                                matched_tabs.push((&da.profile, &tb.title, &tb.url));
+                            }
+                        }
+                        if !matched_tabs.is_empty() {
+                            any_offline_hit = true;
                             ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                for da in &self.domain_attributions {
-                                    for m in &da.matching_extensions {
-                                        widgets::badge(
-                                            ui,
-                                            &m.name,
-                                            pal.danger.fg,
-                                            pal.danger.bg,
-                                            pal.danger.border,
+                            for (prof, title, url) in matched_tabs.iter().take(4) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    widgets::badge(
+                                        ui,
+                                        &format!("{} · {}", t!("browser-forensics.tabs"), prof),
+                                        pal.success.fg,
+                                        pal.success.bg,
+                                        pal.success.border,
+                                    );
+                                    if !title.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(*title)
+                                                .font(fonts::caption())
+                                                .color(pal.fg_secondary),
                                         );
                                     }
+                                    let r = ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(*url)
+                                                .font(fonts::mono_caption())
+                                                .color(pal.fg_primary),
+                                        )
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                    );
+                                    if r.clicked() {
+                                        ui.ctx().copy_text((*url).to_string());
+                                    }
+                                    r.on_hover_text(copy_hint.as_ref())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                });
+                            }
+                        }
+
+                        // 2) 匹配扩展（按 源码命中 > 侧载/风险标注 > 宽泛权限 排序并去重）
+                        let mut seen_ext = HashSet::new();
+                        let mut matched_exts = Vec::new();
+                        for da in &self.domain_attributions {
+                            for m in &da.matching_extensions {
+                                if seen_ext.insert(m.id.clone()) {
+                                    let has_src = m.matched_patterns.iter().any(|p| p.starts_with("source:"));
+                                    matched_exts.push((has_src, m));
+                                }
+                            }
+                        }
+                        matched_exts.sort_by(|a, b| {
+                            b.0.cmp(&a.0)
+                                .then_with(|| b.1.risk_flags.len().cmp(&a.1.risk_flags.len()))
+                        });
+                        if !matched_exts.is_empty() {
+                            if matched_exts.iter().any(|(src, _)| *src) {
+                                any_offline_hit = true;
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}:",
+                                        t!("browser-forensics.context.matching-extensions")
+                                    ))
+                                    .font(fonts::caption())
+                                    .color(pal.fg_secondary),
+                                );
+                                let cap = 6usize;
+                                for &(has_src, m) in matched_exts.iter().take(cap) {
+                                    let pat_summary = m
+                                        .matched_patterns
+                                        .iter()
+                                        .find(|p| p.starts_with("source:"))
+                                        .or_else(|| m.matched_patterns.first())
+                                        .map(|s| s.as_str())
+                                        .unwrap_or("");
+                                    let chip_lbl = if pat_summary.is_empty() {
+                                        m.name.clone()
+                                    } else {
+                                        format!("{} ({})", m.name, pat_summary)
+                                    };
+                                    let role = if has_src {
+                                        pal.danger
+                                    } else if !m.risk_flags.is_empty() {
+                                        pal.warning
+                                    } else {
+                                        pal.neutral
+                                    };
+                                    let b_resp = widgets::badge(ui, &chip_lbl, role.fg, role.bg, role.border);
+                                    let c_resp = ui
+                                        .interact(
+                                            b_resp.rect,
+                                            ui.id().with(("bf_ev_ext", m.id.as_str())),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_text(t!("browser-forensics.events.pivot-ext").as_ref())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if c_resp.clicked() {
+                                        jump_to_ext = Some((m.id.clone(), m.name.clone()));
+                                    }
+                                }
+                                if matched_exts.len() > cap {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            t!(
+                                                "browser-forensics.events.ext-overflow",
+                                                count = matched_exts.len() - cap
+                                            )
+                                            .as_ref(),
+                                        )
+                                        .font(fonts::caption())
+                                        .color(pal.fg_tertiary),
+                                    );
                                 }
                             });
                         }
+
+                        // 3) 导航跳转链明细
+                        if !ev.navigation_chain.is_empty() {
+                            ui.add_space(6.0);
+                            for node in ev.navigation_chain.iter().take(4) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let tag = if !node.qualifiers.is_empty() {
+                                        node.qualifiers.join("+")
+                                    } else {
+                                        node.transition.clone().unwrap_or_else(|| "NAV".to_string())
+                                    };
+                                    widgets::badge(ui, &tag, pal.info.fg, pal.info.bg, pal.info.border);
+                                    let r = ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&node.url)
+                                                .font(fonts::mono_caption())
+                                                .color(pal.fg_primary),
+                                        )
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                    );
+                                    if r.clicked() {
+                                        ui.ctx().copy_text(node.url.clone());
+                                    }
+                                    r.on_hover_text(copy_hint.as_ref())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                });
+                            }
+                        }
+
+                        // 4) 关联浏览历史明细
+                        let mut matched_hist = Vec::new();
+                        for da in &self.domain_attributions {
+                            for h in &da.related_history {
+                                matched_hist.push((&da.profile, &h.visit_time, &h.url));
+                            }
+                        }
+                        if !matched_hist.is_empty() {
+                            any_offline_hit = true;
+                            ui.add_space(6.0);
+                            for (prof, vt, url) in matched_hist.iter().take(3) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    widgets::badge(
+                                        ui,
+                                        &format!("{} · {}", t!("browser-forensics.history"), prof),
+                                        pal.neutral.fg,
+                                        pal.neutral.bg,
+                                        pal.neutral.border,
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format_rfc3339(vt))
+                                            .font(fonts::mono_caption())
+                                            .color(pal.fg_tertiary),
+                                    );
+                                    let r = ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(*url)
+                                                .font(fonts::mono_caption())
+                                                .color(pal.fg_primary),
+                                        )
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                    );
+                                    if r.clicked() {
+                                        ui.ctx().copy_text((*url).to_string());
+                                    }
+                                    r.on_hover_text(copy_hint.as_ref())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                });
+                            }
+                        }
+
+                        if !any_offline_hit {
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(t!("browser-forensics.events.offline-no-hit").as_ref())
+                                        .font(fonts::caption())
+                                        .color(pal.fg_tertiary),
+                                )
+                                .wrap(),
+                            );
+                        }
                     });
                 });
+        }
+
+        if let Some(dom) = watch_evidence_domain {
+            self.add_watch_target(&dom);
+        }
+        if let Some((ext_id, ext_name)) = jump_to_ext {
+            self.active_tab = SubTab::Extensions;
+            if self.extensions.iter().any(|e| e.id == ext_id) {
+                self.selected_ext_id = Some(ext_id);
+                self.detail_visible = true;
+            } else {
+                self.search = ext_name;
+                self.ext_dirty = true;
+            }
         }
 
         widgets::separator(ui, pal.border);
@@ -1591,18 +3392,41 @@ impl BrowserForensicsPageState {
             self.rebuild_ext_event_rows();
         }
         if self.ext_event_rows.is_empty() {
-            let title = if self.extension_events.is_empty() {
-                t!("browser-forensics.events.empty")
+            let live_ready = self.ext_conn_status.connected || matches!(self.cdp_state, CdpUiState::Running { .. });
+            let (title, hint) = if !self.extension_events.is_empty() {
+                (
+                    t!("browser-forensics.events.no-match"),
+                    t!("browser-forensics.events.no-match-hint"),
+                )
+            } else if live_ready {
+                let t_key = if !self.watch_only_mode || self.watch_targets.is_empty() {
+                    t!("browser-forensics.events.empty-online")
+                } else {
+                    t!("browser-forensics.events.empty-online-filtered")
+                };
+                (t_key, t!("browser-forensics.events.empty-online-hint"))
             } else {
-                t!("browser-forensics.events.no-match")
+                (
+                    t!("browser-forensics.events.empty-offline"),
+                    t!("browser-forensics.events.empty-offline-hint"),
+                )
             };
-            render_empty_state(ui, title.as_ref(), t!("browser-forensics.empty.hint").as_ref(), pal);
+            render_empty_state(ui, title.as_ref(), hint.as_ref(), pal);
             return;
         }
 
+        self.ext_events_shell.selected = self
+            .selected_event_seq
+            .and_then(|seq| self.ext_event_rows.iter().position(|r| r.seq == seq));
+
         let rows = &self.ext_event_rows;
-        let mut copy_url: Option<String> = None;
+        let mut copy_text: Option<String> = None;
+        let mut ctx_pivot_domain: Option<String> = None;
+        let mut ctx_watch_domain: Option<String> = None;
         let lbl_copy = t!("common.copy").to_string();
+        let lbl_copy_src = t!("browser-forensics.events.copy-source").to_string();
+        let lbl_pivot_q = t!("browser-forensics.events.pivot-query").to_string();
+        let lbl_pivot_w = t!("browser-forensics.events.pivot-watch").to_string();
 
         let out = self.ext_events_shell.show(
             ui,
@@ -1613,6 +3437,8 @@ impl BrowserForensicsPageState {
                     Some(pal.selected.bg)
                 } else if r.level == AttributionLevel::Confirmed {
                     Some(pal.danger.bg)
+                } else if r.is_watch_hit {
+                    Some(pal.warning.bg)
                 } else {
                     None
                 };
@@ -1636,10 +3462,39 @@ impl BrowserForensicsPageState {
                         table::paint_row_bg(ui, bg);
                     }
                     table::cell_pad(ui);
-                    let role = if r.level == AttributionLevel::Confirmed {
-                        pal.danger
+                    table::cell_label(ui, &r.rtype_short, pal.fg_secondary);
+                });
+                let (_, res_resp) = row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    let col = if r.has_error {
+                        pal.danger.fg
+                    } else if r.result_text == "-" {
+                        pal.fg_tertiary
                     } else {
-                        pal.neutral
+                        pal.fg_secondary
+                    };
+                    table::cell_mono_label(ui, &r.result_text, col);
+                });
+                let _ = table::row_hover(res_resp, &r.result_text);
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    let role = match r.badge_kind {
+                        ReqBadgeKind::Extension | ReqBadgeKind::Error => pal.danger,
+                        ReqBadgeKind::Subframe => pal.warning,
+                        ReqBadgeKind::Redirect => pal.info,
+                        ReqBadgeKind::Page | ReqBadgeKind::Browser => {
+                            if r.is_watch_hit {
+                                pal.warning
+                            } else {
+                                pal.neutral
+                            }
+                        }
                     };
                     widgets::badge(ui, &r.status_text, role.fg, role.bg, role.border);
                 });
@@ -1662,8 +3517,25 @@ impl BrowserForensicsPageState {
             },
             |ui, idx| {
                 if ui.button(&lbl_copy).clicked() {
-                    copy_url = Some(rows[idx].url.clone());
+                    copy_text = Some(rows[idx].url.clone());
                     ui.close();
+                }
+                if let Some(ref src) = rows[idx].copy_source {
+                    if ui.button(&lbl_copy_src).clicked() {
+                        copy_text = Some(src.clone());
+                        ui.close();
+                    }
+                }
+                if let Some(host) = extract_host_from_url(&rows[idx].url) {
+                    ui.separator();
+                    if ui.button(&lbl_pivot_q).clicked() {
+                        ctx_pivot_domain = Some(host.clone());
+                        ui.close();
+                    }
+                    if ui.button(&lbl_pivot_w).clicked() {
+                        ctx_watch_domain = Some(host);
+                        ui.close();
+                    }
                 }
             },
         );
@@ -1674,12 +3546,292 @@ impl BrowserForensicsPageState {
         if out.persist_dirty || out.sort_changed {
             self.ext_events_shell.save_table_state(&ctx.app_dirs.config_dir());
         }
-        if let Some(u) = copy_url {
-            ui.ctx().copy_text(u);
+        if let Some(idx) = out.clicked.or(out.activated) {
+            let seq = self.ext_event_rows[idx].seq;
+            if out.clicked.is_some() && self.selected_event_seq == Some(seq) && self.detail_visible {
+                self.selected_event_seq = None;
+                self.detail_visible = false;
+            } else {
+                self.selected_event_seq = Some(seq);
+                self.detail_visible = true;
+            }
+        }
+        if let Some(idx) = out.secondary_clicked {
+            self.selected_event_seq = Some(self.ext_event_rows[idx].seq);
+            self.detail_visible = true;
+        }
+        if let Some(txt) = copy_text {
+            ui.ctx().copy_text(txt);
+        }
+        if let Some(host) = ctx_watch_domain {
+            self.add_watch_target(&host);
+        }
+        if let Some(host) = ctx_pivot_domain {
+            self.query_panel_open = true;
+            self.ctx_domain_input = host.clone();
+            let proc_name = self.ctx_process_input.trim().to_string();
+            let pid = self.ctx_pid_input.trim().parse::<u32>().unwrap_or(0);
+            let browser = self.selected_browser;
+            self.trigger_context_attribution(ctx, rt, host, None, proc_name, pid, None, browser);
         }
     }
 
-    // ── Tab 2: 扩展清单 ─────────────────────────────────────
+    // ── Tab 2: 实时连接（系统层浏览器 TCP/UDP/QUIC ↔ 请求远端 IP / SNI / DoH 关联）──
+
+    fn render_live_connections_tab(&mut self, ui: &mut egui::Ui, ctx: &AppContext, pal: &Palette) {
+        let mut toggle_browser_scope: Option<bool> = None;
+        let mut toggle_hist_scope: Option<bool> = None;
+        let mut toggle_pause = false;
+
+        egui::Frame::new()
+            .fill(pal.bg_subtle)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+
+                    let all_b_lbl = t!("browser-forensics.live.conn-all-browsers").to_string();
+                    let cur_b_lbl = format!(
+                        "{} ({})",
+                        t!("browser-forensics.live.conn-cur-browser"),
+                        self.selected_browser.display_name()
+                    );
+                    let b_opts = [all_b_lbl.as_str(), cur_b_lbl.as_str()];
+                    let b_idx = usize::from(!self.conn_all_browsers);
+                    if let Some(next_i) = widgets::segmented_control(ui, &b_opts, b_idx, pal) {
+                        toggle_browser_scope = Some(next_i == 0);
+                    }
+
+                    let act_lbl = t!("browser-forensics.live.conn-active-only").to_string();
+                    let hist_lbl = t!("browser-forensics.live.conn-with-history").to_string();
+                    let h_opts = [act_lbl.as_str(), hist_lbl.as_str()];
+                    if let Some(next_i) =
+                        widgets::segmented_control(ui, &h_opts, usize::from(self.conn_include_history), pal)
+                    {
+                        toggle_hist_scope = Some(next_i == 1);
+                    }
+
+                    let (p_ic, p_lbl, p_rest, p_fg, p_outline) = if self.conn_paused {
+                        (
+                            Icon::Play,
+                            t!("browser-forensics.live.resume").to_string(),
+                            pal.warning.bg,
+                            pal.warning.fg,
+                            Some(pal.warning.border),
+                        )
+                    } else {
+                        (
+                            Icon::Pause,
+                            t!("browser-forensics.live.pause").to_string(),
+                            pal.bg_elev1,
+                            pal.fg_primary,
+                            Some(pal.border_ctrl),
+                        )
+                    };
+                    if widgets::flat_button(ui, Some(p_ic), &p_lbl, p_rest, pal.hover, p_fg, p_outline, true).clicked()
+                    {
+                        toggle_pause = true;
+                    }
+
+                    let resp = widgets::search_input(
+                        ui,
+                        &mut self.conn_search,
+                        250.0,
+                        t!("browser-forensics.live.conn-search").as_ref(),
+                        pal,
+                    );
+                    if resp.changed() {
+                        self.live_conns_dirty = true;
+                    }
+                });
+            });
+        widgets::separator(ui, pal.border);
+
+        if let Some(all_b) = toggle_browser_scope {
+            self.conn_all_browsers = all_b;
+            self.live_conns_dirty = true;
+        }
+        if let Some(inc_h) = toggle_hist_scope {
+            self.conn_include_history = inc_h;
+            self.live_conns_dirty = true;
+        }
+        if toggle_pause {
+            self.conn_paused = !self.conn_paused;
+        }
+
+        if self.live_conns_dirty {
+            self.rebuild_live_conn_rows();
+        }
+        if self.live_conn_rows.is_empty() {
+            let (title, hint) = if self.browser_conns.is_empty() {
+                (
+                    t!("browser-forensics.live.conn-empty"),
+                    t!("browser-forensics.live.conn-empty-hint"),
+                )
+            } else {
+                (
+                    t!("browser-forensics.empty.no-match"),
+                    t!("browser-forensics.events.no-match-hint"),
+                )
+            };
+            render_empty_state(ui, title.as_ref(), hint.as_ref(), pal);
+            return;
+        }
+
+        self.live_conns_shell.selected = self
+            .selected_conn_key
+            .as_ref()
+            .and_then(|k| self.live_conn_rows.iter().position(|r| &r.key == k));
+
+        let rows = &self.live_conn_rows;
+        let lbl_copy = t!("common.copy").to_string();
+        let lbl_pivot_q = t!("browser-forensics.events.pivot-query").to_string();
+        let lbl_pivot_w = t!("browser-forensics.events.pivot-watch").to_string();
+        let mut copy_text: Option<String> = None;
+        let mut pivot_target: Option<String> = None;
+        let mut watch_target: Option<String> = None;
+
+        let out = self.live_conns_shell.show(
+            ui,
+            rows.len(),
+            |row, rctx| {
+                let r = &rows[rctx.index];
+                let row_bg = if rctx.selected {
+                    Some(pal.selected.bg)
+                } else if r.owner_kind == ConnOwnerKind::Extension {
+                    Some(pal.danger.bg)
+                } else if r.owner_kind == ConnOwnerKind::Unmatched {
+                    Some(pal.warning.bg)
+                } else {
+                    None
+                };
+
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_mono_label(ui, &r.d_proc, pal.fg_secondary);
+                });
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_mono_label(ui, &r.d_proto, pal.fg_tertiary);
+                });
+                let (_, rem_resp) = row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    table::cell_mono_label(ui, &r.d_remote, pal.fg_primary);
+                });
+                let _ = table::row_hover(rem_resp, &r.hover_tip);
+                row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    let role = conn_state_role(r.state, r.is_current, pal);
+                    widgets::badge(ui, &r.d_state, role.fg, role.bg, role.border);
+                });
+                let (_, dom_resp) = row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    let col = if r.d_domain == "-" {
+                        pal.fg_tertiary
+                    } else {
+                        pal.fg_primary
+                    };
+                    table::cell_mono_label(ui, &r.d_domain, col);
+                });
+                let _ = table::row_hover(dom_resp, &r.d_domain);
+                let (_, own_resp) = row.col(|ui| {
+                    if let Some(bg) = row_bg {
+                        table::paint_row_bg(ui, bg);
+                    }
+                    table::cell_pad(ui);
+                    match r.owner_kind {
+                        ConnOwnerKind::Extension => {
+                            widgets::badge(ui, &r.d_owner, pal.danger.fg, pal.danger.bg, pal.danger.border);
+                        }
+                        ConnOwnerKind::DohTunnel => {
+                            widgets::badge(ui, &r.d_owner, pal.info.fg, pal.info.bg, pal.info.border);
+                        }
+                        ConnOwnerKind::Unmatched => {
+                            table::cell_label(ui, &r.d_owner, pal.warning.fg);
+                        }
+                        ConnOwnerKind::TabOrPage => {
+                            table::cell_label(ui, &r.d_owner, pal.fg_primary);
+                        }
+                        ConnOwnerKind::None => {
+                            table::cell_label(ui, &r.d_owner, pal.fg_tertiary);
+                        }
+                    }
+                });
+                let _ = table::row_hover(own_resp, &r.hover_tip);
+            },
+            |ui, idx| {
+                let r = &rows[idx];
+                if ui.button(&lbl_copy).clicked() {
+                    copy_text = Some(r.d_remote.clone());
+                    ui.close();
+                }
+                let target = if r.d_domain != "-" && !r.d_domain.starts_with("DoH ") {
+                    r.d_domain.split_whitespace().next().unwrap_or(&r.remote_ip).to_string()
+                } else {
+                    r.remote_ip.clone()
+                };
+                if !target.is_empty() {
+                    ui.separator();
+                    if ui.button(&lbl_pivot_q).clicked() {
+                        pivot_target = Some(target.clone());
+                        ui.close();
+                    }
+                    if ui.button(&lbl_pivot_w).clicked() {
+                        watch_target = Some(target);
+                        ui.close();
+                    }
+                }
+            },
+        );
+
+        if out.sort_changed {
+            self.live_conns_dirty = true;
+        }
+        if out.persist_dirty || out.sort_changed {
+            self.live_conns_shell.save_table_state(&ctx.app_dirs.config_dir());
+        }
+        if let Some(idx) = out.clicked.or(out.activated) {
+            let key = self.live_conn_rows[idx].key.clone();
+            if out.clicked.is_some() && self.selected_conn_key.as_ref() == Some(&key) && self.detail_visible {
+                self.selected_conn_key = None;
+                self.detail_visible = false;
+            } else {
+                self.selected_conn_key = Some(key);
+                self.detail_visible = true;
+            }
+        }
+        if let Some(idx) = out.secondary_clicked {
+            self.selected_conn_key = Some(self.live_conn_rows[idx].key.clone());
+            self.detail_visible = true;
+        }
+        if let Some(t_copy) = copy_text {
+            ui.ctx().copy_text(t_copy);
+        }
+        if let Some(w_dom) = watch_target {
+            self.add_watch_target(&w_dom);
+        }
+        if let Some(p_dom) = pivot_target {
+            self.pending_pivot_query = Some(p_dom);
+        }
+    }
+
+    // ── Tab 3: 扩展清单 ─────────────────────────────────────
 
     fn render_extensions_tab(&mut self, ui: &mut egui::Ui, ctx: &AppContext, pal: &Palette) {
         // 筛选工具条（bg_subtle + 统一 30px 搜索框与筛选胶囊）
@@ -1889,14 +4041,10 @@ impl BrowserForensicsPageState {
 
     // ── Tab 3: 历史记录 + 时间锚点归因 ──────────────────────
 
-    fn render_history_tab(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &AppContext,
-        rt: &tokio::runtime::Handle,
-        pal: &Palette,
-    ) {
+    fn render_history_tab(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle, pal: &Palette) {
         let mut run_attr = false;
+        let mut range_changed = false;
+        let mut clear_attr = false;
         egui::Frame::new()
             .fill(pal.bg_subtle)
             .inner_margin(egui::Margin::symmetric(12, 8))
@@ -1926,12 +4074,16 @@ impl BrowserForensicsPageState {
                         108.0,
                         pal,
                     ) {
-                        self.history_range = match next_i {
+                        let next_range = match next_i {
                             1 => HistoryRange::OneHour,
                             2 => HistoryRange::OneDay,
                             3 => HistoryRange::SevenDays,
                             _ => HistoryRange::All,
                         };
+                        if next_range != self.history_range {
+                            self.history_range = next_range;
+                            range_changed = true;
+                        }
                     }
 
                     let resp = widgets::search_input(
@@ -1955,7 +4107,11 @@ impl BrowserForensicsPageState {
                             .font(fonts::caption())
                             .color(pal.fg_secondary),
                     );
-                    widgets::text_input(ui, &mut self.anchor_time_input, 196.0, "RFC3339", true, pal);
+                    let anchor_resp = widgets::text_input(ui, &mut self.anchor_time_input, 196.0, "RFC3339", true, pal);
+                    let can_attr = !self.loading && self.selected_profile.is_some();
+                    if anchor_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can_attr {
+                        run_attr = true;
+                    }
                     if widgets::flat_button(
                         ui,
                         None,
@@ -1970,7 +4126,6 @@ impl BrowserForensicsPageState {
                     {
                         self.anchor_time_input = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
                     }
-                    let can_attr = !self.loading && self.selected_profile.is_some();
                     if widgets::flat_button(
                         ui,
                         Some(Icon::Shield),
@@ -1986,38 +4141,34 @@ impl BrowserForensicsPageState {
                     {
                         run_attr = true;
                     }
+                    if self.history_attribution.is_some()
+                        && widgets::flat_button(
+                            ui,
+                            None,
+                            t!("browser-forensics.context.clear").as_ref(),
+                            pal.bg_elev1,
+                            pal.hover,
+                            pal.fg_secondary,
+                            Some(pal.border_ctrl),
+                            true,
+                        )
+                        .clicked()
+                    {
+                        clear_attr = true;
+                    }
                 });
             });
 
-        if run_attr {
-            if let Some(profile_name) = self.selected_profile.clone() {
-                match chrono::DateTime::parse_from_rfc3339(self.anchor_time_input.trim()) {
-                    Ok(dt) => {
-                        self.loading = true;
-                        let tx = self.msg_tx.clone();
-                        let ctx_c = ctx.clone();
-                        let browser = self.selected_browser;
-                        let target = dt.to_utc();
-                        rt.spawn(async move {
-                            let svc = BrowserForensicsService { ctx: &ctx_c };
-                            match svc.attribute_history(browser, &profile_name, target).await {
-                                Ok(attr) => {
-                                    let _ = tx.send(BrowserForensicsMsg::HistoryAttribution(attr));
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(BrowserForensicsMsg::Error(e.to_string()));
-                                }
-                            }
-                        });
-                    }
-                    Err(e) => self.last_error = Some(e.to_string()),
-                }
-            }
+        if range_changed && !self.history.is_empty() {
+            self.trigger_scan_history_only(ctx, rt);
+        }
+        if clear_attr {
+            self.history_attribution = None;
         }
 
-        // 时间锚点归因结果卡（Immediate / Nearby / Recent）
+        // 时间锚点归因结果卡（Immediate / Nearby / Recent + 导航链）
         if let Some(ref attr) = self.history_attribution {
-            if !attr.recent_browser_activity.is_empty() {
+            if !attr.recent_browser_activity.is_empty() || !attr.navigation_chain.is_empty() {
                 egui::Frame::new()
                     .fill(pal.bg_base)
                     .inner_margin(egui::Margin::symmetric(12, 6))
@@ -2026,12 +4177,14 @@ impl BrowserForensicsPageState {
                             ui.set_min_width(ui.available_width());
                             egui::ScrollArea::vertical()
                                 .id_salt("bf_hist_attr_scroll")
-                                .max_height(120.0)
+                                .max_height(136.0)
                                 .show(ui, |ui| {
                                     for a in attr.recent_browser_activity.iter().take(20) {
                                         ui.horizontal(|ui| {
                                             let (lbl, role) = match a.tier {
-                                                TimeTier::Immediate => (t!("browser-forensics.tier-immediate"), pal.danger),
+                                                TimeTier::Immediate => {
+                                                    (t!("browser-forensics.tier-immediate"), pal.danger)
+                                                }
                                                 TimeTier::Nearby => (t!("browser-forensics.tier-nearby"), pal.warning),
                                                 TimeTier::Recent => (t!("browser-forensics.tier-recent"), pal.info),
                                             };
@@ -2050,6 +4203,27 @@ impl BrowserForensicsPageState {
                                                 .truncate(),
                                             );
                                         });
+                                    }
+                                    if !attr.navigation_chain.is_empty() {
+                                        ui.add_space(4.0);
+                                        for node in attr.navigation_chain.iter().take(8) {
+                                            ui.horizontal(|ui| {
+                                                let tag = if !node.qualifiers.is_empty() {
+                                                    node.qualifiers.join("+")
+                                                } else {
+                                                    node.transition.clone().unwrap_or_else(|| "NAV".to_string())
+                                                };
+                                                widgets::badge(ui, &tag, pal.info.fg, pal.info.bg, pal.info.border);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&node.url)
+                                                            .font(fonts::mono_table())
+                                                            .color(pal.fg_primary),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            });
+                                        }
                                     }
                                 });
                         });
@@ -2074,7 +4248,11 @@ impl BrowserForensicsPageState {
 
         let rows = &self.history_rows;
         let lbl_copy = t!("common.copy").to_string();
+        let lbl_anchor = t!("browser-forensics.detail.anchor-this-time").to_string();
+        let lbl_pivot_q = t!("browser-forensics.events.pivot-query").to_string();
         let mut copy_url: Option<String> = None;
+        let mut anchor_override: Option<String> = None;
+        let mut pivot_domain: Option<String> = None;
 
         let out = self.history_shell.show(
             ui,
@@ -2111,6 +4289,16 @@ impl BrowserForensicsPageState {
                     copy_url = Some(rows[idx].url.clone());
                     ui.close();
                 }
+                if !rows[idx].raw_visit_time.is_empty() && ui.button(&lbl_anchor).clicked() {
+                    anchor_override = Some(rows[idx].raw_visit_time.clone());
+                    ui.close();
+                }
+                if let Some(host) = extract_host_from_url(&rows[idx].url) {
+                    if ui.button(&lbl_pivot_q).clicked() {
+                        pivot_domain = Some(host);
+                        ui.close();
+                    }
+                }
             },
         );
 
@@ -2120,8 +4308,45 @@ impl BrowserForensicsPageState {
         if out.persist_dirty || out.sort_changed {
             self.history_shell.save_table_state(&ctx.app_dirs.config_dir());
         }
+        if let Some(idx) = out.activated {
+            if !self.history_rows[idx].raw_visit_time.is_empty() {
+                anchor_override = Some(self.history_rows[idx].raw_visit_time.clone());
+            }
+        }
+        if let Some(ts) = anchor_override {
+            self.anchor_time_input = ts;
+            run_attr = true;
+        }
+        if run_attr {
+            if let Some(profile_name) = self.selected_profile.clone() {
+                match chrono::DateTime::parse_from_rfc3339(self.anchor_time_input.trim()) {
+                    Ok(dt) => {
+                        self.loading = true;
+                        let tx = self.msg_tx.clone();
+                        let ctx_c = ctx.clone();
+                        let browser = self.selected_browser;
+                        let target = dt.to_utc();
+                        rt.spawn(async move {
+                            let svc = BrowserForensicsService { ctx: &ctx_c };
+                            match svc.attribute_history(browser, &profile_name, target).await {
+                                Ok(attr) => {
+                                    let _ = tx.send(BrowserForensicsMsg::HistoryAttribution(attr));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(BrowserForensicsMsg::Error(e.to_string()));
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => self.push_notice(NoticeKind::Error, e.to_string()),
+                }
+            }
+        }
         if let Some(u) = copy_url {
             ui.ctx().copy_text(u);
+        }
+        if let Some(host) = pivot_domain {
+            self.pending_pivot_query = Some(host);
         }
     }
 
@@ -2291,7 +4516,11 @@ impl BrowserForensicsPageState {
         let rows = &self.tab_rows;
         let lbl_active = t!("browser-forensics.col.active").to_string();
         let lbl_copy = t!("common.copy").to_string();
+        let lbl_pivot_q = t!("browser-forensics.events.pivot-query").to_string();
+        let lbl_pivot_w = t!("browser-forensics.events.pivot-watch").to_string();
         let mut copy_url: Option<String> = None;
+        let mut pivot_domain: Option<String> = None;
+        let mut watch_domain: Option<String> = None;
 
         let out = self.tab_shell.show(
             ui,
@@ -2337,6 +4566,17 @@ impl BrowserForensicsPageState {
                     copy_url = Some(rows[idx].url.clone());
                     ui.close();
                 }
+                if let Some(host) = extract_host_from_url(&rows[idx].url) {
+                    ui.separator();
+                    if ui.button(&lbl_pivot_q).clicked() {
+                        pivot_domain = Some(host.clone());
+                        ui.close();
+                    }
+                    if ui.button(&lbl_pivot_w).clicked() {
+                        watch_domain = Some(host);
+                        ui.close();
+                    }
+                }
             },
         );
 
@@ -2349,6 +4589,12 @@ impl BrowserForensicsPageState {
         if let Some(u) = copy_url {
             ui.ctx().copy_text(u);
         }
+        if let Some(host) = watch_domain {
+            self.add_watch_target(&host);
+        }
+        if let Some(host) = pivot_domain {
+            self.pending_pivot_query = Some(host);
+        }
     }
 
     // ── 详情面板（右/底停靠） ───────────────────────────────
@@ -2356,11 +4602,582 @@ impl BrowserForensicsPageState {
     pub fn render_detail_panel(&mut self, ui: &mut egui::Ui) {
         let pal = dtheme::palette();
         match self.active_tab {
+            SubTab::ContextAttribution => self.render_event_detail(ui, &pal),
+            SubTab::LiveConnections => self.render_live_conn_detail(ui, &pal),
             SubTab::Extensions => self.render_extension_detail(ui, &pal),
             SubTab::Downloads => self.render_download_detail(ui, &pal),
             _ => {
                 self.detail_visible = false;
             }
+        }
+    }
+
+    fn render_live_conn_detail(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let Some(conn) = self
+            .selected_conn_key
+            .as_ref()
+            .and_then(|k| self.browser_conns.iter().find(|c| LiveConnKey::of(c) == *k))
+            .cloned()
+        else {
+            self.detail_visible = false;
+            return;
+        };
+
+        let is_bottom = self.detail_dock == DetailDock::Bottom;
+        let (dock_icon, dock_tip_key) = match self.detail_dock {
+            DetailDock::Right => (Icon::PanelLeft, "network.toolbar.detail-bottom"),
+            DetailDock::Bottom => (Icon::PanelLeftOpen, "network.toolbar.detail-right"),
+        };
+        let dock_tip = t!(dock_tip_key);
+        let mut close = false;
+        let mut toggle_dock = false;
+
+        let hdr_title = t!("browser-forensics.live.conn-detail-title");
+        let state_lbl = if !conn.is_current {
+            "HISTORY"
+        } else if conn.proto == Proto::Udp {
+            "ACTIVE"
+        } else {
+            conn_state_str(conn.state)
+        };
+        let state_role = conn_state_role(conn.state, conn.is_current, pal);
+        let proto_lbl = match (conn.proto, conn.remote.port) {
+            (Proto::Udp, 443) => "UDP (QUIC)",
+            (Proto::Udp, _) => "UDP",
+            (Proto::Tcp, _) => "TCP",
+        };
+
+        widgets::detail_header_bar(ui, pal, is_bottom, |ui| {
+            if is_bottom {
+                ui.label(
+                    egui::RichText::new(hdr_title.as_ref())
+                        .font(fonts::section())
+                        .strong()
+                        .color(pal.fg_primary),
+                );
+                widgets::badge(ui, proto_lbl, pal.neutral.fg, pal.neutral.bg, pal.neutral.border);
+                widgets::badge(ui, state_lbl, state_role.fg, state_role.bg, state_role.border);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                        close = true;
+                    }
+                    if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
+                        toggle_dock = true;
+                    }
+                });
+            } else {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked()
+                            {
+                                close = true;
+                            }
+                            if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
+                                toggle_dock = true;
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(hdr_title.as_ref())
+                                        .font(fonts::section())
+                                        .strong()
+                                        .color(pal.fg_primary),
+                                );
+                            });
+                        });
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        widgets::badge(ui, proto_lbl, pal.neutral.fg, pal.neutral.bg, pal.neutral.border);
+                        widgets::badge(ui, state_lbl, state_role.fg, state_role.bg, state_role.border);
+                    });
+                });
+            }
+        });
+
+        if close {
+            self.detail_visible = false;
+            self.selected_conn_key = None;
+            return;
+        }
+        if toggle_dock {
+            self.detail_dock = match self.detail_dock {
+                DetailDock::Right => DetailDock::Bottom,
+                DetailDock::Bottom => DetailDock::Right,
+            };
+        }
+
+        let remote_ip = conn.remote.addr.trim_matches(['[', ']']).to_string();
+        let corr = self.ip_correlations.get(&remote_ip).cloned();
+        let doh_prov = known_doh_provider(&remote_ip, conn.remote.port);
+        let pivot_target = corr
+            .as_ref()
+            .and_then(|c| c.domain.clone())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| remote_ip.clone());
+
+        let mut do_pivot_q = false;
+        let mut do_pivot_w = false;
+        if !pivot_target.is_empty() && doh_prov.is_none() {
+            widgets::detail_footer_bar(ui, "bf_conn_detail_footer", pal, |ui| {
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Search),
+                    t!("browser-forensics.events.pivot-query").as_ref(),
+                    pal.accent,
+                    pal.accent_hover(),
+                    pal.on_accent,
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    do_pivot_q = true;
+                }
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Check),
+                    t!("browser-forensics.events.pivot-watch").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border_ctrl),
+                    true,
+                )
+                .clicked()
+                {
+                    do_pivot_w = true;
+                }
+            });
+        }
+
+        let local_ep = format!("{}:{}", conn.local.addr, conn.local.port);
+        let remote_ep = format!("{}:{}", conn.remote.addr, conn.remote.port);
+        let proc_str = format!(
+            "{} (PID {})",
+            conn.process_name.as_deref().unwrap_or("browser.exe"),
+            conn.pid
+        );
+        let dom_str = if let Some(dom) = corr.as_ref().and_then(|c| c.domain.as_deref()) {
+            Some(dom.to_string())
+        } else {
+            doh_prov.map(|p| format!("DoH · {}", p))
+        };
+
+        egui::ScrollArea::vertical()
+            .id_salt("bf_conn_detail_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 0.0;
+
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.live.conn-remote").as_ref(),
+                            Some(&remote_ep),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.live.conn-local").as_ref(),
+                            Some(&local_ep),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.live.conn-col-domain").as_ref(),
+                            dom_str.as_deref(),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.live.conn-col-owner").as_ref(),
+                            corr.as_ref().and_then(|c| c.latest_owner.as_deref()),
+                            false,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.context.process-name").as_ref(),
+                            Some(&proc_str),
+                            true,
+                            pal,
+                        );
+
+                        if let Some(ref cmd) = conn.process_cmdline {
+                            if !cmd.is_empty() {
+                                ui.add_space(10.0);
+                                widgets::detail_code_card(
+                                    ui,
+                                    t!("browser-forensics.live.conn-cmdline").as_ref(),
+                                    Some(cmd.as_str()),
+                                    t!("common.click-copy").as_ref(),
+                                    pal,
+                                    |_| {},
+                                );
+                            }
+                        }
+
+                        if let Some(ref cr) = corr {
+                            if !cr.recent_hits.is_empty() {
+                                ui.add_space(10.0);
+                                let req_lines = cr
+                                    .recent_hits
+                                    .iter()
+                                    .map(|h| {
+                                        let st = h.status_code.map(|c| format!("[{}] ", c)).unwrap_or_default();
+                                        format!("{}{} {}  ({})", st, h.method, h.url, h.owner_label)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                widgets::detail_code_card(
+                                    ui,
+                                    t!("browser-forensics.live.conn-related-reqs").as_ref(),
+                                    Some(req_lines.as_str()),
+                                    t!("common.click-copy").as_ref(),
+                                    pal,
+                                    |_| {},
+                                );
+                            }
+                        }
+                    });
+            });
+
+        if do_pivot_w {
+            self.add_watch_target(&pivot_target);
+        }
+        if do_pivot_q {
+            self.ctx_process_input = conn
+                .process_name
+                .unwrap_or_else(|| self.selected_browser.process_name().to_string());
+            self.ctx_pid_input = conn.pid.to_string();
+            self.pending_pivot_query = Some(pivot_target);
+        }
+    }
+
+    fn render_event_detail(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let Some(evt) = self.selected_event_seq.and_then(|seq| {
+            self.extension_events
+                .iter()
+                .zip(self.extension_event_seqs.iter().copied())
+                .find(|(_, s)| *s == seq)
+                .map(|(e, _)| e.clone())
+        }) else {
+            self.detail_visible = false;
+            return;
+        };
+
+        let is_bottom = self.detail_dock == DetailDock::Bottom;
+        let (dock_icon, dock_tip_key) = match self.detail_dock {
+            DetailDock::Right => (Icon::PanelLeft, "network.toolbar.detail-bottom"),
+            DetailDock::Bottom => (Icon::PanelLeftOpen, "network.toolbar.detail-right"),
+        };
+        let dock_tip = t!(dock_tip_key);
+        let mut close = false;
+        let mut toggle_dock = false;
+
+        let hdr_title = t!("browser-forensics.events.detail-title");
+        let role = if evt.level == AttributionLevel::Confirmed {
+            pal.danger
+        } else {
+            pal.info
+        };
+
+        // 1. 固定 Header
+        widgets::detail_header_bar(ui, pal, is_bottom, |ui| {
+            if is_bottom {
+                ui.label(
+                    egui::RichText::new(hdr_title.as_ref())
+                        .font(fonts::section())
+                        .strong()
+                        .color(pal.fg_primary),
+                );
+                widgets::badge(ui, &evt.method, pal.neutral.fg, pal.neutral.bg, pal.neutral.border);
+                widgets::badge(ui, &evt.attribution_status, role.fg, role.bg, role.border);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                        close = true;
+                    }
+                    if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
+                        toggle_dock = true;
+                    }
+                });
+            } else {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked()
+                            {
+                                close = true;
+                            }
+                            if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
+                                toggle_dock = true;
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(hdr_title.as_ref())
+                                        .font(fonts::section())
+                                        .strong()
+                                        .color(pal.fg_primary),
+                                );
+                            });
+                        });
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        widgets::badge(ui, &evt.method, pal.neutral.fg, pal.neutral.bg, pal.neutral.border);
+                        widgets::badge(ui, &evt.attribution_status, role.fg, role.bg, role.border);
+                    });
+                });
+            }
+        });
+
+        if close {
+            self.detail_visible = false;
+            self.selected_event_seq = None;
+            return;
+        }
+        if toggle_dock {
+            self.detail_dock = match self.detail_dock {
+                DetailDock::Right => DetailDock::Bottom,
+                DetailDock::Bottom => DetailDock::Right,
+            };
+        }
+
+        // 2. 钉底快捷下钻操作栏（先于 ScrollArea 添加，占稳底部）
+        let host = extract_host_from_url(&evt.url);
+        let mut do_pivot_query = false;
+        let mut do_pivot_watch = false;
+        let mut do_view_ext: Option<String> = None;
+        let matched_scanned_ext = evt
+            .extension_id
+            .as_ref()
+            .filter(|id| self.extensions.iter().any(|e| &e.id == *id))
+            .cloned();
+
+        if host.is_some() || matched_scanned_ext.is_some() {
+            widgets::detail_footer_bar(ui, "bf_event_detail_footer", pal, |ui| {
+                if host.is_some() {
+                    if widgets::flat_button(
+                        ui,
+                        Some(Icon::Search),
+                        t!("browser-forensics.events.pivot-query").as_ref(),
+                        pal.accent,
+                        pal.accent_hover(),
+                        pal.on_accent,
+                        None,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        do_pivot_query = true;
+                    }
+                    if widgets::flat_button(
+                        ui,
+                        Some(Icon::Check),
+                        t!("browser-forensics.events.pivot-watch").as_ref(),
+                        pal.bg_elev1,
+                        pal.hover,
+                        pal.fg_primary,
+                        Some(pal.border_ctrl),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        do_pivot_watch = true;
+                    }
+                }
+                if let Some(ref eid) = matched_scanned_ext {
+                    if widgets::flat_button(
+                        ui,
+                        Some(Icon::Cpu),
+                        t!("browser-forensics.events.pivot-ext").as_ref(),
+                        pal.bg_elev1,
+                        pal.hover,
+                        pal.fg_primary,
+                        Some(pal.border_ctrl),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        do_view_ext = Some(eid.clone());
+                    }
+                }
+            });
+        }
+
+        // 3. 滚动属性明细
+        let capture_src = match evt.target_type.as_deref() {
+            Some("netlog") => "NetLog (chrome://net-export)",
+            Some(tt) if evt.request_id.contains('.') || evt.call_stack.is_some() => tt,
+            Some(tt) => tt,
+            None => "Helper Extension (webRequest)",
+        };
+        let time_str = theme::fmt_time_millis(evt.timestamp as i64);
+        let ext_display = match (&evt.extension_name, &evt.extension_id) {
+            (Some(name), Some(id)) => Some(format!("{} ({})", name, id)),
+            (Some(name), None) => Some(name.clone()),
+            (None, Some(id)) => Some(id.clone()),
+            (None, None) => None,
+        };
+        let tab_title_display = match (evt.tab_id.filter(|&id| id >= 0), evt.target_title.as_deref()) {
+            (Some(tid), Some(title)) if !title.is_empty() => Some(format!("Tab #{} · {}", tid, title)),
+            (Some(tid), _) => Some(format!("Tab #{}", tid)),
+            (None, Some(title)) if !title.is_empty() => Some(title.to_string()),
+            _ => None,
+        };
+        let frame_display = match (evt.frame_id, evt.document_url.as_deref()) {
+            (Some(fid), Some(doc)) if fid > 0 => Some(format!("Frame #{} · {}", fid, doc)),
+            (Some(fid), None) if fid > 0 => Some(format!("Frame #{}", fid)),
+            (_, Some(doc)) if evt.tab_url.as_deref() != Some(doc) => Some(doc.to_string()),
+            _ => None,
+        };
+        let initiator_display = match (&evt.initiator, &evt.initiator_type) {
+            (Some(init), Some(kind)) => Some(format!("{} ({})", init, kind)),
+            (Some(init), None) => Some(init.clone()),
+            (None, Some(kind)) => Some(kind.clone()),
+            (None, None) => None,
+        };
+
+        egui::ScrollArea::vertical()
+            .id_salt("bf_event_detail_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 0.0;
+
+                        detail_kv(ui, t!("browser-forensics.col.url").as_ref(), Some(&evt.url), true, pal);
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.context.event-timestamp").as_ref(),
+                            Some(&time_str),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.events.capture-source").as_ref(),
+                            Some(capture_src),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.events.source-extension").as_ref(),
+                            ext_display.as_deref(),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.events.source-tab-title").as_ref(),
+                            tab_title_display.as_deref(),
+                            false,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.events.source-tab-url").as_ref(),
+                            evt.tab_url.as_deref(),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.events.source-frame").as_ref(),
+                            frame_display.as_deref(),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.context.event-initiator").as_ref(),
+                            initiator_display.as_deref(),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.events.redirect-from").as_ref(),
+                            evt.redirect_from.as_deref(),
+                            true,
+                            pal,
+                        );
+                        let status_code_str = evt.status_code.map(|c| c.to_string());
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.live.status-code").as_ref(),
+                            status_code_str.as_deref(),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.live.error-reason").as_ref(),
+                            evt.error_text.as_deref(),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.events.server-ip").as_ref(),
+                            evt.server_ip.as_deref(),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.events.resource-type").as_ref(),
+                            evt.resource_type.as_deref(),
+                            true,
+                            pal,
+                        );
+
+                        if let Some(ref stack) = evt.call_stack {
+                            if !stack.is_empty() {
+                                ui.add_space(10.0);
+                                widgets::detail_code_card(
+                                    ui,
+                                    t!("browser-forensics.events.call-stack").as_ref(),
+                                    Some(stack.as_str()),
+                                    t!("common.click-copy").as_ref(),
+                                    pal,
+                                    |_| {},
+                                );
+                            }
+                        }
+                    });
+            });
+
+        if do_pivot_watch {
+            if let Some(ref h) = host {
+                self.add_watch_target(h);
+            }
+        }
+        if do_pivot_query {
+            if let Some(h) = host {
+                self.pending_pivot_query = Some(h);
+            }
+        }
+        if let Some(eid) = do_view_ext {
+            self.active_tab = SubTab::Extensions;
+            self.selected_ext_id = Some(eid);
+            self.detail_visible = true;
         }
     }
 
@@ -2434,7 +5251,8 @@ impl BrowserForensicsPageState {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked()
+                            {
                                 close = true;
                             }
                             if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
@@ -2493,6 +5311,41 @@ impl BrowserForensicsPageState {
             };
         }
 
+        // 钉底操作栏：一键打开扩展目录 + 复制扩展 ID
+        let ext_path_buf = ext.path.clone();
+        let ext_id_copy = ext.id.clone();
+        widgets::detail_footer_bar(ui, "bf_ext_detail_footer", pal, |ui| {
+            if ext_path_buf.exists()
+                && widgets::flat_button(
+                    ui,
+                    Some(Icon::AppWindow),
+                    t!("browser-forensics.detail.open-folder").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border_ctrl),
+                    true,
+                )
+                .clicked()
+            {
+                open_folder_in_explorer(&ext_path_buf);
+            }
+            if widgets::flat_button(
+                ui,
+                Some(Icon::Copy),
+                t!("browser-forensics.detail.copy-ext-id").as_ref(),
+                pal.bg_elev1,
+                pal.hover,
+                pal.fg_primary,
+                Some(pal.border_ctrl),
+                true,
+            )
+            .clicked()
+            {
+                ui.ctx().copy_text(ext_id_copy.clone());
+            }
+        });
+
         // 2. 对称滚动正文
         egui::ScrollArea::vertical()
             .id_salt("bf_ext_detail_scroll")
@@ -2505,10 +5358,28 @@ impl BrowserForensicsPageState {
                         ui.spacing_mut().item_spacing.y = 0.0;
 
                         detail_kv(ui, "ID", Some(&ext.id), true, pal);
-                        detail_kv(ui, t!("browser-forensics.col.version").as_ref(), Some(&ext.version), true, pal);
-                        detail_kv(ui, t!("browser-forensics.detail.description").as_ref(), ext.description.as_deref(), false, pal);
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.col.version").as_ref(),
+                            Some(&ext.version),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.detail.description").as_ref(),
+                            ext.description.as_deref(),
+                            false,
+                            pal,
+                        );
                         let path_str = ext.path.display().to_string();
-                        detail_kv(ui, t!("browser-forensics.detail.path").as_ref(), Some(&path_str), true, pal);
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.detail.path").as_ref(),
+                            Some(&path_str),
+                            true,
+                            pal,
+                        );
                         detail_kv(
                             ui,
                             t!("browser-forensics.detail.install-source").as_ref(),
@@ -2524,11 +5395,21 @@ impl BrowserForensicsPageState {
                             true,
                             pal,
                         );
-                        detail_kv(ui, t!("browser-forensics.detail.update-url").as_ref(), ext.update_url.as_deref(), true, pal);
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.detail.update-url").as_ref(),
+                            ext.update_url.as_deref(),
+                            true,
+                            pal,
+                        );
                         detail_kv(
                             ui,
                             t!("browser-forensics.detail.has-content-scripts").as_ref(),
-                            Some(if ext.has_content_scripts { yes.as_ref() } else { no.as_ref() }),
+                            Some(if ext.has_content_scripts {
+                                yes.as_ref()
+                            } else {
+                                no.as_ref()
+                            }),
                             false,
                             pal,
                         );
@@ -2542,7 +5423,11 @@ impl BrowserForensicsPageState {
                         detail_kv(
                             ui,
                             t!("browser-forensics.detail.preferences-tampered").as_ref(),
-                            Some(if ext.preferences_tampered { yes.as_ref() } else { no.as_ref() }),
+                            Some(if ext.preferences_tampered {
+                                yes.as_ref()
+                            } else {
+                                no.as_ref()
+                            }),
                             false,
                             pal,
                         );
@@ -2655,7 +5540,8 @@ impl BrowserForensicsPageState {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked()
+                            {
                                 close = true;
                             }
                             if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
@@ -2691,6 +5577,32 @@ impl BrowserForensicsPageState {
             };
         }
 
+        let dl_host = extract_host_from_url(&dl.download_url);
+        let mut dl_pivot_query = false;
+        if dl_host.is_some() {
+            widgets::detail_footer_bar(ui, "bf_dl_detail_footer", pal, |ui| {
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Search),
+                    t!("browser-forensics.events.pivot-query").as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border_ctrl),
+                    true,
+                )
+                .clicked()
+                {
+                    dl_pivot_query = true;
+                }
+            });
+        }
+        if dl_pivot_query {
+            if let Some(h) = dl_host {
+                self.pending_pivot_query = Some(h);
+            }
+        }
+
         // 2. 对称滚动正文
         egui::ScrollArea::vertical()
             .id_salt("bf_dl_detail_scroll")
@@ -2702,9 +5614,42 @@ impl BrowserForensicsPageState {
                         ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 0.0;
 
-                        detail_kv(ui, t!("browser-forensics.detail.target-path").as_ref(), Some(&dl.local_path), true, pal);
-                        detail_kv(ui, t!("browser-forensics.detail.url").as_ref(), Some(&dl.download_url), true, pal);
-                        detail_kv(ui, t!("browser-forensics.col.referrer").as_ref(), dl.referrer.as_deref(), true, pal);
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.detail.target-path").as_ref(),
+                            Some(&dl.local_path),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.detail.url").as_ref(),
+                            Some(&dl.download_url),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.col.referrer").as_ref(),
+                            dl.referrer.as_deref(),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.detail.tab-url").as_ref(),
+                            dl.tab_url.as_deref(),
+                            true,
+                            pal,
+                        );
+                        let end_ts = dl.end_time.as_deref().map(format_rfc3339);
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.detail.end-time").as_ref(),
+                            end_ts.as_deref(),
+                            true,
+                            pal,
+                        );
                         let sz = dl.total_bytes.filter(|&b| b > 0).map(|b| theme::fmt_bytes(b as u64));
                         detail_kv(ui, t!("browser-forensics.col.size").as_ref(), sz.as_deref(), true, pal);
                         detail_kv(
@@ -2714,6 +5659,31 @@ impl BrowserForensicsPageState {
                             false,
                             pal,
                         );
+                        detail_kv(
+                            ui,
+                            t!("browser-forensics.detail.interrupt-reason").as_ref(),
+                            dl.interrupt_reason.as_deref(),
+                            false,
+                            pal,
+                        );
+                        if dl.url_chain.len() > 1 {
+                            ui.add_space(10.0);
+                            let chain_str = dl
+                                .url_chain
+                                .iter()
+                                .enumerate()
+                                .map(|(i, u)| format!("{}. {}", i + 1, u))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            widgets::detail_code_card(
+                                ui,
+                                t!("browser-forensics.detail.url-chain").as_ref(),
+                                Some(chain_str.as_str()),
+                                t!("common.click-copy").as_ref(),
+                                pal,
+                                |_| {},
+                            );
+                        }
                     });
             });
     }
@@ -2728,14 +5698,25 @@ impl BrowserForensicsPageState {
         pal: &Palette,
     ) {
         let mut open = self.install_dialog_open;
+        let mut switch_install_browser: Option<BrowserKind> = None;
         let mut do_install_nmh = false;
         let mut do_copy_path = false;
         let mut do_open_ext_page = false;
         let mut do_reconnect = false;
         let mut do_save_cleanup = false;
         let mut do_manual_uninstall = false;
+        let mut dismiss_modal_notice = false;
+
+        if self.install_nmh_checked_for != Some(self.install_browser) {
+            self.trigger_check_nmh(rt, self.install_browser);
+        }
 
         let helper_path = (BrowserForensicsService { ctx }).helper_extension_path();
+        let nmh_reg = self
+            .install_nmh_registered
+            .filter(|(b, _)| *b == self.install_browser)
+            .map(|(_, ok)| ok);
+        let modal_notice_snap = self.modal_notice.clone();
 
         let mut close_clicked = false;
 
@@ -2748,16 +5729,90 @@ impl BrowserForensicsPageState {
                 title: ih_title.as_ref(),
                 icon: Some(Icon::Download),
                 icon_color: Some(pal.accent),
-                width: 540.0,
+                width: 560.0,
                 footer_hint: None,
             },
             &mut open,
             |ui| {
+                // ── 顶部固定实时连接状态条（不用滚动即可一眼确认扩展与 NMH 状态）──
+                egui::Frame::new()
+                    .fill(pal.bg_subtle)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(egui::CornerRadius::same(metrics::RADIUS_CTRL))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                egui::RichText::new(t!("browser-forensics.connection.status-label").as_ref())
+                                    .font(fonts::caption())
+                                    .strong()
+                                    .color(pal.fg_secondary),
+                            );
+                            if self.ext_conn_status.connected {
+                                widgets::badge(
+                                    ui,
+                                    t!("browser-forensics.connection.connected").as_ref(),
+                                    pal.success.fg,
+                                    pal.success.bg,
+                                    pal.success.border,
+                                );
+                            } else {
+                                widgets::badge(
+                                    ui,
+                                    t!("browser-forensics.connection.disconnected").as_ref(),
+                                    pal.warning.fg,
+                                    pal.warning.bg,
+                                    pal.warning.border,
+                                );
+                            }
+                            if let Some(registered) = nmh_reg {
+                                let (nmh_txt, nmh_role) = if registered {
+                                    (t!("browser-forensics.connection.nmh-registered"), pal.success)
+                                } else {
+                                    (t!("browser-forensics.connection.nmh-unregistered"), pal.neutral)
+                                };
+                                widgets::badge(ui, nmh_txt.as_ref(), nmh_role.fg, nmh_role.bg, nmh_role.border);
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let btn_lbl = if self.ext_reconnecting {
+                                    t!("browser-forensics.connection.reconnecting")
+                                } else {
+                                    t!("browser-forensics.install-helper.step-reconnect-btn")
+                                };
+                                if widgets::flat_button(
+                                    ui,
+                                    Some(Icon::Refresh),
+                                    btn_lbl.as_ref(),
+                                    pal.bg_elev1,
+                                    pal.hover,
+                                    pal.accent,
+                                    Some(pal.border_ctrl),
+                                    !self.ext_reconnecting,
+                                )
+                                .clicked()
+                                    && !self.ext_reconnecting
+                                {
+                                    do_reconnect = true;
+                                }
+                            });
+                        });
+                    });
+
+                // ── 弹窗内就近提示条（彻底消除提示显示在遮罩后方导致误以为点击无效的问题）──
+                if let Some(ref notice) = modal_notice_snap {
+                    if render_notice_bar(ui, notice, pal, true) {
+                        dismiss_modal_notice = true;
+                    }
+                }
+
                 egui::ScrollArea::vertical()
                     .id_salt("bf_install_helper_scroll")
-                    .max_height(460.0)
+                    .max_height(410.0)
                     .show(ui, |ui| {
-                        // Step 1: 选择浏览器
+                        // Step 1: 选择目标浏览器
                         ui.label(
                             egui::RichText::new(t!("browser-forensics.install-helper.step-browser").as_ref())
                                 .font(fonts::table())
@@ -2766,24 +5821,19 @@ impl BrowserForensicsPageState {
                         );
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            for kind in BrowserKind::all() {
-                                let active = self.install_browser == *kind;
-                                let (rest, hover, fg, outline) = if active {
-                                    (pal.accent, pal.accent_hover(), pal.on_accent, None)
-                                } else {
-                                    (pal.bg_elev1, pal.hover, pal.fg_primary, Some(pal.border))
-                                };
-                                if widgets::flat_button(ui, None, kind.display_name(), rest, hover, fg, outline, true)
-                                    .clicked()
-                                {
-                                    self.install_browser = *kind;
+                            let browsers = BrowserKind::all();
+                            let labels: Vec<&str> = browsers.iter().map(|b| b.display_name()).collect();
+                            let active_idx = browsers.iter().position(|b| *b == self.install_browser).unwrap_or(0);
+                            if let Some(next_i) = widgets::segmented_control(ui, &labels, active_idx, pal) {
+                                if let Some(&kind) = browsers.get(next_i) {
+                                    switch_install_browser = Some(kind);
                                 }
                             }
                         });
 
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
 
-                        // Step 2: 安装 NMH
+                        // Step 2: 注册 Native Messaging Host
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(t!("browser-forensics.install-helper.step-nmh").as_ref())
@@ -2823,21 +5873,25 @@ impl BrowserForensicsPageState {
                         if self.install_show_advanced {
                             ui.add_space(4.0);
                             ui.label(
-                                egui::RichText::new(t!("browser-forensics.install-helper.advanced-extid-desc").as_ref())
-                                    .font(fonts::caption())
-                                    .color(pal.fg_tertiary),
+                                egui::RichText::new(
+                                    t!("browser-forensics.install-helper.advanced-extid-desc").as_ref(),
+                                )
+                                .font(fonts::caption())
+                                .color(pal.fg_tertiary),
                             );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.install_ext_id_override)
-                                    .desired_width(340.0)
-                                    .font(fonts::mono_table())
-                                    .hint_text("32 chars a-p"),
+                            widgets::text_input(
+                                ui,
+                                &mut self.install_ext_id_override,
+                                360.0,
+                                "32 chars a-p",
+                                true,
+                                pal,
                             );
                         }
 
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
 
-                        // Step 3: 复制路径
+                        // Step 3: 复制扩展目录路径
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(t!("browser-forensics.install-helper.step-path").as_ref())
@@ -2853,7 +5907,7 @@ impl BrowserForensicsPageState {
                                     pal.bg_elev1,
                                     pal.hover,
                                     pal.fg_primary,
-                                    Some(pal.border),
+                                    Some(pal.border_ctrl),
                                     true,
                                 )
                                 .clicked()
@@ -2868,9 +5922,9 @@ impl BrowserForensicsPageState {
                                 .color(pal.fg_tertiary),
                         );
 
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
 
-                        // Step 4 & 5: 打开扩展页 + 加载提示
+                        // Step 4: 打开浏览器扩展页并加载解压扩展
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(t!("browser-forensics.install-helper.step-open").as_ref())
@@ -2886,7 +5940,7 @@ impl BrowserForensicsPageState {
                                     pal.bg_elev1,
                                     pal.hover,
                                     pal.fg_primary,
-                                    Some(pal.border),
+                                    Some(pal.border_ctrl),
                                     true,
                                 )
                                 .clicked()
@@ -2895,39 +5949,34 @@ impl BrowserForensicsPageState {
                                 }
                             });
                         });
-                        ui.label(
-                            egui::RichText::new(t!("browser-forensics.install-helper.step-load-desc").as_ref())
-                                .font(fonts::caption())
-                                .color(pal.fg_tertiary),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(t!("browser-forensics.install-helper.step-load-desc").as_ref())
+                                    .font(fonts::caption())
+                                    .color(pal.fg_tertiary),
+                            )
+                            .wrap(),
                         );
 
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
 
-                        // Step 6: 重新连接
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(t!("browser-forensics.install-helper.step-reconnect").as_ref())
-                                    .font(fonts::table())
-                                    .strong()
-                                    .color(pal.fg_primary),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if widgets::flat_button(
-                                    ui,
-                                    Some(Icon::Refresh),
-                                    t!("browser-forensics.install-helper.step-reconnect-btn").as_ref(),
-                                    pal.bg_elev1,
-                                    pal.hover,
-                                    pal.fg_primary,
-                                    Some(pal.border),
-                                    true,
+                        // Step 5: 验证扩展连接状态
+                        ui.label(
+                            egui::RichText::new(t!("browser-forensics.install-helper.step-reconnect").as_ref())
+                                .font(fonts::table())
+                                .strong()
+                                .color(pal.fg_primary),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    t!("browser-forensics.install-helper.step-reconnect-desc").as_ref(),
                                 )
-                                .clicked()
-                                {
-                                    do_reconnect = true;
-                                }
-                            });
-                        });
+                                .font(fonts::caption())
+                                .color(pal.fg_tertiary),
+                            )
+                            .wrap(),
+                        );
 
                         ui.add_space(10.0);
                         widgets::separator(ui, pal.border);
@@ -2935,16 +5984,13 @@ impl BrowserForensicsPageState {
 
                         // 自动清理超时 + 手动卸载
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(
                                 egui::RichText::new(t!("browser-forensics.install-helper.cleanup-title").as_ref())
                                     .font(fonts::table())
                                     .color(pal.fg_primary),
                             );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.cleanup_timeout_input)
-                                    .desired_width(64.0)
-                                    .font(fonts::mono_table()),
-                            );
+                            widgets::text_input(ui, &mut self.cleanup_timeout_input, 68.0, "60", true, pal);
                             ui.label(
                                 egui::RichText::new(t!("browser-forensics.install-helper.cleanup-unit").as_ref())
                                     .font(fonts::caption())
@@ -2957,7 +6003,7 @@ impl BrowserForensicsPageState {
                                 pal.bg_elev1,
                                 pal.hover,
                                 pal.fg_primary,
-                                Some(pal.border),
+                                Some(pal.border_ctrl),
                                 true,
                             )
                             .clicked()
@@ -2991,7 +6037,7 @@ impl BrowserForensicsPageState {
                     pal.bg_elev1,
                     pal.hover,
                     pal.fg_primary,
-                    Some(pal.border),
+                    Some(pal.border_ctrl),
                     true,
                 )
                 .clicked()
@@ -3003,13 +6049,23 @@ impl BrowserForensicsPageState {
         if close_clicked {
             open = false;
         }
+        if dismiss_modal_notice {
+            self.dismiss_modal_notice();
+        }
+        if let Some(next_b) = switch_install_browser {
+            self.install_browser = next_b;
+            self.trigger_check_nmh(rt, next_b);
+        }
 
         if do_install_nmh {
             let ext_override = self.install_ext_id_override.trim();
             let valid_override = ext_override.is_empty()
                 || (ext_override.len() == 32 && ext_override.chars().all(|c| ('a'..='p').contains(&c)));
             if !valid_override {
-                self.last_error = Some(t!("browser-forensics.install-helper.step-nmh-id-invalid").to_string());
+                self.push_notice(
+                    NoticeKind::Error,
+                    t!("browser-forensics.install-helper.step-nmh-id-invalid").to_string(),
+                );
             } else {
                 let ov = if ext_override.is_empty() {
                     None
@@ -3021,6 +6077,10 @@ impl BrowserForensicsPageState {
                 rt.spawn(async move {
                     match BrowserForensicsService::install_native_messaging_host(browser, ov).await {
                         Ok(_) => {
+                            let _ = tx.send(BrowserForensicsMsg::NmhStatus {
+                                browser,
+                                registered: true,
+                            });
                             let _ = tx.send(BrowserForensicsMsg::Feedback(
                                 t!("browser-forensics.install-helper.step-nmh-success").to_string(),
                             ));
@@ -3034,7 +6094,10 @@ impl BrowserForensicsPageState {
         }
         if do_copy_path {
             ui.ctx().copy_text(helper_path);
-            self.last_feedback = Some(t!("browser-forensics.install-helper.step-path-success").to_string());
+            self.push_notice(
+                NoticeKind::Success,
+                t!("browser-forensics.install-helper.step-path-success").to_string(),
+            );
         }
         if do_open_ext_page {
             let browser = self.install_browser;
@@ -3053,38 +6116,34 @@ impl BrowserForensicsPageState {
             });
         }
         if do_reconnect {
-            let ctx_c = ctx.clone();
-            let tx = self.msg_tx.clone();
-            rt.spawn(async move {
-                let svc = BrowserForensicsService { ctx: &ctx_c };
-                match svc.reconnect_extension().await {
-                    Ok((killed, _)) => {
-                        let _ = tx.send(BrowserForensicsMsg::Feedback(
-                            t!("browser-forensics.install-helper.diag-killed", count = killed).to_string(),
-                        ));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(BrowserForensicsMsg::Error(e.to_string()));
-                    }
-                }
-            });
+            let browser = self.install_browser;
+            self.trigger_reconnect_extension(ctx, rt, browser);
         }
         if do_save_cleanup {
             if let Ok(mins) = self.cleanup_timeout_input.trim().parse::<u32>() {
                 set_self_cleanup_timeout(mins);
-                self.last_feedback = Some(format!(
-                    "{}: {} {}",
-                    t!("browser-forensics.install-helper.cleanup-title"),
-                    mins,
-                    t!("browser-forensics.install-helper.cleanup-unit")
-                ));
+                self.push_notice(
+                    NoticeKind::Success,
+                    format!(
+                        "{}: {} {}",
+                        t!("browser-forensics.install-helper.cleanup-title"),
+                        mins,
+                        t!("browser-forensics.install-helper.cleanup-unit")
+                    ),
+                );
             }
         }
         if do_manual_uninstall {
             send_self_uninstall_signal();
-            self.last_feedback = Some(t!("browser-forensics.install-helper.manual-cleanup-success").to_string());
+            self.push_notice(
+                NoticeKind::Success,
+                t!("browser-forensics.install-helper.manual-cleanup-success").to_string(),
+            );
         }
 
+        if !open && self.install_dialog_open {
+            self.modal_notice = None;
+        }
         self.install_dialog_open = open;
     }
 
@@ -3111,9 +6170,13 @@ impl BrowserForensicsPageState {
             );
             widgets::vsep(ui, &pal);
             ui.label(
-                egui::RichText::new(format!("{}: {}", t!("browser-forensics.downloads"), self.downloads.len()))
-                    .font(fonts::caption())
-                    .color(pal.fg_secondary),
+                egui::RichText::new(format!(
+                    "{}: {}",
+                    t!("browser-forensics.downloads"),
+                    self.downloads.len()
+                ))
+                .font(fonts::caption())
+                .color(pal.fg_secondary),
             );
             widgets::vsep(ui, &pal);
             ui.label(
@@ -3124,7 +6187,23 @@ impl BrowserForensicsPageState {
             widgets::vsep(ui, &pal);
             ui.label(
                 egui::RichText::new(
-                    t!("browser-forensics.context.extension-events-count", count = self.extension_events.len()).as_ref(),
+                    t!(
+                        "browser-forensics.live.stats-conns",
+                        count = self.active_browser_conn_count
+                    )
+                    .as_ref(),
+                )
+                .font(fonts::caption())
+                .color(pal.fg_secondary),
+            );
+            widgets::vsep(ui, &pal);
+            ui.label(
+                egui::RichText::new(
+                    t!(
+                        "browser-forensics.context.extension-events-count",
+                        count = self.extension_events.len()
+                    )
+                    .as_ref(),
                 )
                 .font(fonts::caption())
                 .color(pal.fg_secondary),
@@ -3191,6 +6270,197 @@ impl BrowserForensicsPageState {
 
 // ── 辅助函数 ───────────────────────────────────────────────
 
+fn format_event_owner_summary(e: &ExtensionAttributionPayload) -> (String, bool) {
+    if let Some(ref name) = e.extension_name {
+        return (name.clone(), true);
+    }
+    if let Some(ref id) = e.extension_id {
+        return (id.clone(), true);
+    }
+    if let Some(tid) = e.tab_id.filter(|&id| id >= 0) {
+        let tab_desc = e
+            .target_title
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(e.tab_url.as_deref().filter(|s| !s.is_empty()))
+            .or(e.initiator.as_deref())
+            .unwrap_or("-");
+        return (format!("Tab #{} · {}", tid, tab_desc), false);
+    }
+    if let Some(ref title) = e.target_title {
+        if !title.is_empty() {
+            return (title.clone(), false);
+        }
+    }
+    if let Some(ref tab_url) = e.tab_url {
+        if !tab_url.is_empty() {
+            return (tab_url.clone(), false);
+        }
+    }
+    if let Some(ref init) = e.initiator {
+        if !init.is_empty() {
+            return (init.clone(), init.starts_with("chrome-extension://"));
+        }
+    }
+    ("-".to_string(), false)
+}
+
+fn classify_req_type(rt: Option<&str>) -> ReqTypeFilter {
+    let Some(s) = rt else {
+        return ReqTypeFilter::Other;
+    };
+    let lower = s.to_ascii_lowercase();
+    match lower.as_str() {
+        "main_frame" | "sub_frame" | "document" => ReqTypeFilter::DocFrame,
+        "xmlhttprequest" | "xhr" | "fetch" | "ping" | "csp_report" => ReqTypeFilter::XhrFetch,
+        "script" => ReqTypeFilter::Script,
+        "image" | "media" | "font" | "stylesheet" => ReqTypeFilter::Media,
+        _ => ReqTypeFilter::Other,
+    }
+}
+
+fn short_resource_type_label(rt: Option<&str>) -> &'static str {
+    let Some(s) = rt else {
+        return "-";
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "main_frame" | "document" => "Doc",
+        "sub_frame" => "iframe",
+        "xmlhttprequest" | "xhr" => "XHR",
+        "fetch" => "Fetch",
+        "script" => "JS",
+        "stylesheet" => "CSS",
+        "image" => "Img",
+        "font" => "Font",
+        "media" => "Media",
+        "websocket" => "WS",
+        "ping" => "Ping",
+        "dns_resolve" => "DNS",
+        "url_request" => "HTTP",
+        _ => "Other",
+    }
+}
+
+fn conn_state_str(state: ConnState) -> &'static str {
+    let s = state.as_str();
+    if s.is_empty() {
+        "-"
+    } else {
+        s
+    }
+}
+
+fn conn_state_role(state: ConnState, is_current: bool, pal: &Palette) -> RoleColors {
+    if !is_current {
+        return pal.neutral;
+    }
+    match state {
+        ConnState::Established => pal.success,
+        ConnState::SynSent | ConnState::SynRcvd => pal.info,
+        ConnState::CloseWait => pal.warning,
+        _ => pal.neutral,
+    }
+}
+
+fn known_doh_provider(ip: &str, port: u16) -> Option<&'static str> {
+    if !matches!(port, 53 | 443 | 853) {
+        return None;
+    }
+    match ip {
+        "223.5.5.5" | "223.6.6.6" | "2400:3200::1" | "2400:3200:baba::1" => Some("AliDNS"),
+        "119.29.29.29" | "1.12.12.12" | "120.53.53.53" => Some("DNSPod"),
+        "1.1.1.1" | "1.0.0.1" | "2606:4700:4700::1111" | "2606:4700:4700::1001" => Some("Cloudflare"),
+        "8.8.8.8" | "8.8.4.4" | "2001:4860:4860::8888" | "2001:4860:4860::8844" => Some("Google"),
+        "9.9.9.9" | "149.112.112.112" => Some("Quad9"),
+        "208.67.222.222" | "208.67.220.220" => Some("OpenDNS"),
+        "180.76.76.76" => Some("BaiduDNS"),
+        _ => None,
+    }
+}
+
+fn render_notice_bar(ui: &mut egui::Ui, notice: &TimedNotice, pal: &Palette, rounded: bool) -> bool {
+    let (role, ic) = match notice.kind {
+        NoticeKind::Info => (pal.info, Icon::Activity),
+        NoticeKind::Success => (pal.success, Icon::Check),
+        NoticeKind::Warning => (pal.warning, Icon::Bell),
+        NoticeKind::Error => (pal.danger, Icon::Bell),
+    };
+    let mut dismiss = false;
+    let rad = if rounded {
+        egui::CornerRadius::same(metrics::RADIUS_CTRL)
+    } else {
+        egui::CornerRadius::ZERO
+    };
+    egui::Frame::new()
+        .fill(role.bg)
+        .stroke(egui::Stroke::new(1.0, role.border))
+        .corner_radius(rad)
+        .inner_margin(egui::Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (ir, _) = ui.allocate_exact_size(egui::Vec2::splat(14.0), egui::Sense::hover());
+                crate::design::icon::draw(ui, ic, ir.center(), 13.5, role.fg);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                        dismiss = true;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&notice.text).font(fonts::table()).color(role.fg))
+                                .wrap(),
+                        );
+                    });
+                });
+            });
+        });
+    dismiss
+}
+
+fn extract_host_from_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for skip in [
+        "chrome-extension://",
+        "chrome://",
+        "edge://",
+        "about:",
+        "data:",
+        "blob:",
+        "file:",
+    ] {
+        if lower.starts_with(skip) {
+            return None;
+        }
+    }
+    let after_scheme = if let Some(idx) = trimmed.find("://") {
+        &trimmed[idx + 3..]
+    } else {
+        trimmed
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().map(|s| s.trim_start_matches('['))?
+    } else {
+        host_port.split(':').next()?
+    };
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn open_folder_in_explorer(path: &Path) {
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+}
+
 fn render_empty_state(ui: &mut egui::Ui, title: &str, hint: &str, pal: &Palette) {
     widgets::empty_state(ui, pal, Icon::Search, title, hint);
 }
@@ -3201,9 +6471,7 @@ fn detail_kv(ui: &mut egui::Ui, label: &str, val: Option<&str>, mono: bool, pal:
 
 fn format_rfc3339(ts: &str) -> String {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
-        dt.with_timezone(&chrono::Local)
-            .format("%Y-%m-%d %H:%M:%S")
-            .to_string()
+        dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string()
     } else {
         ts.to_string()
     }
@@ -3229,6 +6497,7 @@ fn risk_flag_label(flag: &str) -> String {
         "unknown_update_url" => t!("browser-forensics.risk.unknown-update-url").to_string(),
         "preferences_tampered" => t!("browser-forensics.risk.preferences-tampered").to_string(),
         "recently_installed" => t!("browser-forensics.risk.recently-installed").to_string(),
+        "source_domain_match" => t!("browser-forensics.risk.source-domain-match").to_string(),
         other => other.to_string(),
     }
 }

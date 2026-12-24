@@ -12,10 +12,10 @@ Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "Building IRTool v$version Portable (egui)" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 
-# Step 1: Build release binary with pure Cargo
-Write-Host "`n[1/3] Building release binary (cargo build --release -p irtool-egui)..." -ForegroundColor Yellow
+# Step 1: Build release binaries (GUI + Native Messaging Host)
+Write-Host "`n[1/3] Building release binaries (irtool-egui + irtool-native-messaging)..." -ForegroundColor Yellow
 Set-Location $projectRoot
-cargo build --release -p irtool-egui
+cargo build --release -p irtool-egui -p irtool-native-messaging
 if ($LASTEXITCODE -ne 0) { throw "Cargo release build failed" }
 
 # Step 2: Prepare package directory
@@ -28,6 +28,20 @@ if (-not (Test-Path $exePath)) {
     throw "EXE not found at $exePath"
 }
 Copy-Item $exePath "$outputDir\IRtool.exe"
+
+# Copy Native Messaging Host binary (asInvoker, required by Helper Extension)
+$nmhPath = "$projectRoot\target\release\irtool-native-messaging-host.exe"
+if (-not (Test-Path $nmhPath)) {
+    throw "NMH EXE not found at $nmhPath"
+}
+Copy-Item $nmhPath "$outputDir\irtool-native-messaging-host.exe"
+
+# Copy Helper Extension directory (for browser forensics unpacked loading)
+$extSrcDir = "$projectRoot\helper-extension"
+if (-not (Test-Path $extSrcDir)) {
+    throw "helper-extension directory not found at $extSrcDir"
+}
+Copy-Item -Recurse -Force $extSrcDir "$outputDir\helper-extension"
 
 # Create portable.flag
 New-Item -ItemType File -Path "$outputDir\portable.flag" -Force | Out-Null

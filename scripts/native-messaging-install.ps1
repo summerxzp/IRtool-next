@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     注册/卸载 IRtool Native Messaging Host 到 Chrome/Edge 浏览器。
 
@@ -37,16 +37,19 @@ param(
 $ErrorActionPreference = "Stop"
 
 $HOST_NAME = "com.irtool.attribution"
+$HELPER_EXTENSION_ID = "mbgpppibaejglkaklcbceckkicbhkalp"
 
-# 浏览器注册表路径映射
+# 浏览器注册表路径与清单 JSON 目录映射
 $BROWSER_REG_PATHS = @{
     chrome = @{
         name = "Google Chrome"
         path = "HKCU:\SOFTWARE\Google\Chrome\NativeMessagingHosts\$HOST_NAME"
+        manifestDir = Join-Path $env:LOCALAPPDATA "Google\Chrome\NativeMessagingHosts"
     }
     edge = @{
         name = "Microsoft Edge"
         path = "HKCU:\SOFTWARE\Microsoft\Edge\NativeMessagingHosts\$HOST_NAME"
+        manifestDir = Join-Path $env:LOCALAPPDATA "Microsoft\Edge\NativeMessagingHosts"
     }
 }
 
@@ -70,7 +73,7 @@ function Get-DefaultHostPath {
 }
 
 function Install-Host {
-    param($RegPath, $BrowserName)
+    param($RegPath, $ManifestDir, $BrowserName)
 
     $finalHostPath = $HostPath
     if (-not $finalHostPath) {
@@ -80,30 +83,49 @@ function Install-Host {
     # 转换为绝对路径
     $finalHostPath = (Resolve-Path -Path $finalHostPath -ErrorAction Stop).Path
 
+    # 1. 生成 Chrome/Edge Native Messaging 清单 JSON（注册表必须指向此 JSON 而非 exe）
+    if (-not (Test-Path -Path $ManifestDir)) {
+        New-Item -ItemType Directory -Path $ManifestDir -Force | Out-Null
+    }
+    $manifestPath = Join-Path $ManifestDir "$HOST_NAME.json"
+    $manifestObj = [ordered]@{
+        name            = $HOST_NAME
+        description     = "IRtool Attribution Helper"
+        path            = $finalHostPath
+        type            = "stdio"
+        allowed_origins = @("chrome-extension://$HELPER_EXTENSION_ID/")
+    }
+    $manifestObj | ConvertTo-Json -Depth 4 | Set-Content -Path $manifestPath -Encoding UTF8
+
+    Write-Host "[$BrowserName] Manifest JSON written: $manifestPath"
     Write-Host "[$BrowserName] Registering Native Messaging Host at $RegPath"
     Write-Host "[$BrowserName] Host binary: $finalHostPath"
 
-    # 确保目录存在
+    # 2. 创建注册表项并把 (Default) 指向清单 JSON
     $parentDir = Split-Path -Path $RegPath -Parent
     if (-not (Test-Path -Path $parentDir)) {
         New-Item -Path $parentDir -Force | Out-Null
     }
-
-    # 创建注册表项
     New-Item -Path $RegPath -Force | Out-Null
-    New-ItemProperty -Path $RegPath -Name "(Default)" -Value $finalHostPath -Force | Out-Null
+    New-ItemProperty -Path $RegPath -Name "(Default)" -Value $manifestPath -Force | Out-Null
 
     Write-Host "[$BrowserName] Native Messaging Host registered successfully"
 }
 
 function Uninstall-Host {
-    param($RegPath, $BrowserName)
+    param($RegPath, $ManifestDir, $BrowserName)
 
     if (Test-Path -Path $RegPath) {
         Remove-Item -Path $RegPath -Recurse -Force
         Write-Host "[$BrowserName] Native Messaging Host unregistered"
     } else {
         Write-Host "[$BrowserName] Native Messaging Host not found, skipping"
+    }
+
+    $manifestPath = Join-Path $ManifestDir "$HOST_NAME.json"
+    if (Test-Path -Path $manifestPath) {
+        Remove-Item -Path $manifestPath -Force
+        Write-Host "[$BrowserName] Manifest JSON removed: $manifestPath"
     }
 }
 
@@ -119,8 +141,8 @@ if ($Browser -eq "all") {
 foreach ($b in $targets) {
     $regInfo = $BROWSER_REG_PATHS[$b]
     switch ($Action) {
-        "install" { Install-Host -RegPath $regInfo.path -BrowserName $regInfo.name }
-        "uninstall" { Uninstall-Host -RegPath $regInfo.path -BrowserName $regInfo.name }
+        "install" { Install-Host -RegPath $regInfo.path -ManifestDir $regInfo.manifestDir -BrowserName $regInfo.name }
+        "uninstall" { Uninstall-Host -RegPath $regInfo.path -ManifestDir $regInfo.manifestDir -BrowserName $regInfo.name }
     }
 }
 

@@ -66,18 +66,23 @@ pub struct HistoryAttribution {
 
 /// 将 Chromium transition 位掩码转为可读字符串
 ///
-/// Chromium 使用位掩码：低 5 位为基本类型，高位为限定符。
-/// 参考：chromium/src/ui/base/page_transition_types.h
+/// 使用 `parse_transition_full` 按 Chromium `ui/base/page_transition_types.h`
+/// 标准低 8 位（`PAGE_TRANSITION_CORE_MASK = 0xFF`）映射核心类型。
 pub fn transition_to_string(raw_transition: i64) -> String {
-    let base = raw_transition & 0x1F; // 低 5 位
-    match base {
-        0 => "LINK",
-        1 => "TYPED",
-        2 => "AUTO_BOOKMARK",
-        3 => "FORM_SUBMIT",
-        4 => "REDIRECT",
-        5 => "RELOAD",
-        _ => "UNKNOWN",
+    let (core, _) = parse_transition_full(raw_transition as u32);
+    match core {
+        TransitionCore::Link => "LINK",
+        TransitionCore::Typed => "TYPED",
+        TransitionCore::AutoBookmark => "AUTO_BOOKMARK",
+        TransitionCore::AutoSubframe => "AUTO_SUBFRAME",
+        TransitionCore::ManualSubframe => "MANUAL_SUBFRAME",
+        TransitionCore::Generated => "GENERATED",
+        TransitionCore::AutoToplevel => "AUTO_TOPLEVEL",
+        TransitionCore::FormSubmit => "FORM_SUBMIT",
+        TransitionCore::Reload => "RELOAD",
+        TransitionCore::Keyword => "KEYWORD",
+        TransitionCore::KeywordGenerated => "KEYWORD_GENERATED",
+        TransitionCore::Unknown => "UNKNOWN",
     }
     .to_string()
 }
@@ -147,17 +152,59 @@ pub fn parse_transition_full(raw: u32) -> (TransitionCore, Vec<TransitionQualifi
     (core, qualifiers)
 }
 
+/// 检测 `visits` 表是否存在指定列（兼容真实 Chromium schema 与旧版/测试 schema）
+fn visits_has_column(conn: &Connection, column: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare("PRAGMA table_info(visits)") else {
+        return false;
+    };
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1));
+    match rows {
+        Ok(names) => names.filter_map(|r| r.ok()).any(|n| n == column),
+        Err(_) => false,
+    }
+}
+
 /// 通过 `from_visit` 递归回溯跳转链
 ///
-/// 递归深度限制为 20 层，并加 500ms 超时保护，防止异常长链阻塞。
+/// 递归深度限制为 20 层，防环（HashSet），并加 500ms 超时保护。
+/// 动态兼容真实 Chromium `visits.external_referrer_url`（TEXT，Chrome 117+）、
+/// 旧版/测试 `visits.referrer`（INTEGER）及两者均缺失的 schema。
 pub fn build_navigation_chain(conn: &Connection, visit_id: i64) -> Vec<NavChainNode> {
     let mut chain = Vec::new();
+    let mut visited = std::collections::HashSet::new();
     let mut current_id = visit_id;
     let max_depth = 20;
     let start = std::time::Instant::now();
     let timeout = std::time::Duration::from_millis(500);
 
+    let referrer_expr = if visits_has_column(conn, "external_referrer_url") {
+        "v.external_referrer_url"
+    } else if visits_has_column(conn, "referrer") {
+        "v.referrer"
+    } else {
+        "NULL"
+    };
+
+    let sql = format!(
+        "SELECT u.url, u.title, v.from_visit, v.transition, {} \
+         FROM visits v \
+         JOIN urls u ON v.url = u.id \
+         WHERE v.id = ?",
+        referrer_expr
+    );
+
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("failed to prepare nav chain query: {}", e);
+            return chain;
+        }
+    };
+
     for _ in 0..max_depth {
+        if !visited.insert(current_id) {
+            break;
+        }
         if start.elapsed() > timeout {
             warn!(
                 "nav chain backtrace timed out after {}ms at visit_id={}",
@@ -167,26 +214,26 @@ pub fn build_navigation_chain(conn: &Connection, visit_id: i64) -> Vec<NavChainN
             break;
         }
 
-        let mut stmt = match conn.prepare(
-            "SELECT u.url, u.title, v.from_visit, v.transition, v.referrer \
-             FROM visits v \
-             JOIN urls u ON v.url = u.id \
-             WHERE v.id = ?",
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                warn!("failed to prepare nav chain query: {}", e);
-                break;
-            }
-        };
-
         let result = stmt.query_row(rusqlite::params![current_id], |row| {
+            let referrer = match row.get_ref(4)? {
+                rusqlite::types::ValueRef::Null => None,
+                rusqlite::types::ValueRef::Integer(id) => Some(id.to_string()),
+                rusqlite::types::ValueRef::Text(bytes) => {
+                    let s = String::from_utf8_lossy(bytes).trim().to_string();
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s)
+                    }
+                }
+                _ => None,
+            };
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, i64>(3)?,
-                row.get::<_, Option<i64>>(4)?,
+                referrer,
             ))
         });
 
@@ -199,7 +246,7 @@ pub fn build_navigation_chain(conn: &Connection, visit_id: i64) -> Vec<NavChainN
                     title,
                     transition: Some(transition_to_string(transition)),
                     qualifiers: qualifier_strs,
-                    referrer: referrer.map(|id| id.to_string()),
+                    referrer,
                 });
                 if from_visit == 0 {
                     break;
@@ -404,8 +451,9 @@ pub fn attribute_history(
 
     let target_webkit = webkit_timestamp::to_webkit_micros(&target_time);
 
-    // 收集 (visit_id, RecentActivity) 配对，构造时先填 score: None，后续回填
+    // 收集 (visit_id, RecentActivity) 配对，按 visit_id 去重（已归入更近 tier 的不再重复出现）
     let mut activities_with_visit_id: Vec<(i64, RecentActivity)> = Vec::new();
+    let mut seen_visit_ids = std::collections::HashSet::new();
     let mut best_visit_id: Option<i64> = None;
 
     for (tier, window_micros) in TIER_WINDOWS {
@@ -419,7 +467,7 @@ pub fn attribute_history(
              WHERE v.visit_time BETWEEN ? AND ? \
              ORDER BY ABS(v.visit_time - ?) ASC \
              LIMIT {}",
-            TIER_LIMIT
+            TIER_LIMIT * 3
         );
 
         let mut stmt = match conn.prepare(&sql) {
@@ -441,9 +489,17 @@ pub fn attribute_history(
 
         match rows {
             Ok(mapped_rows) => {
+                let mut tier_added = 0i64;
                 for row_result in mapped_rows {
+                    if tier_added >= TIER_LIMIT {
+                        break;
+                    }
                     match row_result {
                         Ok((url, title, visit_time, visit_id)) => {
+                            if !seen_visit_ids.insert(visit_id) {
+                                continue;
+                            }
+                            tier_added += 1;
                             let distance_micros = (visit_time - target_webkit).abs();
                             let distance_ms = distance_micros / 1_000;
 
@@ -463,8 +519,6 @@ pub fn attribute_history(
                             ));
 
                             // 取最近的 visit_id 作为 navigation chain 起点
-                            // 优先从 Tier 1 (Immediate) 取第一条（order by abs 保证最近）；
-                            // 若 Tier 1 无命中，则依次 fallback 到 Tier 2 (Nearby)、Tier 3 (Recent)
                             if best_visit_id.is_none() {
                                 best_visit_id = Some(visit_id);
                             }
@@ -543,26 +597,27 @@ mod tests {
 
     #[test]
     fn transition_form_submit() {
-        assert_eq!(transition_to_string(3), "FORM_SUBMIT");
+        assert_eq!(transition_to_string(7), "FORM_SUBMIT");
     }
 
     #[test]
-    fn transition_redirect() {
-        assert_eq!(transition_to_string(4), "REDIRECT");
+    fn transition_subframe_and_generated() {
+        assert_eq!(transition_to_string(3), "AUTO_SUBFRAME");
+        assert_eq!(transition_to_string(4), "MANUAL_SUBFRAME");
+        assert_eq!(transition_to_string(5), "GENERATED");
+        assert_eq!(transition_to_string(6), "AUTO_TOPLEVEL");
     }
 
     #[test]
     fn transition_reload() {
-        assert_eq!(transition_to_string(5), "RELOAD");
+        assert_eq!(transition_to_string(8), "RELOAD");
     }
 
     #[test]
     fn transition_with_qualifier_bits() {
-        // Chromium 使用位掩码，低 5 位为基本类型，高位为限定符
-        // 0x00000080 = CLIENT_REDIRECT 限定符，低 5 位仍为 0 (LINK)
-        assert_eq!(transition_to_string(0x80), "LINK");
-        // 0x00000100 = SERVER_REDIRECT 限定符，低 5 位为 4 (REDIRECT)
-        assert_eq!(transition_to_string(0x104), "REDIRECT");
+        // Chromium 使用位掩码：低 8 位为核心类型，高位为限定符
+        assert_eq!(transition_to_string(0x40000000), "LINK");
+        assert_eq!(transition_to_string(0x80000000_u32 as i64 | 7), "FORM_SUBMIT");
     }
 
     #[test]
@@ -652,7 +707,7 @@ mod tests {
 
     #[test]
     fn transition_unknown() {
-        assert_eq!(transition_to_string(6), "UNKNOWN");
+        assert_eq!(transition_to_string(11), "UNKNOWN");
         assert_eq!(transition_to_string(31), "UNKNOWN");
     }
 
@@ -760,6 +815,41 @@ mod tests {
         assert_eq!(chain[1].transition, Some("TYPED".to_string()));
     }
 
+    #[test]
+    fn nav_chain_modern_chromium_schema_with_external_referrer_url() {
+        // 真实 Chromium 117+ schema：visits 表无 referrer 列，使用 external_referrer_url TEXT
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT); \
+             CREATE TABLE visits (id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER, \
+             from_visit INTEGER, transition INTEGER, external_referrer_url TEXT);",
+        )
+        .unwrap();
+
+        conn.execute("INSERT INTO urls VALUES (1, 'https://forum.test/post', 'Forum')", [])
+            .unwrap();
+        conn.execute("INSERT INTO urls VALUES (2, 'https://evil.test/redir', 'Evil')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO visits VALUES (1, 1, 1000000, 0, 0, 'https://messenger.app/')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO visits VALUES (2, 2, 2000000, 1, ?1, '')",
+            rusqlite::params![0x80000000_u32 as i64],
+        )
+        .unwrap();
+
+        let chain = build_navigation_chain(&conn, 2);
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].url, "https://evil.test/redir");
+        assert!(chain[0].qualifiers.contains(&"ServerRedirect".to_string()));
+        assert_eq!(chain[0].referrer, None);
+        assert_eq!(chain[1].url, "https://forum.test/post");
+        assert_eq!(chain[1].referrer.as_deref(), Some("https://messenger.app/"));
+    }
+
     // ── 集成测试：使用内存 SQLite 数据库 ──────────────────────────
 
     /// 创建包含测试数据的内存 History 数据库
@@ -812,10 +902,10 @@ mod tests {
             rusqlite::params![base_webkit + 3_000_000],
         )
         .unwrap();
-        // visit 3: evil at T+4s, from visit 2 (页面内脚本)
+        // visit 3: evil at T+4s, from visit 2 (LINK + SERVER_REDIRECT)
         conn.execute(
-            "INSERT INTO visits (id, url, visit_time, from_visit, transition) VALUES (3, 3, ?1, 2, 4)",
-            rusqlite::params![base_webkit + 4_000_000],
+            "INSERT INTO visits (id, url, visit_time, from_visit, transition) VALUES (3, 3, ?1, 2, ?2)",
+            rusqlite::params![base_webkit + 4_000_000, (0x80000000_u32 as i64)],
         )
         .unwrap();
         // visit 4: news at T+12s, from_visit=0
@@ -918,7 +1008,8 @@ mod tests {
         assert_eq!(chain.len(), 3);
         // evil.com -> forum.example.com -> search.com
         assert_eq!(chain[0].url, "https://evil.com/payload");
-        assert_eq!(chain[0].transition, Some("REDIRECT".to_string()));
+        assert_eq!(chain[0].transition, Some("LINK".to_string()));
+        assert!(chain[0].qualifiers.contains(&"ServerRedirect".to_string()));
         assert_eq!(chain[1].url, "https://forum.example.com/thread");
         assert_eq!(chain[1].transition, Some("LINK".to_string()));
         assert_eq!(chain[2].url, "https://search.com/results");

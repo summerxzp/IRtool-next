@@ -1,6 +1,9 @@
 //! Phase 1 集成测试：本机浏览器数据读取验证
 
-use irtool_browser_forensics::{attribute_history, enumerate_profiles, scan_extensions, BrowserKind, TimeTier};
+use irtool_browser_forensics::{
+    attribute_history, enumerate_profiles, recover_tabs, scan_downloads, scan_extensions, scan_history, BrowserKind,
+    TimeTier,
+};
 
 /// 验证本机 Chrome Profile 枚举和扩展扫描
 #[test]
@@ -112,5 +115,39 @@ fn local_chrome_history_scan() {
         }
 
         assert_eq!(result.browser, BrowserKind::Chrome);
+    }
+}
+
+/// 验证本机 Edge/Chrome 真实 Session_* 标签页恢复 + History/Downloads 锁定库读取（仅输出统计数量）
+#[test]
+fn local_browser_session_and_sqlite_smoke() {
+    for browser in [BrowserKind::Edge, BrowserKind::Chrome] {
+        let profiles = enumerate_profiles(browser);
+        for profile in &profiles {
+            let tabs = recover_tabs(profile);
+            let hist = scan_history(profile, 20, None);
+            let dl = scan_downloads(profile);
+            eprintln!(
+                "[{:?}/{}] tabs={} (errors={}), recent_history={}, downloads={}",
+                browser,
+                profile.name,
+                tabs.tabs.len(),
+                tabs.parse_errors.len(),
+                hist.entries.len(),
+                dl.downloads.len()
+            );
+            assert!(
+                tabs.parse_errors.is_empty()
+                    || tabs.parse_errors.iter().all(|e| {
+                        e.contains("no Session/Tabs file found")
+                            || e.contains("DPAPI")
+                            || e.contains("locked by running browser")
+                    }),
+                "unexpected SNSS parse errors for {:?}/{}: {:?}",
+                browser,
+                profile.name,
+                tabs.parse_errors
+            );
+        }
     }
 }
