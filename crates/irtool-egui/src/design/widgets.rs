@@ -463,7 +463,8 @@ pub fn flat_button(
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, effective_fg);
     let icon_w = if icon.is_some() { 14.0 + 6.0 } else { 0.0 };
     let size = Vec2::new(galley.size().x + icon_w + metrics::CTRL_PAD_X * 2.0, metrics::CTRL_H);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
 
     let p = ui.painter();
     let rad = CornerRadius::same(metrics::RADIUS_CTRL);
@@ -638,6 +639,49 @@ pub fn multi_select_item(ui: &mut egui::Ui, label: &str, checked: bool, width: f
     );
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, label));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// 独立复选框控件（Design v2：16×16 圆角 4px，对齐 `multi_select_item` 视觉，禁用态收敛为柔和中性）。
+pub fn checkbox_box(ui: &mut egui::Ui, checked: bool, enabled: bool, label: &str, pal: &Palette) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), sense);
+    let p = ui.painter();
+    let rad = CornerRadius::same(4);
+    if !enabled {
+        if checked {
+            p.rect_filled(rect, rad, pal.bg_elev2);
+            p.rect_stroke(rect, rad, Stroke::new(1.0, pal.border_ctrl), StrokeKind::Inside);
+            icon::draw(ui, Icon::Check, rect.center(), 10.5, pal.fg_tertiary);
+        } else {
+            p.rect_filled(rect, rad, pal.bg_subtle);
+            p.rect_stroke(rect, rad, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+        }
+    } else if checked {
+        let fill = if resp.hovered() { pal.accent_hover() } else { pal.accent };
+        p.rect_filled(rect, rad, fill);
+        icon::draw(ui, Icon::Check, rect.center(), 10.5, pal.on_accent);
+    } else {
+        p.rect_filled(rect, rad, pal.bg_elev1);
+        p.rect_stroke(
+            rect,
+            rad,
+            Stroke::new(
+                1.0,
+                if resp.hovered() {
+                    pal.border_strong
+                } else {
+                    pal.border_ctrl
+                },
+            ),
+            StrokeKind::Inside,
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, checked, label));
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 /// 轻量化文本操作钮（用于多选弹层顶部「全选 / 清空」等轻量动作）。
@@ -853,20 +897,27 @@ pub fn show_modal(
                             let inner_w = modal_w - (metrics::MODAL_PAD as f32) * 2.0;
                             ui.allocate_ui_with_layout(
                                 Vec2::new(inner_w, metrics::MODAL_FOOTER_H),
-                                egui::Layout::left_to_right(egui::Align::Center),
+                                egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
+                                    footer_actions(ui);
                                     if let Some(hint) = cfg.footer_hint {
-                                        ui.label(
-                                            egui::RichText::new(hint)
-                                                .font(fonts::mono_caption())
-                                                .color(pal.fg_tertiary),
-                                        );
+                                        let remain = ui.available_width();
+                                        if remain > 24.0 {
+                                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                                ui.set_max_width(remain);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(hint)
+                                                            .font(fonts::mono_caption())
+                                                            .color(pal.fg_tertiary),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(hint);
+                                            });
+                                        }
                                     }
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        footer_actions(ui);
-                                    });
                                 },
                             );
                         })

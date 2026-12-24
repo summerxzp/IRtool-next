@@ -146,6 +146,7 @@ struct ShellFixture {
     network: NetworkPageState,
     modal_open: bool,
     primary_clicked: bool,
+    tool_checked: [bool; 3],
 }
 
 fn render_mock_shell(ui: &mut egui::Ui, f: &mut ShellFixture) {
@@ -161,9 +162,8 @@ fn render_mock_shell(ui: &mut egui::Ui, f: &mut ShellFixture) {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 ui.add_space(12.0);
-                let (lr, _) = ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
-                ui.painter().rect_filled(lr, egui::CornerRadius::same(4), pal.accent);
-                icon::draw(ui, Icon::Shield, lr.center(), 11.0, pal.on_accent);
+                let (lr, _) = ui.allocate_exact_size(egui::Vec2::splat(22.0), egui::Sense::hover());
+                icon::draw_app_logo(ui, lr.center(), 22.0);
                 ui.label(
                     egui::RichText::new("IRtool")
                         .font(fonts::body())
@@ -318,6 +318,7 @@ fn render_mock_shell(ui: &mut egui::Ui, f: &mut ShellFixture) {
         let mut open = f.modal_open;
         let mut dl_clicked = false;
         let mut close_clicked = false;
+        let mut toggle_idx: Option<usize> = None;
         widgets::show_modal(
             ui.ctx(),
             &pal,
@@ -326,8 +327,8 @@ fn render_mock_shell(ui: &mut egui::Ui, f: &mut ShellFixture) {
                 title: "外部工具管理",
                 icon: Some(Icon::Download),
                 icon_color: Some(pal.accent),
-                width: 460.0,
-                footer_hint: Some("download.sysinternals.com"),
+                width: 500.0,
+                footer_hint: None,
             },
             &mut open,
             |ui| {
@@ -341,56 +342,116 @@ fn render_mock_shell(ui: &mut egui::Ui, f: &mut ShellFixture) {
                     )
                     .wrap(),
                 );
-                for (name, file, optional) in [
-                    ("Sysmon", "缺失: Sysmon64.exe", false),
-                    ("Sigcheck", "缺失: sigcheck64.exe", true),
-                    ("Autoruns", "缺失: autorunsc64.exe", false),
-                ] {
-                    let role = if optional { pal.neutral } else { pal.warning };
+                let items = [
+                    ("Autoruns", "v14.12 — autorunsc64.exe", true, false),
+                    ("Sigcheck", "v2.06 — sigcheck64.exe", true, true),
+                    ("Sysmon", "缺失: Sysmon64.exe", false, false),
+                ];
+                for (idx, (name, detail, installed, optional)) in items.into_iter().enumerate() {
+                    let role = if installed {
+                        pal.success
+                    } else if optional {
+                        pal.neutral
+                    } else {
+                        pal.warning
+                    };
+                    let tile_ic = if installed {
+                        Icon::Check
+                    } else if optional {
+                        Icon::Shield
+                    } else {
+                        Icon::Bell
+                    };
+                    let checked = if installed { true } else { f.tool_checked[idx] };
+                    let cb_enabled = !installed;
                     egui::Frame::new()
                         .fill(pal.bg_subtle)
                         .stroke(egui::Stroke::new(1.0, pal.border))
                         .corner_radius(egui::CornerRadius::same(metrics::RADIUS_CTRL))
                         .inner_margin(egui::Margin::symmetric(12, 10))
                         .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                let (ir, _) = ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::hover());
-                                ui.painter()
-                                    .rect_filled(ir, egui::CornerRadius::same(metrics::RADIUS_CTRL), role.bg);
-                                ui.painter().rect_stroke(
-                                    ir,
-                                    egui::CornerRadius::same(metrics::RADIUS_CTRL),
-                                    egui::Stroke::new(1.0, role.border),
-                                    egui::StrokeKind::Inside,
-                                );
-                                icon::draw(ui, Icon::Shield, ir.center(), 14.0, role.fg);
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.label(
-                                        egui::RichText::new(name)
-                                            .font(fonts::control())
-                                            .strong()
-                                            .color(pal.fg_primary),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(file)
-                                            .font(fonts::mono_caption())
-                                            .color(pal.fg_tertiary),
-                                    );
-                                });
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    widgets::badge(
-                                        ui,
-                                        if optional { "可选" } else { "未安装" },
-                                        role.fg,
+                            let row_w = ui.available_width();
+                            ui.allocate_ui_with_layout(
+                                egui::Vec2::new(row_w, 34.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    if widgets::checkbox_box(ui, checked, cb_enabled, name, &pal).clicked()
+                                        && cb_enabled
+                                    {
+                                        toggle_idx = Some(idx);
+                                    }
+                                    let (ir, _) = ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::hover());
+                                    ui.painter().rect_filled(
+                                        ir,
+                                        egui::CornerRadius::same(metrics::RADIUS_CTRL),
                                         role.bg,
-                                        role.border,
                                     );
-                                });
-                            });
+                                    ui.painter().rect_stroke(
+                                        ir,
+                                        egui::CornerRadius::same(metrics::RADIUS_CTRL),
+                                        egui::Stroke::new(1.0, role.border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    icon::draw(ui, tile_ic, ir.center(), 14.0, role.fg);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            ui.label(
+                                                egui::RichText::new(name)
+                                                    .font(fonts::control())
+                                                    .strong()
+                                                    .color(pal.fg_primary),
+                                            );
+                                            if optional {
+                                                egui::Frame::new()
+                                                    .fill(pal.bg_elev2)
+                                                    .corner_radius(egui::CornerRadius::same(4))
+                                                    .inner_margin(egui::Margin::symmetric(5, 1))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new("可选")
+                                                                .font(fonts::caption())
+                                                                .color(pal.fg_tertiary),
+                                                        );
+                                                    });
+                                            }
+                                        });
+                                        ui.label(
+                                            egui::RichText::new(detail)
+                                                .font(fonts::mono_caption())
+                                                .color(pal.fg_tertiary),
+                                        );
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        widgets::badge(
+                                            ui,
+                                            if installed {
+                                                "已下载"
+                                            } else if optional {
+                                                "可选"
+                                            } else {
+                                                "缺失"
+                                            },
+                                            role.fg,
+                                            role.bg,
+                                            role.border,
+                                        );
+                                    });
+                                },
+                            );
                         });
                 }
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("来源: download.sysinternals.com (Microsoft 官方)")
+                            .font(fonts::mono_caption())
+                            .color(pal.fg_tertiary),
+                    )
+                    .wrap(),
+                );
             },
             |ui| {
                 if widgets::flat_button(
@@ -401,12 +462,22 @@ fn render_mock_shell(ui: &mut egui::Ui, f: &mut ShellFixture) {
                     pal.accent_hover(),
                     pal.on_accent,
                     None,
-                    true,
+                    f.tool_checked[2],
                 )
                 .clicked()
                 {
                     dl_clicked = true;
                 }
+                let _ = widgets::flat_button(
+                    ui,
+                    None,
+                    "重新检测",
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border_ctrl),
+                    true,
+                );
                 if widgets::flat_button(
                     ui,
                     None,
@@ -423,6 +494,9 @@ fn render_mock_shell(ui: &mut egui::Ui, f: &mut ShellFixture) {
                 }
             },
         );
+        if let Some(idx) = toggle_idx {
+            f.tool_checked[idx] = !f.tool_checked[idx];
+        }
         if dl_clicked {
             f.primary_clicked = true;
         }
@@ -463,6 +537,7 @@ fn p8_design_v2_shell_light_dark_and_modal() {
         network,
         modal_open: false,
         primary_clicked: false,
+        tool_checked: [true, true, true],
     };
 
     let mut harness = Harness::builder().with_size(egui::vec2(1280.0, 720.0)).build_ui_state(

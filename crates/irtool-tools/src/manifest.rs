@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Verification method for downloaded tools.
@@ -30,11 +30,11 @@ pub struct ToolManifest {
     pub optional: bool,
 }
 
-/// All tool manifests, keyed by tool id.
+/// All tool manifests, keyed by tool id (BTreeMap guarantees deterministic display order).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolManifests {
     #[serde(flatten)]
-    tools: HashMap<String, ToolManifest>,
+    tools: BTreeMap<String, ToolManifest>,
 }
 
 /// Installed tool version entry for manifest.json in the tools directory.
@@ -47,7 +47,7 @@ struct InstalledToolEntry {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct InstalledManifest {
     #[serde(flatten)]
-    tools: HashMap<String, InstalledToolEntry>,
+    tools: BTreeMap<String, InstalledToolEntry>,
 }
 
 /// Write/update the installed manifest.json in the tools directory.
@@ -58,9 +58,9 @@ pub fn write_installed_manifest(tools_dir: &Path, tool_id: &str, version: &str) 
     let mut installed = if manifest_path.exists() {
         let content = std::fs::read_to_string(&manifest_path)?;
         serde_json::from_str::<InstalledManifest>(&content)
-            .unwrap_or_else(|_| InstalledManifest { tools: HashMap::new() })
+            .unwrap_or_else(|_| InstalledManifest { tools: BTreeMap::new() })
     } else {
-        InstalledManifest { tools: HashMap::new() }
+        InstalledManifest { tools: BTreeMap::new() }
     };
 
     installed.tools.insert(
@@ -117,5 +117,21 @@ impl ToolManifests {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_returns_deterministic_order() {
+        let dir = std::env::temp_dir().join("irtool_manifest_order_test");
+        let first: Vec<String> = ToolManifests::load().check(&dir).into_iter().map(|t| t.id).collect();
+        assert_eq!(first, vec!["autoruns", "sigcheck", "sysmon"]);
+        for _ in 0..10 {
+            let next: Vec<String> = ToolManifests::load().check(&dir).into_iter().map(|t| t.id).collect();
+            assert_eq!(next, first);
+        }
     }
 }

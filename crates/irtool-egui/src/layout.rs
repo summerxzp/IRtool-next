@@ -126,11 +126,9 @@ impl IrtoolApp {
             ui.spacing_mut().item_spacing.x = 10.0;
             ui.add_space(12.0);
 
-            // Brand Shield 徽标 + 应用名 + 版本
-            let (logo_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-            ui.painter()
-                .rect_filled(logo_r, egui::CornerRadius::same(4), pal.accent);
-            design_icon::draw(ui, Icon::Shield, logo_r.center(), 11.0, pal.on_accent);
+            // IRtool 品牌徽标 + 应用名 + 版本
+            let (logo_r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+            design_icon::draw_app_logo(ui, logo_r.center(), 22.0);
 
             self.ui_label(
                 ui,

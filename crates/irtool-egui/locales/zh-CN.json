@@ -140,7 +140,8 @@
     "confirm": "确认",
     "add": "添加",
     "clear": "清空",
-    "close": "关闭"
+    "close": "关闭",
+    "installed": "已下载"
   },
   "database-search": {
     "export-csv": "导出 CSV",
@@ -1364,6 +1365,7 @@
       "title": "外部工具管理",
       "intro": "以下工具需要从 Microsoft 官方下载，IRTool 不会内置或二次分发这些二进制文件。",
       "checking": "检测中...",
+      "installed": "已下载",
       "optional": "可选",
       "missing": "缺失",
       "downloading": "正在下载... %{percent}%",

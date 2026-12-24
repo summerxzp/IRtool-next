@@ -140,7 +140,8 @@
     "confirm": "Confirm",
     "add": "Add",
     "clear": "Clear",
-    "close": "Close"
+    "close": "Close",
+    "installed": "Downloaded"
   },
   "database-search": {
     "export-csv": "Export CSV",
@@ -1364,6 +1365,7 @@
       "title": "External Tools",
       "intro": "The following tools must be downloaded from Microsoft. IRtool does not bundle or redistribute these binaries.",
       "checking": "Checking...",
+      "installed": "Downloaded",
       "optional": "optional",
       "missing": "Missing",
       "downloading": "Downloading... %{percent}%",

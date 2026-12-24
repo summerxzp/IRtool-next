@@ -48,6 +48,8 @@ pub struct IrtoolApp {
     // Startup dialogs
     tools_check_open: bool,
     tools_status: Vec<ToolStatus>,
+    /// 外部工具管理弹窗各工具的勾选状态（默认全部勾选为 true）。
+    tools_selected: std::collections::BTreeMap<String, bool>,
     tools_downloading: bool,
     tools_download_progress: std::collections::HashMap<String, u8>,
     tools_download_error: Option<String>,
@@ -194,6 +196,7 @@ impl IrtoolApp {
             theme_applied: false,
             tools_check_open: false,
             tools_status: Vec::new(),
+            tools_selected: std::collections::BTreeMap::new(),
             tools_downloading: false,
             tools_download_progress: std::collections::HashMap::new(),
             tools_download_error: None,
@@ -373,6 +376,7 @@ impl IrtoolApp {
         let mut recheck_clicked = false;
         let mut download_clicked = false;
         let mut relaunch_clicked = false;
+        let mut toggle_tool_id: Option<String> = None;
         let title = rust_i18n::t!("shell.tools.title");
         let intro = rust_i18n::t!("shell.tools.intro");
         let source = rust_i18n::t!("shell.tools.source");
@@ -385,8 +389,8 @@ impl IrtoolApp {
                 title: title.as_ref(),
                 icon: Some(Icon::Download),
                 icon_color: Some(pal.accent),
-                width: 472.0,
-                footer_hint: Some(source.as_ref()),
+                width: 500.0,
+                footer_hint: None,
             },
             &mut open,
             |ui| {
@@ -411,6 +415,7 @@ impl IrtoolApp {
                         );
                     });
                 } else {
+                    let installed_label = rust_i18n::t!("shell.tools.installed");
                     for tool in &self.tools_status {
                         let role = if tool.installed {
                             pal.success
@@ -426,85 +431,119 @@ impl IrtoolApp {
                         } else {
                             Icon::Bell
                         };
+                        let selected = if tool.installed {
+                            true
+                        } else {
+                            self.tools_selected.get(&tool.id).copied().unwrap_or(true)
+                        };
+                        let cb_enabled = !tool.installed && !self.tools_downloading;
+
                         egui::Frame::new()
                             .fill(pal.bg_subtle)
                             .stroke(egui::Stroke::new(1.0, pal.border))
                             .corner_radius(egui::CornerRadius::same(metrics::RADIUS_CTRL))
                             .inner_margin(egui::Margin::symmetric(12, 10))
                             .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 10.0;
-                                    // 左侧 28×28 状态图标块
-                                    let (tile_r, _) =
-                                        ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::hover());
-                                    let rad = egui::CornerRadius::same(metrics::RADIUS_CTRL);
-                                    ui.painter().rect_filled(tile_r, rad, role.bg);
-                                    ui.painter().rect_stroke(
-                                        tile_r,
-                                        rad,
-                                        egui::Stroke::new(1.0, role.border),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    design_icon::draw(ui, tile_icon, tile_r.center(), 14.0, role.fg);
-
-                                    // 中间名称 + 详情
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            ui.label(
-                                                egui::RichText::new(tool_label(&tool.id))
-                                                    .font(fonts::control())
-                                                    .strong()
-                                                    .color(pal.fg_primary),
-                                            );
-                                            if tool.optional {
-                                                let optional = rust_i18n::t!("shell.tools.optional");
-                                                egui::Frame::new()
-                                                    .fill(pal.bg_elev2)
-                                                    .corner_radius(egui::CornerRadius::same(4))
-                                                    .inner_margin(egui::Margin::symmetric(5, 1))
-                                                    .show(ui, |ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(optional.as_ref())
-                                                                .font(fonts::caption())
-                                                                .color(pal.fg_tertiary),
-                                                        );
-                                                    });
-                                            }
-                                        });
-                                        let missing = rust_i18n::t!("shell.tools.missing");
-                                        let detail = if tool.installed {
-                                            format!(
-                                                "v{} — {}",
-                                                tool.version.as_deref().unwrap_or("?"),
-                                                tool.files.join(", ")
-                                            )
-                                        } else {
-                                            format!("{}: {}", missing.as_ref(), tool.missing_files.join(", "))
-                                        };
-                                        ui.label(
-                                            egui::RichText::new(detail)
-                                                .font(fonts::mono_caption())
-                                                .color(pal.fg_tertiary),
+                                let row_w = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    egui::Vec2::new(row_w, 34.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        // 左侧复选框（默认全部勾选；已下载项锁定为勾选态）
+                                        let cb_resp = dwidgets::checkbox_box(
+                                            ui,
+                                            selected,
+                                            cb_enabled,
+                                            tool_label(&tool.id),
+                                            &pal,
                                         );
-                                    });
+                                        if tool.installed {
+                                            cb_resp.on_hover_text(installed_label.as_ref());
+                                        } else if cb_resp.clicked() && cb_enabled {
+                                            toggle_tool_id = Some(tool.id.clone());
+                                        }
 
-                                    // 右侧状态徽章
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let badge_text = if tool.installed {
-                                            rust_i18n::t!("common.installed")
-                                        } else if tool.optional {
-                                            rust_i18n::t!("shell.tools.optional")
-                                        } else {
-                                            rust_i18n::t!("shell.tools.missing")
-                                        };
-                                        dwidgets::badge(ui, badge_text.as_ref(), role.fg, role.bg, role.border);
-                                    });
-                                });
+                                        // 状态图标块（28×28）
+                                        let (tile_r, _) =
+                                            ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::hover());
+                                        let rad = egui::CornerRadius::same(metrics::RADIUS_CTRL);
+                                        ui.painter().rect_filled(tile_r, rad, role.bg);
+                                        ui.painter().rect_stroke(
+                                            tile_r,
+                                            rad,
+                                            egui::Stroke::new(1.0, role.border),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        design_icon::draw(ui, tile_icon, tile_r.center(), 14.0, role.fg);
+
+                                        // 中间名称 + 详情
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                ui.label(
+                                                    egui::RichText::new(tool_label(&tool.id))
+                                                        .font(fonts::control())
+                                                        .strong()
+                                                        .color(pal.fg_primary),
+                                                );
+                                                if tool.optional {
+                                                    let optional = rust_i18n::t!("shell.tools.optional");
+                                                    egui::Frame::new()
+                                                        .fill(pal.bg_elev2)
+                                                        .corner_radius(egui::CornerRadius::same(4))
+                                                        .inner_margin(egui::Margin::symmetric(5, 1))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(optional.as_ref())
+                                                                    .font(fonts::caption())
+                                                                    .color(pal.fg_tertiary),
+                                                            );
+                                                        });
+                                                }
+                                            });
+                                            let missing = rust_i18n::t!("shell.tools.missing");
+                                            let detail = if tool.installed {
+                                                format!(
+                                                    "v{} — {}",
+                                                    tool.version.as_deref().unwrap_or("?"),
+                                                    tool.files.join(", ")
+                                                )
+                                            } else {
+                                                format!("{}: {}", missing.as_ref(), tool.missing_files.join(", "))
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(detail)
+                                                    .font(fonts::mono_caption())
+                                                    .color(pal.fg_tertiary),
+                                            );
+                                        });
+
+                                        // 右侧状态徽章
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            let badge_text = if tool.installed {
+                                                rust_i18n::t!("shell.tools.installed")
+                                            } else if tool.optional {
+                                                rust_i18n::t!("shell.tools.optional")
+                                            } else {
+                                                rust_i18n::t!("shell.tools.missing")
+                                            };
+                                            dwidgets::badge(ui, badge_text.as_ref(), role.fg, role.bg, role.border);
+                                        });
+                                    },
+                                );
                             });
                     }
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(source.as_ref())
+                                .font(fonts::mono_caption())
+                                .color(pal.fg_tertiary),
+                        )
+                        .wrap(),
+                    );
                 }
 
                 // 下载进度
@@ -587,7 +626,11 @@ impl IrtoolApp {
                 let download_missing = rust_i18n::t!("shell.tools.download-missing");
                 let close = rust_i18n::t!("shell.tools.close");
 
-                let missing = self.tools_status.iter().any(|t| !t.installed);
+                let has_missing = self.tools_status.iter().any(|t| !t.installed);
+                let has_selected_missing = self
+                    .tools_status
+                    .iter()
+                    .any(|t| !t.installed && self.tools_selected.get(&t.id).copied().unwrap_or(true));
                 if self.tools_download_done && !self.tools_downloading && self.tools_download_error.is_none() {
                     if dwidgets::flat_button(
                         ui,
@@ -603,7 +646,7 @@ impl IrtoolApp {
                     {
                         relaunch_clicked = true;
                     }
-                } else if missing
+                } else if has_missing
                     && !self.tools_downloading
                     && !self.tools_download_done
                     && dwidgets::flat_button(
@@ -614,7 +657,7 @@ impl IrtoolApp {
                         pal.accent_hover(),
                         pal.on_accent,
                         None,
-                        true,
+                        has_selected_missing,
                     )
                     .clicked()
                 {
@@ -653,6 +696,11 @@ impl IrtoolApp {
             },
         );
 
+        if let Some(id) = toggle_tool_id {
+            let entry = self.tools_selected.entry(id).or_insert(true);
+            *entry = !*entry;
+        }
+
         if close_clicked {
             self.tools_download_done = false;
             open = false;
@@ -671,13 +719,13 @@ impl IrtoolApp {
         }
 
         if download_clicked {
-            let missing: Vec<String> = self
+            let to_download: Vec<String> = self
                 .tools_status
                 .iter()
-                .filter(|t| !t.installed)
+                .filter(|t| !t.installed && self.tools_selected.get(&t.id).copied().unwrap_or(true))
                 .map(|t| t.id.clone())
                 .collect();
-            if !missing.is_empty() {
+            if !to_download.is_empty() {
                 self.tools_downloading = true;
                 self.tools_download_done = false;
                 self.tools_download_progress.clear();
@@ -685,7 +733,7 @@ impl IrtoolApp {
                 let ctx_clone = self.ctx.clone();
                 self.rt.handle().spawn(async move {
                     let svc = ToolsService { ctx: &ctx_clone };
-                    if let Err(e) = svc.download(missing).await {
+                    if let Err(e) = svc.download(to_download).await {
                         tracing::error!("下载工具失败: {}", e);
                     }
                 });
@@ -884,6 +932,9 @@ impl IrtoolApp {
         // 1h. Drain tools check results — 缺失则弹窗
         while let Ok(statuses) = self.tools_refresh_rx.try_recv() {
             let was_downloading = self.tools_downloading;
+            for tool in &statuses {
+                self.tools_selected.entry(tool.id.clone()).or_insert(true);
+            }
             self.tools_status = statuses.clone();
             if was_downloading {
                 // 下载完成后的重新检测，不自动关闭弹窗，让用户看到结果

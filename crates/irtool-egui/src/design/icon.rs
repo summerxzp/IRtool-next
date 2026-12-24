@@ -158,6 +158,71 @@ pub fn draw(ui: &mut Ui, icon: Icon, center: Pos2, size: f32, color: Color32) {
     }
 }
 
+/// 在 `center` 处以 `size`（逻辑像素，pt）绘制 IRtool 品牌图标（内嵌 `assets/icon.png`）。
+///
+/// 解码后自动紧裁透明边距并经 Lanczos3 按目标物理像素尺寸高质量缩放，
+/// 按 `(ctx, px)` 缓存在 egui Context 临时存储中，保证顶栏与高分屏下边缘锐利。
+pub fn draw_app_logo(ui: &mut Ui, center: Pos2, size: f32) {
+    const LOGO_BYTES: &[u8] = include_bytes!("../../assets/icon.png");
+    let ppp = ui.ctx().pixels_per_point();
+    let px = ((size * ppp).round() as u32).max(16);
+    let cache_id = eframe::egui::Id::new(("irtool_app_logo_tex", px));
+
+    let tex: Option<TextureHandle> = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<TextureHandle>(cache_id))
+        .or_else(|| {
+            let img = image::load_from_memory(LOGO_BYTES).ok()?;
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+
+            // 计算非透明像素包围盒，去除四周多余透明留白
+            let mut min_x = w;
+            let mut min_y = h;
+            let mut max_x = 0u32;
+            let mut max_y = 0u32;
+            for (x, y, p) in rgba.enumerate_pixels() {
+                if p[3] > 10 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+
+            let cropped = if max_x >= min_x && max_y >= min_y {
+                let bw = max_x - min_x + 1;
+                let bh = max_y - min_y + 1;
+                let pad = (bw.max(bh) as f32 * 0.03).round() as u32;
+                let side = (bw.max(bh) + pad * 2).min(w.min(h));
+                let cx = (min_x + max_x) / 2;
+                let cy = (min_y + max_y) / 2;
+                let x0 = cx.saturating_sub(side / 2).min(w.saturating_sub(side));
+                let y0 = cy.saturating_sub(side / 2).min(h.saturating_sub(side));
+                image::imageops::crop_imm(&rgba, x0, y0, side, side).to_image()
+            } else {
+                rgba
+            };
+
+            let resized = image::imageops::resize(&cropped, px, px, image::imageops::FilterType::Lanczos3);
+            let color_img =
+                eframe::egui::ColorImage::from_rgba_unmultiplied([px as usize, px as usize], resized.as_raw());
+            let handle = ui.ctx().load_texture(
+                format!("design-icon/app-logo/{}", px),
+                color_img,
+                eframe::egui::TextureOptions::LINEAR,
+            );
+            ui.ctx().data_mut(|d| d.insert_temp(cache_id, handle.clone()));
+            Some(handle)
+        });
+
+    if let Some(tex) = tex {
+        let rect = Rect::from_center_size(center, Vec2::splat(size));
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
+    }
+}
+
 /// 图标按钮（spec §4 IconButton：16px 图标 + hover 软底，圆角 6）。
 /// 返回普通按钮 Response（hover 提示由调用方 `.on_hover_text` 附加）。
 pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, size: f32) -> eframe::egui::Response {
