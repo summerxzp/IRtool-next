@@ -243,13 +243,7 @@ impl TableShell {
     ///
     /// 页面职责：行底色（选中/risk/焦点，用 [`paint_row_bg`]/[`RowCtx`]）、
     /// 单元格内容（零分配）、show 后处理 [`TableOutput`] 并重建视图索引。
-    pub fn show<R, M>(
-        &mut self,
-        ui: &mut egui::Ui,
-        rows_count: usize,
-        mut row_hook: R,
-        mut menu_hook: M,
-    ) -> TableOutput
+    pub fn show<R, M>(&mut self, ui: &mut egui::Ui, rows_count: usize, mut row_hook: R, mut menu_hook: M) -> TableOutput
     where
         R: FnMut(&mut egui_extras::TableRow<'_, '_>, RowCtx),
         M: FnMut(&mut egui::Ui, usize),
@@ -261,8 +255,7 @@ impl TableShell {
         let mut out = TableOutput::default();
 
         // ── 键盘导航（仅本表是「最后活跃表格」且无文本编辑器抢占时响应）──
-        let last_active: Option<egui::Id> =
-            ui.memory(|m| m.data.get_temp(egui::Id::new(LAST_ACTIVE_TABLE)));
+        let last_active: Option<egui::Id> = ui.memory(|m| m.data.get_temp(egui::Id::new(LAST_ACTIVE_TABLE)));
         let is_active = last_active == Some(table_id);
         let mut scroll_target: Option<usize> = None;
         if is_active && rows_count > 0 && !ui.ctx().egui_wants_keyboard_input() {
@@ -270,7 +263,10 @@ impl TableShell {
             let up = ui.ctx().input(|i| i.key_pressed(egui::Key::ArrowUp));
             let enter = ui.ctx().input(|i| i.key_pressed(egui::Key::Enter));
             if down || up {
-                let cur = self.focused.map(|f| f as isize).unwrap_or(if down { -1 } else { rows_count as isize });
+                let cur = self
+                    .focused
+                    .map(|f| f as isize)
+                    .unwrap_or(if down { -1 } else { rows_count as isize });
                 let next = (cur + if down { 1 } else { -1 }).clamp(0, rows_count as isize - 1) as usize;
                 self.focused = Some(next);
                 scroll_target = Some(next);
@@ -295,98 +291,98 @@ impl TableShell {
             .id_salt((self.id, "hscroll"))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-        // 行/列间距全归零：egui_extras 的行距与列间缝都来自 item_spacing，
-        // 任一非零都会把行背景（选中/risk 高亮）切成碎块。列间视觉间距由 CELL_PAD_X 提供。
-        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-        // 去掉列间常驻竖线：egui_extras 常态读 noninteractive.bg_stroke，hover/拖拽读 hovered/active.bg_stroke，
-        // 置 NONE 后常态无竖线、鼠标悬停列边界时仍显示细腻拖拽参考线并保持列宽调整能力。
-        ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
-        let table_clip = ui.clip_rect();
-        let mut builder = TableBuilder::new(ui)
-            .id_salt(self.id)
-            .striped(false)
-            .resizable(true)
-            .sense(Sense::click())
-            .cell_layout(egui::Layout::left_to_right(Align::Center))
-            .min_scrolled_height(0.0);
-        if let Some(row) = scroll_target {
-            builder = builder.scroll_to_row(row, Some(Align::Center));
-        }
-        for col in &self.columns {
-            builder = builder.column(
-                Column::initial(col.width)
-                    .range(col.min_width..=col.max_width)
-                    .clip(true),
-            );
-        }
-
-        // ── 表头：caption 字号 fg-secondary，点击循环排序 asc→desc→无 ──
-            let table = builder.header(HEADER_HEIGHT, |mut header| {
-                for col in &self.columns {
-                    let sorted = sort.filter(|(cid, _)| *cid == col.id).map(|(_, asc)| asc);
-                    let col_id = col.id;
-                    header.col(|ui| {
-                        if header_cell(ui, &pal, col.title_key, sorted) {
-                            clicked_col = Some(col_id);
-                        }
-                    });
+                // 行/列间距全归零：egui_extras 的行距与列间缝都来自 item_spacing，
+                // 任一非零都会把行背景（选中/risk 高亮）切成碎块。列间视觉间距由 CELL_PAD_X 提供。
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                // 去掉列间常驻竖线：egui_extras 常态读 noninteractive.bg_stroke，hover/拖拽读 hovered/active.bg_stroke，
+                // 置 NONE 后常态无竖线、鼠标悬停列边界时仍显示细腻拖拽参考线并保持列宽调整能力。
+                ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
+                let table_clip = ui.clip_rect();
+                let mut builder = TableBuilder::new(ui)
+                    .id_salt(self.id)
+                    .striped(false)
+                    .resizable(true)
+                    .sense(Sense::click())
+                    .cell_layout(egui::Layout::left_to_right(Align::Center))
+                    .min_scrolled_height(0.0);
+                if let Some(row) = scroll_target {
+                    builder = builder.scroll_to_row(row, Some(Align::Center));
                 }
-            });
+                for col in &self.columns {
+                    builder = builder.column(
+                        Column::initial(col.width)
+                            .range(col.min_width..=col.max_width)
+                            .clip(true),
+                    );
+                }
 
-            let _ = table.body(|body| {
-                // 快照本帧列宽（拖拽检测 + 写回 + 持久化判定；widths 在 TableBody 上）
-                frame_widths = body.widths().to_vec();
-                let row_height = self.density.row_height();
-                body.rows(row_height, rows_count, |mut row| {
-                    let index = row.index();
-                    let ctx = RowCtx {
-                        index,
-                        focused: self.focused == Some(index),
-                        selected: self.selected == Some(index),
-                    };
-                    row_hook(&mut row, ctx);
-
-                    // 行交互（union of cells）。右键菜单每帧挂载以维持开启状态，
-                    // 展开时才执行 menu_hook。
-                    let rresp = row.response();
-                    // Design v2：每行底部 1px 物理像素对齐细线 + 选中行左侧 3px accent 指示竖条（严格裁切到 ScrollArea 可视区）
-                    {
-                        let ppp = rresp.ctx.pixels_per_point();
-                        let rr = rresp.rect;
-                        let y_bot = (rr.bottom() * ppp).round() / ppp;
-                        let p = rresp.ctx.layer_painter(rresp.layer_id).with_clip_rect(table_clip);
-                        p.hline(rr.x_range(), y_bot, egui::Stroke::new(1.0, pal.row_line));
-                        if ctx.selected {
-                            let y_top = (rr.top() * ppp).round() / ppp;
-                            p.rect_filled(
-                                egui::Rect::from_min_max(
-                                    egui::pos2(rr.left(), y_top),
-                                    egui::pos2(rr.left() + 3.0, y_bot),
-                                ),
-                                0.0,
-                                pal.accent,
-                            );
-                        }
+                // ── 表头：caption 字号 fg-secondary，点击循环排序 asc→desc→无 ──
+                let table = builder.header(HEADER_HEIGHT, |mut header| {
+                    for col in &self.columns {
+                        let sorted = sort.filter(|(cid, _)| *cid == col.id).map(|(_, asc)| asc);
+                        let col_id = col.id;
+                        header.col(|ui| {
+                            if header_cell(ui, &pal, col.title_key, sorted) {
+                                clicked_col = Some(col_id);
+                            }
+                        });
                     }
-                    if rresp.clicked() {
-                        out.clicked = Some(index);
-                        self.focused = Some(index);
-                    }
-                    if rresp.double_clicked() {
-                        out.double_clicked = Some(index);
-                    }
-                    if rresp.secondary_clicked() {
-                        out.secondary_clicked = Some(index);
-                        self.focused = Some(index);
-                    }
-                    // 固定菜单 ID（table_id + 行号）：egui_extras 0.36 的 row.response().id
-                    // 在选中态/前景面板变化时尾部 auto-id 可能跳变，导致右键菜单下一帧瞬关。
-                    egui::Popup::context_menu(&rresp)
-                        .id(table_id.with(("row_ctx_menu", index)))
-                        .show(|ui| menu_hook(ui, index));
                 });
-            });
-            clicked_col
+
+                let _ = table.body(|body| {
+                    // 快照本帧列宽（拖拽检测 + 写回 + 持久化判定；widths 在 TableBody 上）
+                    frame_widths = body.widths().to_vec();
+                    let row_height = self.density.row_height();
+                    body.rows(row_height, rows_count, |mut row| {
+                        let index = row.index();
+                        let ctx = RowCtx {
+                            index,
+                            focused: self.focused == Some(index),
+                            selected: self.selected == Some(index),
+                        };
+                        row_hook(&mut row, ctx);
+
+                        // 行交互（union of cells）。右键菜单每帧挂载以维持开启状态，
+                        // 展开时才执行 menu_hook。
+                        let rresp = row.response();
+                        // Design v2：每行底部 1px 物理像素对齐细线 + 选中行左侧 3px accent 指示竖条（严格裁切到 ScrollArea 可视区）
+                        {
+                            let ppp = rresp.ctx.pixels_per_point();
+                            let rr = rresp.rect;
+                            let y_bot = (rr.bottom() * ppp).round() / ppp;
+                            let p = rresp.ctx.layer_painter(rresp.layer_id).with_clip_rect(table_clip);
+                            p.hline(rr.x_range(), y_bot, egui::Stroke::new(1.0, pal.row_line));
+                            if ctx.selected {
+                                let y_top = (rr.top() * ppp).round() / ppp;
+                                p.rect_filled(
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(rr.left(), y_top),
+                                        egui::pos2(rr.left() + 3.0, y_bot),
+                                    ),
+                                    0.0,
+                                    pal.accent,
+                                );
+                            }
+                        }
+                        if rresp.clicked() {
+                            out.clicked = Some(index);
+                            self.focused = Some(index);
+                        }
+                        if rresp.double_clicked() {
+                            out.double_clicked = Some(index);
+                        }
+                        if rresp.secondary_clicked() {
+                            out.secondary_clicked = Some(index);
+                            self.focused = Some(index);
+                        }
+                        // 固定菜单 ID（table_id + 行号）：egui_extras 0.36 的 row.response().id
+                        // 在选中态/前景面板变化时尾部 auto-id 可能跳变，导致右键菜单下一帧瞬关。
+                        egui::Popup::context_menu(&rresp)
+                            .id(table_id.with(("row_ctx_menu", index)))
+                            .show(|ui| menu_hook(ui, index));
+                    });
+                });
+                clicked_col
             })
             .inner;
 
@@ -504,39 +500,21 @@ pub fn paint_row_bg(ui: &mut egui::Ui, color: Color32) {
     let ppp = ui.ctx().pixels_per_point();
     let rect = ui.max_rect();
     let r = egui::Rect::from_min_max(
-        egui::pos2(
-            (rect.min.x * ppp).round() / ppp,
-            (rect.min.y * ppp).round() / ppp,
-        ),
-        egui::pos2(
-            (rect.max.x * ppp).round() / ppp,
-            (rect.max.y * ppp).round() / ppp,
-        ),
+        egui::pos2((rect.min.x * ppp).round() / ppp, (rect.min.y * ppp).round() / ppp),
+        egui::pos2((rect.max.x * ppp).round() / ppp, (rect.max.y * ppp).round() / ppp),
     );
     ui.painter().rect_filled(r, 0.0, color);
 }
 
 /// 单元格文本标签（table 字号 + 不可选中，防文本光标）。
 pub fn cell_label(ui: &mut egui::Ui, text: &str, color: Color32) {
-    ui.add(
-        egui::Label::new(
-            eframe::egui::RichText::new(text)
-                .font(fonts::table())
-                .color(color),
-        )
-        .selectable(false),
-    );
+    ui.add(egui::Label::new(eframe::egui::RichText::new(text).font(fonts::table()).color(color)).selectable(false));
 }
 
 /// 单元格等宽文本（时间戳/端点/PID/路径等，spec §3.1 mono 清单）。
 pub fn cell_mono_label(ui: &mut egui::Ui, text: &str, color: Color32) {
     ui.add(
-        egui::Label::new(
-            eframe::egui::RichText::new(text)
-                .font(fonts::mono_table())
-                .color(color),
-        )
-        .selectable(false),
+        egui::Label::new(eframe::egui::RichText::new(text).font(fonts::mono_table()).color(color)).selectable(false),
     );
 }
 

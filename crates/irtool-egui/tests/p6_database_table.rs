@@ -291,13 +291,25 @@ fn p6_database_table_interactions() {
     harness.root().get_all_by_label("时间").next().unwrap().click();
     harness.run_steps(4);
     let y_dns_asc = harness.root().get_by_label("c2.db-test.local").rect().top();
-    let y_mstsc_asc = harness.root().get_all_by_label("10.0.0.5:3389").next().unwrap().rect().top();
+    let y_mstsc_asc = harness
+        .root()
+        .get_all_by_label("10.0.0.5:3389")
+        .next()
+        .unwrap()
+        .rect()
+        .top();
     assert!(y_dns_asc < y_mstsc_asc, "时间升序时早期事件应在上方");
 
     harness.root().get_all_by_label("时间").next().unwrap().click();
     harness.run_steps(4);
     let y_dns_desc = harness.root().get_by_label("c2.db-test.local").rect().top();
-    let y_mstsc_desc = harness.root().get_all_by_label("10.0.0.5:3389").next().unwrap().rect().top();
+    let y_mstsc_desc = harness
+        .root()
+        .get_all_by_label("10.0.0.5:3389")
+        .next()
+        .unwrap()
+        .rect()
+        .top();
     assert!(y_mstsc_desc < y_dns_desc, "时间降序时最新事件应在上方");
 
     // ── 4. 来源 / 事件类型下拉交互 ───────────────────────────

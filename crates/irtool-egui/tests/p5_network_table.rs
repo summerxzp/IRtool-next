@@ -14,7 +14,7 @@
 use std::path::PathBuf;
 
 use eframe::egui;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{kittest::Queryable, Harness};
 use irtool_egui::pages::network::NetworkPageState;
 use irtool_net_monitor::{CmdlineStatus, ConnState, Family, NetConn, NetEndpoint, Proto};
 use irtool_service::context::AppContext;
@@ -56,8 +56,14 @@ fn conn(pid: u32, name: &str, state: ConnState, remote: (&str, u16), is_current:
     NetConn {
         proto,
         family: if remote.0.contains(':') { Family::V6 } else { Family::V4 },
-        local: NetEndpoint { addr: "127.0.0.1".into(), port: 5000 + pid as u16 },
-        remote: NetEndpoint { addr: remote.0.into(), port: remote.1 },
+        local: NetEndpoint {
+            addr: "127.0.0.1".into(),
+            port: 5000 + pid as u16,
+        },
+        remote: NetEndpoint {
+            addr: remote.0.into(),
+            port: remote.1,
+        },
         state,
         pid,
         process_name: Some(name.into()),
@@ -75,20 +81,93 @@ fn conn(pid: u32, name: &str, state: ConnState, remote: (&str, u16), is_current:
 fn snapshot() -> irtool_service::dto::network::NetworkSnapshotPayload {
     use irtool_service::dto::network::NetworkSnapshotPayload;
     let items = vec![
-        conn(100, "alpha.exe", ConnState::Established, ("8.130.222.211", 443), true, Proto::Tcp),
-        conn(101, "bravo.exe", ConnState::CloseWait, ("172.64.146.88", 443), true, Proto::Tcp),
-        conn(102, "charlie.exe", ConnState::Established, ("82.23.246.148", 443), true, Proto::Tcp), // 恶意 IP → danger 高亮
-        conn(103, "delta.exe", ConnState::TimeWait, ("59.110.96.118", 443), false, Proto::Tcp),     // 历史行
+        conn(
+            100,
+            "alpha.exe",
+            ConnState::Established,
+            ("8.130.222.211", 443),
+            true,
+            Proto::Tcp,
+        ),
+        conn(
+            101,
+            "bravo.exe",
+            ConnState::CloseWait,
+            ("172.64.146.88", 443),
+            true,
+            Proto::Tcp,
+        ),
+        conn(
+            102,
+            "charlie.exe",
+            ConnState::Established,
+            ("82.23.246.148", 443),
+            true,
+            Proto::Tcp,
+        ), // 恶意 IP → danger 高亮
+        conn(
+            103,
+            "delta.exe",
+            ConnState::TimeWait,
+            ("59.110.96.118", 443),
+            false,
+            Proto::Tcp,
+        ), // 历史行
         conn(104, "echo.exe", ConnState::Listen, ("0.0.0.0", 0), true, Proto::Tcp),
         conn(105, "foxtrot.exe", ConnState::None, ("::", 0), true, Proto::Udp),
-        conn(106, "golf.exe", ConnState::Established, ("8.130.222.211", 443), true, Proto::Tcp),
-        conn(107, "hotel.exe", ConnState::SynSent, ("127.0.0.1", 7890), true, Proto::Tcp),
-        conn(108, "india.exe", ConnState::Established, ("192.168.1.8", 5353), true, Proto::Udp),
-        conn(109, "juliet.exe", ConnState::Established, ("8.130.222.211", 443), true, Proto::Tcp),
-        conn(110, "kilo.exe", ConnState::Established, ("8.130.222.211", 443), true, Proto::Tcp),
-        conn(111, "mike.exe", ConnState::Established, ("8.130.222.211", 443), true, Proto::Tcp),
+        conn(
+            106,
+            "golf.exe",
+            ConnState::Established,
+            ("8.130.222.211", 443),
+            true,
+            Proto::Tcp,
+        ),
+        conn(
+            107,
+            "hotel.exe",
+            ConnState::SynSent,
+            ("127.0.0.1", 7890),
+            true,
+            Proto::Tcp,
+        ),
+        conn(
+            108,
+            "india.exe",
+            ConnState::Established,
+            ("192.168.1.8", 5353),
+            true,
+            Proto::Udp,
+        ),
+        conn(
+            109,
+            "juliet.exe",
+            ConnState::Established,
+            ("8.130.222.211", 443),
+            true,
+            Proto::Tcp,
+        ),
+        conn(
+            110,
+            "kilo.exe",
+            ConnState::Established,
+            ("8.130.222.211", 443),
+            true,
+            Proto::Tcp,
+        ),
+        conn(
+            111,
+            "mike.exe",
+            ConnState::Established,
+            ("8.130.222.211", 443),
+            true,
+            Proto::Tcp,
+        ),
     ];
-    NetworkSnapshotPayload { items, timestamp: 1787000000 }
+    NetworkSnapshotPayload {
+        items,
+        timestamp: 1787000000,
+    }
 }
 
 struct Bench {
@@ -115,7 +194,10 @@ impl Bench {
         Bench {
             page,
             ctx: AppContext::new(irtool_core::AppDirs::detect()),
-            rt: tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap(),
+            rt: tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
             feed_requested: false,
             fed: false,
             themed: false,
@@ -228,7 +310,6 @@ fn p5_network_table_interactions() {
     harness.root().get_by_label("标准").click();
     harness.run_steps(4);
 
-
     // ── 3. 表头点击排序：首次出现 desc → asc ─────────────────
     harness.run_steps(3); // 布局沉降帧（密度切换后）
     let hdr = harness.root().get_all_by_label("首次出现").next().unwrap();
@@ -262,7 +343,10 @@ fn p5_network_table_interactions() {
     // ── 5. 右键菜单（菜单项对齐 React 版）─────────────────────
     harness.root().get_by_label("bravo.exe").click_secondary();
     harness.run_steps(4);
-    assert!(harness.root().query_by_label("复制行").is_some(), "右键菜单应含「复制行」");
+    assert!(
+        harness.root().query_by_label("复制行").is_some(),
+        "右键菜单应含「复制行」"
+    );
     // 工具栏也有「终止进程」按钮（同名），菜单打开时应为两处
     assert!(
         harness.root().get_all_by_label("终止进程").count() >= 2,

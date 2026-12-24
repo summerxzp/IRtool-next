@@ -7,7 +7,9 @@ use super::fonts;
 use super::icon::{self, Icon};
 use super::theme as dtheme;
 use super::tokens::{metrics, Palette};
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Margin, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Margin, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
+};
 
 /// 绘制 Fluent 控件底部 1px 微加深触感线（方案 B 标志细节）。
 fn paint_ctrl_bottom_edge(p: &egui::Painter, rect: Rect, color: Color32) {
@@ -28,9 +30,7 @@ fn paint_ctrl_bottom_edge(p: &egui::Painter, rect: Rect, color: Color32) {
 /// 圆角 5 / 高 20 / caption 字号。颜色取 `role.{x}` 三件套。
 pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, border: Color32) -> egui::Response {
     let has_dot = border != Color32::TRANSPARENT;
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), fonts::caption(), fg);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), fonts::caption(), fg);
     let pad_x = 7.0;
     let dot_space = if has_dot { 5.5 + 5.0 } else { 0.0 };
     let (rect, resp) = ui.allocate_exact_size(
@@ -60,25 +60,14 @@ pub fn badge_solid(ui: &mut egui::Ui, text: &str, fill: Color32, on: Color32) ->
 }
 
 /// Chip（状态点 + 文字，spec §4 Chip）：7px 圆点（tint=role.fg）+ label（fg_secondary 档）。
-pub fn chip(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &str,
-    tint: Color32,
-    label_col: Color32,
-) -> egui::Response {
+pub fn chip(ui: &mut egui::Ui, label: &str, value: &str, tint: Color32, label_col: Color32) -> egui::Response {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         let (rect, resp) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
         ui.painter().circle_filled(rect.center(), 3.5, tint);
         ui.label(egui::RichText::new(label).size(fonts::size::TABLE).color(label_col));
         if !value.is_empty() {
-            ui.label(
-                egui::RichText::new(value)
-                    .size(fonts::size::TABLE)
-                    .strong()
-                    .color(tint),
-            );
+            ui.label(egui::RichText::new(value).size(fonts::size::TABLE).strong().color(tint));
         }
         ui.add_space(6.0);
         resp
@@ -91,12 +80,7 @@ pub fn count_chip(ui: &mut egui::Ui, label: &str, value: &str, tint: Color32, la
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         ui.label(egui::RichText::new(label).size(fonts::size::TABLE).color(label_col));
-        ui.label(
-            egui::RichText::new(value)
-                .size(fonts::size::TABLE)
-                .strong()
-                .color(tint),
-        );
+        ui.label(egui::RichText::new(value).size(fonts::size::TABLE).strong().color(tint));
     });
     ui.add_space(8.0);
 }
@@ -106,8 +90,7 @@ pub fn empty_state(ui: &mut egui::Ui, pal: &Palette, ic: Icon, title: &str, hint
     ui.vertical_centered(|ui| {
         ui.add_space(40.0);
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-        ui.painter()
-            .circle_filled(rect.center(), 22.0, pal.bg_subtle);
+        ui.painter().circle_filled(rect.center(), 22.0, pal.bg_subtle);
         icon::draw(ui, ic, rect.center(), 22.0, pal.fg_tertiary.gamma_multiply(0.85));
         ui.add_space(10.0);
         ui.label(
@@ -118,11 +101,7 @@ pub fn empty_state(ui: &mut egui::Ui, pal: &Palette, ic: Icon, title: &str, hint
         );
         if !hint.is_empty() {
             ui.add_space(3.0);
-            ui.label(
-                egui::RichText::new(hint)
-                    .font(fonts::body())
-                    .color(pal.fg_tertiary),
-            );
+            ui.label(egui::RichText::new(hint).font(fonts::body()).color(pal.fg_tertiary));
         }
     });
 }
@@ -158,8 +137,7 @@ pub fn toolbar_bar(ui: &mut egui::Ui, pal: &Palette, add_contents: impl FnOnce(&
         .response;
     let ppp = ui.ctx().pixels_per_point();
     let y = (resp.rect.bottom() * ppp).round() / ppp;
-    ui.painter()
-        .hline(resp.rect.x_range(), y, Stroke::new(1.0, pal.border));
+    ui.painter().hline(resp.rect.x_range(), y, Stroke::new(1.0, pal.border));
 }
 
 /// 统一弹层容器 Frame（下拉菜单 / 多选弹层共用：圆角 8、强描边、克制阴影）。
@@ -178,17 +156,9 @@ pub fn popover_frame(pal: &Palette, margin: i8) -> egui::Frame {
 }
 
 /// 统一下拉触发按钮（单选与多选下拉共用：严格 30px 高、6px 圆角、Fluent 底边、ChevronDown）。
-pub fn dropdown_trigger(
-    ui: &mut egui::Ui,
-    label: &str,
-    width: f32,
-    is_open: bool,
-    pal: &Palette,
-) -> egui::Response {
+pub fn dropdown_trigger(ui: &mut egui::Ui, label: &str, width: f32, is_open: bool, pal: &Palette) -> egui::Response {
     let font = FontId::proportional(12.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, pal.fg_primary);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, pal.fg_primary);
     let min_w = (galley.size().x + 36.0).max(width);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(min_w, metrics::CTRL_H), Sense::click());
 
@@ -197,7 +167,11 @@ pub fn dropdown_trigger(
     p.rect_filled(
         rect,
         rad,
-        if resp.hovered() && !is_open { pal.hover } else { pal.bg_elev1 },
+        if resp.hovered() && !is_open {
+            pal.hover
+        } else {
+            pal.bg_elev1
+        },
     );
     let bc = if is_open {
         pal.accent
@@ -220,7 +194,11 @@ pub fn dropdown_trigger(
         Icon::ChevronDown,
         Pos2::new(rect.right() - 15.0, rect.center().y),
         13.0,
-        if resp.hovered() || is_open { pal.fg_primary } else { pal.fg_tertiary },
+        if resp.hovered() || is_open {
+            pal.fg_primary
+        } else {
+            pal.fg_tertiary
+        },
     );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -228,13 +206,7 @@ pub fn dropdown_trigger(
 
 /// 统一搜索输入框（严格 30px 高、6px 圆角、内置 Search 图标与有值清空钮、聚焦 accent 描边），
 /// 保证与工具栏内按钮/下拉同轴等高。
-pub fn search_input(
-    ui: &mut egui::Ui,
-    text: &mut String,
-    width: f32,
-    hint: &str,
-    pal: &Palette,
-) -> egui::Response {
+pub fn search_input(ui: &mut egui::Ui, text: &mut String, width: f32, hint: &str, pal: &Palette) -> egui::Response {
     let has_clear = !text.is_empty();
     let clear_reserve = if has_clear { 20.0 } else { 0.0 };
     let inner_w = (width - 36.0 - clear_reserve).max(48.0);
@@ -261,24 +233,23 @@ pub fn search_input(
                         .frame(egui::Frame::NONE)
                         .desired_width(inner_w)
                         .font(fonts::table())
-                        .hint_text(
-                            egui::RichText::new(hint)
-                                .font(fonts::table())
-                                .color(pal.fg_tertiary),
-                        ),
+                        .hint_text(egui::RichText::new(hint).font(fonts::table()).color(pal.fg_tertiary)),
                 );
                 if has_clear {
                     let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
                     if cresp.hovered() {
-                        ui.painter()
-                            .rect_filled(cr, CornerRadius::same(4), pal.hover);
+                        ui.painter().rect_filled(cr, CornerRadius::same(4), pal.hover);
                     }
                     icon::draw(
                         ui,
                         Icon::X,
                         cr.center(),
                         10.5,
-                        if cresp.hovered() { pal.fg_primary } else { pal.fg_tertiary },
+                        if cresp.hovered() {
+                            pal.fg_primary
+                        } else {
+                            pal.fg_tertiary
+                        },
                     );
                     if cresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         cleared = true;
@@ -396,7 +367,10 @@ pub fn segmented_control(ui: &mut egui::Ui, items: &[&str], active_idx: usize, p
                         .painter()
                         .layout_no_wrap(label.to_string(), FontId::proportional(12.5), text_col);
                     p.galley(
-                        Pos2::new(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
+                        Pos2::new(
+                            rect.center().x - galley.size().x / 2.0,
+                            rect.center().y - galley.size().y / 2.0,
+                        ),
                         galley,
                         text_col,
                     );
@@ -486,9 +460,7 @@ pub fn flat_button(
     let pal = dtheme::palette();
     let effective_fg = if enabled { fg } else { pal.fg_tertiary };
     let font = FontId::proportional(12.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, effective_fg);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, effective_fg);
     let icon_w = if icon.is_some() { 14.0 + 6.0 } else { 0.0 };
     let size = Vec2::new(galley.size().x + icon_w + metrics::CTRL_PAD_X * 2.0, metrics::CTRL_H);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -613,9 +585,7 @@ fn show_menu<S: AsRef<str>>(
                             pal.accent,
                         );
                     }
-                    rresp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, item.as_ref())
-                    });
+                    rresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, item.as_ref()));
                     if rresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         selected = Some(i);
                     }
@@ -627,13 +597,7 @@ fn show_menu<S: AsRef<str>>(
 
 /// 多选下拉弹层内的单行复选项（Design v2：28px 高、圆角 6px hover、15×15 自绘精致复选框 + 对勾）。
 /// 返回是否在本帧发生点击切换（调用方自行反转状态）。
-pub fn multi_select_item(
-    ui: &mut egui::Ui,
-    label: &str,
-    checked: bool,
-    width: f32,
-    pal: &Palette,
-) -> bool {
+pub fn multi_select_item(ui: &mut egui::Ui, label: &str, checked: bool, width: f32, pal: &Palette) -> bool {
     let (row, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
     let p = ui.painter_at(row);
     let item_rad = CornerRadius::same(metrics::RADIUS_CTRL);
@@ -651,7 +615,14 @@ pub fn multi_select_item(
         p.rect_stroke(
             box_rect,
             box_rad,
-            Stroke::new(1.0, if resp.hovered() { pal.border_strong } else { pal.border_ctrl }),
+            Stroke::new(
+                1.0,
+                if resp.hovered() {
+                    pal.border_strong
+                } else {
+                    pal.border_ctrl
+                },
+            ),
             StrokeKind::Inside,
         );
     }
@@ -677,8 +648,7 @@ pub fn ghost_action_button(ui: &mut egui::Ui, label: &str, fg: Color32, pal: &Pa
     let size = Vec2::new(galley.size().x + 14.0, 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(5), pal.hover);
+        ui.painter().rect_filled(rect, CornerRadius::same(5), pal.hover);
     }
     ui.painter().galley(
         Pos2::new(rect.left() + 7.0, rect.center().y - galley.size().y / 2.0),
@@ -709,8 +679,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str, active: bool, pal: 
     };
     icon::draw(ui, icon, rect.center(), 15.0, col);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
-    resp.on_hover_text(tip)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// 竖分隔线（工具栏按钮组分隔）。
@@ -804,13 +773,7 @@ pub fn show_modal(
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     if let Some(ic) = cfg.icon {
                                         let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                                        icon::draw(
-                                            ui,
-                                            ic,
-                                            ir.center(),
-                                            15.0,
-                                            cfg.icon_color.unwrap_or(pal.accent),
-                                        );
+                                        icon::draw(ui, ic, ir.center(), 15.0, cfg.icon_color.unwrap_or(pal.accent));
                                     }
                                     ui.label(
                                         egui::RichText::new(cfg.title)
@@ -833,7 +796,11 @@ pub fn show_modal(
                                             Icon::X,
                                             cr.center(),
                                             14.0,
-                                            if cresp.hovered() { pal.fg_primary } else { pal.fg_secondary },
+                                            if cresp.hovered() {
+                                                pal.fg_primary
+                                            } else {
+                                                pal.fg_secondary
+                                            },
                                         );
                                         cresp.widget_info(|| {
                                             egui::WidgetInfo::labeled(
@@ -931,22 +898,20 @@ pub fn detail_header_icon_btn(ui: &mut egui::Ui, icon: Icon, tip: &str, pal: &Pa
         icon,
         rect.center(),
         13.5,
-        if resp.hovered() { pal.fg_primary } else { pal.fg_secondary },
+        if resp.hovered() {
+            pal.fg_primary
+        } else {
+            pal.fg_secondary
+        },
     );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
-    resp.on_hover_text(tip)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// 详情面板固定顶栏容器（`bg_subtle` 轻表面 + 底部 1px 物理像素齐边线）。
 /// - `is_bottom == true` 时单行 `26px` 固定高，省垂直空间；
 /// - `is_bottom == false` 时自适应两行，防长标题裁切。
-pub fn detail_header_bar(
-    ui: &mut egui::Ui,
-    pal: &Palette,
-    is_bottom: bool,
-    add_contents: impl FnOnce(&mut egui::Ui),
-) {
+pub fn detail_header_bar(ui: &mut egui::Ui, pal: &Palette, is_bottom: bool, add_contents: impl FnOnce(&mut egui::Ui)) {
     let resp = egui::Frame::new()
         .fill(pal.bg_subtle)
         .inner_margin(Margin::symmetric(14, if is_bottom { 8 } else { 10 }))
@@ -966,17 +931,11 @@ pub fn detail_header_bar(
         .response;
     let ppp = ui.ctx().pixels_per_point();
     let y = (resp.rect.bottom() * ppp).round() / ppp;
-    ui.painter()
-        .hline(resp.rect.x_range(), y, Stroke::new(1.0, pal.border));
+    ui.painter().hline(resp.rect.x_range(), y, Stroke::new(1.0, pal.border));
 }
 
 /// 详情面板钉底操作区（自适应换行：单行 48px，按钮多于窄栏宽度时自动优雅折行无裁切；`bg_base` 分区底 + 顶 1px border）。
-pub fn detail_footer_bar(
-    ui: &mut egui::Ui,
-    id: &'static str,
-    pal: &Palette,
-    add_actions: impl FnOnce(&mut egui::Ui),
-) {
+pub fn detail_footer_bar(ui: &mut egui::Ui, id: &'static str, pal: &Palette, add_actions: impl FnOnce(&mut egui::Ui)) {
     egui::Panel::bottom(id)
         .resizable(false)
         .frame(
@@ -995,14 +954,7 @@ pub fn detail_footer_bar(
 }
 
 /// 详情面板精细属性行（上下对称 6px 留白 + 底部 1px row_line 细线 + 点击复制）。
-pub fn detail_kv_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: Option<&str>,
-    mono: bool,
-    copy_hint: &str,
-    pal: &Palette,
-) {
+pub fn detail_kv_row(ui: &mut egui::Ui, label: &str, value: Option<&str>, mono: bool, copy_hint: &str, pal: &Palette) {
     let Some(value) = value else { return };
     if value.is_empty() {
         return;
@@ -1013,19 +965,13 @@ pub fn detail_kv_row(
             ui.set_min_width(ui.available_width());
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(
-                    egui::RichText::new(label)
-                        .font(fonts::caption())
-                        .color(pal.fg_tertiary),
-                );
+                ui.label(egui::RichText::new(label).font(fonts::caption()).color(pal.fg_tertiary));
                 let text = if mono {
                     egui::RichText::new(value)
                         .font(fonts::mono_table())
                         .color(pal.fg_primary)
                 } else {
-                    egui::RichText::new(value)
-                        .font(fonts::table())
-                        .color(pal.fg_primary)
+                    egui::RichText::new(value).font(fonts::table()).color(pal.fg_primary)
                 };
                 let val_resp = ui.add(egui::Label::new(text).wrap().sense(Sense::click()));
                 if val_resp.clicked() {

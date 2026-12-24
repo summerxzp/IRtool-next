@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use eframe::egui;
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
-use irtool_process::{ProcessEntry, ProcessSnapshot};
+use irtool_process::{ProcessChain, ProcessEntry, ProcessNode, ProcessSnapshot};
 use irtool_service::context::AppContext;
 use irtool_service::types::{SysmonEvent, SysmonEventType};
 
@@ -55,6 +55,7 @@ fn sample_snapshot() -> ProcessSnapshot {
                 exe: None,
                 is_suspicious: false,
                 suspicious_reason: None,
+                create_time_ft: None,
             },
             ProcessEntry {
                 pid: 600,
@@ -63,6 +64,7 @@ fn sample_snapshot() -> ProcessSnapshot {
                 exe: Some(r"C:\Windows\System32\services.exe".into()),
                 is_suspicious: false,
                 suspicious_reason: None,
+                create_time_ft: Some(1000),
             },
             ProcessEntry {
                 pid: 1200,
@@ -71,6 +73,7 @@ fn sample_snapshot() -> ProcessSnapshot {
                 exe: Some(r"C:\Windows\System32\svchost.exe".into()),
                 is_suspicious: false,
                 suspicious_reason: None,
+                create_time_ft: Some(1100),
             },
             ProcessEntry {
                 pid: 2400,
@@ -79,6 +82,7 @@ fn sample_snapshot() -> ProcessSnapshot {
                 exe: Some(r"C:\Windows\explorer.exe".into()),
                 is_suspicious: false,
                 suspicious_reason: None,
+                create_time_ft: Some(1200),
             },
             ProcessEntry {
                 pid: 3120,
@@ -87,6 +91,7 @@ fn sample_snapshot() -> ProcessSnapshot {
                 exe: Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".into()),
                 is_suspicious: false,
                 suspicious_reason: None,
+                create_time_ft: Some(1300),
             },
             ProcessEntry {
                 pid: 4888,
@@ -95,6 +100,7 @@ fn sample_snapshot() -> ProcessSnapshot {
                 exe: Some(r"C:\Users\Public\loader.exe".into()),
                 is_suspicious: true,
                 suspicious_reason: Some("运行于用户可写目录".into()),
+                create_time_ft: Some(1400),
             },
         ],
     }
@@ -293,6 +299,45 @@ fn p6_process_table_interactions() {
     assert!(harness.root().query_by_label("svchost.exe").is_some());
     assert!(harness.root().query_by_label("chrome.exe").is_some());
 
+    // 选中树中 chrome.exe → 左侧祖先链高亮 + 右侧垂直树干轨道进程链截图
+    harness.root().get_by_label("chrome.exe").click();
+    harness.run_steps(4);
+    harness.state_mut().page.chain = Some(ProcessChain {
+        nodes: vec![
+            ProcessNode {
+                pid: 3120,
+                ppid: 2400,
+                name: "chrome.exe".into(),
+                exe: Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".into()),
+                cmdline: Some(
+                    r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --type=renderer --enable-features=NetworkServiceInProcess"#
+                        .into(),
+                ),
+                create_time: Some("2026/12/12 12:12:23".into()),
+                is_target: true,
+                is_suspicious: false,
+                suspicious_reason: None,
+            },
+            ProcessNode {
+                pid: 2400,
+                ppid: 11968,
+                name: "explorer.exe".into(),
+                exe: Some(r"C:\Windows\explorer.exe".into()),
+                cmdline: Some(r"C:\WINDOWS\Explorer.EXE".into()),
+                create_time: Some("2026/12/12 11:00:35".into()),
+                is_target: false,
+                is_suspicious: false,
+                suspicious_reason: None,
+            },
+        ],
+        broken_by_pid_reuse: false,
+    });
+    harness.state_mut().page.chain_loading = false;
+    harness.run_steps(2);
+    save_shot(&mut harness, "kittest-process-tree-chain.png");
+    harness.root().get_by_label("关闭").click();
+    harness.run_steps(3);
+
     // ── 3. 切列表视图 + 默认可疑优先排序 + 表头按 PID 排序 ────
     harness.root().get_by_label("列表").click();
     harness.run_steps(4);
@@ -300,16 +345,16 @@ fn p6_process_table_interactions() {
 
     let y_loader_default = harness.root().get_by_label("loader.exe").rect().top();
     let y_system_default = harness.root().get_by_label("System").rect().top();
-    assert!(
-        y_loader_default < y_system_default,
-        "列表默认排序应可疑进程优先"
-    );
+    assert!(y_loader_default < y_system_default, "列表默认排序应可疑进程优先");
 
     harness.root().get_all_by_label("PID").next().unwrap().click();
     harness.run_steps(4);
     let y_system_pid = harness.root().get_by_label("System").rect().top();
     let y_loader_pid = harness.root().get_by_label("loader.exe").rect().top();
-    assert!(y_system_pid < y_loader_pid, "按 PID 升序时 System(4) 应在 loader.exe(4888) 上方");
+    assert!(
+        y_system_pid < y_loader_pid,
+        "按 PID 升序时 System(4) 应在 loader.exe(4888) 上方"
+    );
 
     // ── 4. 筛选下拉（可疑 → 全部）────────────────────────────
     harness.root().get_by_label("全部").click();

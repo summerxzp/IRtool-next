@@ -27,7 +27,7 @@ use rust_i18n::t;
 
 use crate::design::icon::{self, Icon};
 use crate::design::table::{self, RowCtx, TableColumn, TableDensity, TableShell};
-use crate::design::tokens::{Palette, RoleColors};
+use crate::design::tokens::{metrics, Palette, RoleColors};
 use crate::design::{fonts, theme as dtheme, widgets};
 use crate::icon_cache::IconCache;
 use crate::pages::network::DetailDock;
@@ -95,8 +95,10 @@ const AUTO_INTERVALS: [(u64, &str); 4] = [(1000, "1s"), (2000, "2s"), (5000, "5s
 struct ProcessRow {
     pid: u32,
     ppid: u32,
+    create_time_ft: Option<u64>,
     is_suspicious: bool,
     has_exe: bool,
+    fallback_icon: Icon,
     d_pid: String,
     d_ppid: String,
     d_name: String,
@@ -115,13 +117,17 @@ impl ProcessRow {
         let d_name_lower = e.name.to_lowercase();
         let d_exe = e.exe.clone().unwrap_or_default();
         let d_exe_lower = d_exe.to_lowercase();
+        let has_exe = !d_exe.is_empty();
+        let fallback_icon = process_fallback_icon(e.pid, &d_name_lower, has_exe);
         let d_reason = e.suspicious_reason.clone().unwrap_or_default();
         let search_blob = format!("{} {} {} {}", d_pid, d_name_lower, d_exe_lower, d_reason.to_lowercase());
         Self {
             pid: e.pid,
             ppid: e.ppid,
+            create_time_ft: e.create_time_ft,
             is_suspicious: e.is_suspicious,
-            has_exe: !d_exe.is_empty(),
+            has_exe,
+            fallback_icon,
             d_pid,
             d_ppid,
             d_name,
@@ -141,6 +147,11 @@ struct FlatTreeRow {
     has_children: bool,
     is_expanded: bool,
     is_orphan: bool,
+    is_last_sibling: bool,
+    ancestors_have_next: u64,
+    in_active_chain: bool,
+    active_stub_down: bool,
+    active_vert_mask: u64,
 }
 
 /// 持久异步通道消息（附带 `pid` 防切换选中时的竞态覆写）。
@@ -215,9 +226,10 @@ pub struct ProcessPageState {
     view: Vec<usize>,
     view_dirty: bool,
 
-    // 树视图（扁平可见节点缓存 + 展开集合）
+    // 树视图（扁平可见节点缓存 + 展开集合 + 父映射）
     pub expanded_pids: HashSet<u32>,
     parent_pids: HashSet<u32>,
+    parent_of: HashMap<u32, u32>,
     flat_tree: Vec<FlatTreeRow>,
     tree_dirty: bool,
     initial_expand_done: bool,
@@ -273,6 +285,7 @@ impl Default for ProcessPageState {
             view_dirty: true,
             expanded_pids: HashSet::new(),
             parent_pids: HashSet::new(),
+            parent_of: HashMap::new(),
             flat_tree: Vec::new(),
             tree_dirty: true,
             initial_expand_done: false,
@@ -438,6 +451,7 @@ impl ProcessPageState {
                 }
             }
         }
+        self.recompute_active_chain();
     }
 
     fn poll_async(&mut self) {
@@ -506,6 +520,7 @@ impl ProcessPageState {
         } else {
             self.sel_store_idx = None;
         }
+        self.recompute_active_chain();
     }
 
     fn rebuild_view(&mut self) {
@@ -533,10 +548,17 @@ impl ProcessPageState {
                         "ppid" => ra.ppid.cmp(&rb.ppid),
                         "name" => ra.d_name_lower.cmp(&rb.d_name_lower),
                         "exe" => ra.d_exe_lower.cmp(&rb.d_exe_lower),
-                        "suspicious" => rb.is_suspicious.cmp(&ra.is_suspicious).then_with(|| ra.pid.cmp(&rb.pid)),
+                        "suspicious" => rb
+                            .is_suspicious
+                            .cmp(&ra.is_suspicious)
+                            .then_with(|| ra.pid.cmp(&rb.pid)),
                         _ => ra.pid.cmp(&rb.pid),
                     };
-                    if asc { ord } else { ord.reverse() }
+                    if asc {
+                        ord
+                    } else {
+                        ord.reverse()
+                    }
                 });
             }
             None => {
@@ -567,13 +589,20 @@ impl ProcessPageState {
 
         let mut children_map: HashMap<u32, Vec<usize>> = HashMap::new();
         let mut child_pids: HashSet<u32> = HashSet::new();
+        let mut parent_of: HashMap<u32, u32> = HashMap::new();
         for &si in &self.view {
             let r = &self.rows[si];
-            if r.ppid != r.pid && pid_to_row.contains_key(&r.ppid) {
-                children_map.entry(r.ppid).or_default().push(si);
-                child_pids.insert(r.pid);
+            if r.ppid != r.pid {
+                if let Some(&parent_si) = pid_to_row.get(&r.ppid) {
+                    if !irtool_process::is_pid_reused(self.rows[parent_si].create_time_ft, r.create_time_ft) {
+                        children_map.entry(r.ppid).or_default().push(si);
+                        child_pids.insert(r.pid);
+                        parent_of.insert(r.pid, r.ppid);
+                    }
+                }
             }
         }
+        self.parent_of = parent_of;
 
         // 子节点按可疑优先、PID 升序排列
         let rows = &self.rows;
@@ -612,6 +641,8 @@ impl ProcessPageState {
             si: usize,
             depth: usize,
             is_orphan: bool,
+            is_last_sibling: bool,
+            ancestors_have_next: u64,
             rows: &[ProcessRow],
             children_map: &HashMap<u32, Vec<usize>>,
             expanded: &HashSet<u32>,
@@ -631,11 +662,34 @@ impl ProcessPageState {
                 has_children,
                 is_expanded,
                 is_orphan,
+                is_last_sibling,
+                ancestors_have_next,
+                in_active_chain: false,
+                active_stub_down: false,
+                active_vert_mask: 0,
             });
             if is_expanded {
                 if let Some(kids) = children {
-                    for &csi in kids {
-                        push_subtree(csi, depth + 1, false, rows, children_map, expanded, visited, out);
+                    let total = kids.len();
+                    for (ki, &csi) in kids.iter().enumerate() {
+                        let child_is_last = ki + 1 == total;
+                        let child_mask = if depth < 64 && !child_is_last {
+                            ancestors_have_next | (1u64 << depth)
+                        } else {
+                            ancestors_have_next
+                        };
+                        push_subtree(
+                            csi,
+                            depth + 1,
+                            false,
+                            child_is_last,
+                            child_mask,
+                            rows,
+                            children_map,
+                            expanded,
+                            visited,
+                            out,
+                        );
                     }
                 }
             }
@@ -648,6 +702,8 @@ impl ProcessPageState {
                 rsi,
                 0,
                 is_orphan,
+                true,
+                0,
                 &self.rows,
                 &children_map,
                 &self.expanded_pids,
@@ -658,6 +714,56 @@ impl ProcessPageState {
 
         self.flat_tree = flat;
         self.tree_dirty = false;
+        self.recompute_active_chain();
+    }
+
+    /// 计算选中进程的存活祖先链路在 `flat_tree` 中的高亮标记与跨行树干掩码。
+    fn recompute_active_chain(&mut self) {
+        for n in &mut self.flat_tree {
+            n.in_active_chain = false;
+            n.active_stub_down = false;
+            n.active_vert_mask = 0;
+        }
+
+        let Some(sel) = self.selected_pid else {
+            return;
+        };
+
+        let mut chain_set = HashSet::new();
+        let mut cur = sel;
+        while chain_set.insert(cur) {
+            match self.parent_of.get(&cur) {
+                Some(&pp) if pp != cur => cur = pp,
+                _ => break,
+            }
+        }
+
+        let chain_indices: Vec<usize> = self
+            .flat_tree
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, n)| chain_set.contains(&self.rows[n.row_idx].pid).then_some(idx))
+            .collect();
+
+        for &idx in &chain_indices {
+            self.flat_tree[idx].in_active_chain = true;
+        }
+
+        for w in chain_indices.windows(2) {
+            let parent_idx = w[0];
+            let child_idx = w[1];
+            let parent_pid = self.rows[self.flat_tree[parent_idx].row_idx].pid;
+            let child_pid = self.rows[self.flat_tree[child_idx].row_idx].pid;
+            if self.parent_of.get(&child_pid) == Some(&parent_pid) {
+                let col = self.flat_tree[parent_idx].depth;
+                self.flat_tree[parent_idx].active_stub_down = true;
+                if col < 64 {
+                    for r in (parent_idx + 1)..child_idx {
+                        self.flat_tree[r].active_vert_mask |= 1u64 << col;
+                    }
+                }
+            }
+        }
     }
 
     // ── 主渲染入口 ──────────────────────────────────────────
@@ -684,7 +790,7 @@ impl ProcessPageState {
                 .filter(|r| r.has_exe)
                 .map(|r| r.d_exe.clone())
                 .collect();
-            self.icon_cache.preload(rt, paths);
+            self.icon_cache.preload(ui.ctx(), rt, paths);
         }
         self.icon_cache.poll(ui.ctx());
 
@@ -898,10 +1004,7 @@ impl ProcessPageState {
             widgets::vsep(ui, pal);
 
             // 5. 筛选下拉（全部 / 可疑，互斥槽 1）
-            let filter_labels: Vec<String> = FilterMode::ALL
-                .iter()
-                .map(|f| t!(f.label_key()).to_string())
-                .collect();
+            let filter_labels: Vec<String> = FilterMode::ALL.iter().map(|f| t!(f.label_key()).to_string()).collect();
             if let Some(next_i) = widgets::dropdown(
                 ui,
                 "process_filter_dd",
@@ -976,7 +1079,16 @@ impl ProcessPageState {
             ui,
             view.len(),
             |row, rctx| {
-                paint_row(row, rctx, rows, view, *selected_pid, icon_cache, susp_badge.as_ref(), &pal);
+                paint_row(
+                    row,
+                    rctx,
+                    rows,
+                    view,
+                    *selected_pid,
+                    icon_cache,
+                    susp_badge.as_ref(),
+                    &pal,
+                );
             },
             |menu_ui, vidx| build_context_menu(menu_ui, rows, view, vidx, &menu_action),
         );
@@ -1083,11 +1195,17 @@ impl ProcessPageState {
                         ui.painter().rect_filled(rect, 0.0, c);
                     }
 
-                    // 孤儿进程左缘 2px warning 指示条（对齐 React border-l-2 border-warning）
-                    if node.is_orphan {
+                    // 左侧指示条（Design v2：选中 3px accent / 可疑 2px warning；不再给普通孤儿涂警示棕条）
+                    if is_sel {
+                        let strip = egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height()));
+                        ui.painter().rect_filled(strip, 0.0, pal.accent);
+                    } else if row.is_suspicious {
                         let strip = egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height()));
                         ui.painter().rect_filled(strip, 0.0, pal.warning.fg);
                     }
+
+                    // 树连接引导线（1px 淡灰基线 + 选中进程完整祖先链路 accent 高亮）
+                    paint_tree_connectors(ui.painter(), rect, node, ui.ctx().pixels_per_point(), pal);
 
                     // 在行矩形内绘制内容
                     let indent = node.depth as f32 * 18.0 + 10.0;
@@ -1097,27 +1215,37 @@ impl ProcessPageState {
                     // 展开/收起矢量箭头（14×14 热区，单独点击只折叠不取消选中）
                     let chevron_rect = egui::Rect::from_center_size(egui::pos2(x + 7.0, cy), egui::vec2(16.0, row_h));
                     if node.has_children {
-                        paint_tree_chevron(ui.painter(), chevron_rect.center(), node.is_expanded, pal.fg_tertiary);
+                        let chev_col = if node.in_active_chain && node.active_stub_down {
+                            pal.accent
+                        } else {
+                            pal.fg_tertiary
+                        };
+                        paint_tree_chevron(ui.painter(), chevron_rect.center(), node.is_expanded, chev_col);
                     }
                     x += 18.0;
 
-                    // 图标（15px）
+                    // 图标（15px，真实内嵌图标优先，无内嵌时按语义绘制 lucide 线性图标）
                     let icon_rect = egui::Rect::from_center_size(egui::pos2(x + 7.5, cy), egui::vec2(15.0, 15.0));
-                    if let Some(tex) = row.has_exe.then(|| self.icon_cache.get(&row.d_exe)).flatten() {
-                        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                        ui.painter().image(tex.id(), icon_rect, uv, egui::Color32::WHITE);
-                    } else {
-                        ui.painter().rect_filled(icon_rect, 2.0, pal.bg_elev2);
-                    }
+                    let exe_opt = row.has_exe.then_some(row.d_exe.as_str());
+                    self.icon_cache.paint_in_rect(
+                        ui,
+                        icon_rect,
+                        exe_opt,
+                        row.fallback_icon,
+                        fallback_icon_color(row.is_suspicious, pal),
+                    );
                     x += 20.0;
 
                     // PID（等宽次级）
-                    let pid_galley = ui
-                        .painter()
-                        .layout_no_wrap(row.d_pid.clone(), fonts::mono_table(), pal.fg_tertiary);
+                    let pid_galley =
+                        ui.painter()
+                            .layout_no_wrap(row.d_pid.clone(), fonts::mono_table(), pal.fg_tertiary);
                     let pid_w = pid_galley.size().x.max(40.0);
-                    ui.painter()
-                        .galley(egui::pos2(x, cy - pid_galley.size().y / 2.0), pid_galley, pal.fg_tertiary);
+                    ui.painter().galley(
+                        egui::pos2(x, cy - pid_galley.size().y / 2.0),
+                        pid_galley,
+                        pal.fg_tertiary,
+                    );
                     x += pid_w + 8.0;
 
                     // 进程名
@@ -1162,16 +1290,15 @@ impl ProcessPageState {
                         x = b_rect.right() + 8.0;
                     }
 
-                    // 右侧次级路径预览（空间足够时展示）
+                    // 右侧次级路径预览（单行省略号截断，不折行撑破行高）
                     if row.has_exe && x + 60.0 < rect.right() {
                         let max_w = (rect.right() - x - 12.0).max(0.0);
-                        let path_galley = ui.painter().layout(
+                        let mut job = egui::text::LayoutJob::single_section(
                             row.d_exe.clone(),
-                            fonts::mono_caption(),
-                            pal.fg_tertiary,
-                            max_w,
+                            egui::TextFormat::simple(fonts::mono_caption(), pal.fg_tertiary),
                         );
-                        // 单行裁剪绘制
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+                        let path_galley = ui.painter().layout_job(job);
                         let clip = egui::Rect::from_min_max(
                             egui::pos2(x, rect.top()),
                             egui::pos2(rect.right() - 8.0, rect.bottom()),
@@ -1189,20 +1316,26 @@ impl ProcessPageState {
                     if resp.hovered() {
                         if !row.d_reason.is_empty() {
                             resp.clone().on_hover_ui(|h| {
-                                h.label(egui::RichText::new(&row.d_reason).font(fonts::caption()).color(pal.warning.fg));
+                                h.label(
+                                    egui::RichText::new(&row.d_reason)
+                                        .font(fonts::caption())
+                                        .color(pal.warning.fg),
+                                );
                             });
                         } else if node.is_orphan {
                             resp.clone().on_hover_ui(|h| {
-                                h.label(egui::RichText::new(orphan_tip.as_ref()).font(fonts::caption()).color(pal.fg_secondary));
+                                h.label(
+                                    egui::RichText::new(orphan_tip.as_ref())
+                                        .font(fonts::caption())
+                                        .color(pal.fg_secondary),
+                                );
                             });
                         }
                     }
 
                     if resp.clicked() {
-                        let hit_chevron = node.has_children
-                            && resp
-                                .interact_pointer_pos()
-                                .is_some_and(|p| chevron_rect.contains(p));
+                        let hit_chevron =
+                            node.has_children && resp.interact_pointer_pos().is_some_and(|p| chevron_rect.contains(p));
                         if hit_chevron {
                             toggle_only_pid = Some(row.pid);
                         } else {
@@ -1281,8 +1414,8 @@ impl ProcessPageState {
     pub fn render_detail_panel(
         &mut self,
         ui: &mut egui::Ui,
-        _ctx: &AppContext,
-        _rt: &tokio::runtime::Handle,
+        ctx: &AppContext,
+        rt: &tokio::runtime::Handle,
         sysmon_events: &VecDeque<SysmonEvent>,
     ) {
         let pal = dtheme::palette();
@@ -1310,10 +1443,18 @@ impl ProcessPageState {
         let mut close_clicked = false;
         let mut toggle_dock = false;
 
+        let entry_fallback = process_fallback_icon(
+            entry.pid,
+            &entry.name.to_ascii_lowercase(),
+            entry.exe.as_deref().is_some_and(|s| !s.is_empty()),
+        );
+        let entry_fallback_col = fallback_icon_color(entry.is_suspicious, &pal);
+
         // 1. 固定 Header（bg_subtle + 底 1px 分隔线）
         widgets::detail_header_bar(ui, &pal, is_bottom, |ui| {
             if is_bottom {
-                self.icon_cache.icon_or_placeholder(ui, entry.exe.as_deref(), 16.0);
+                self.icon_cache
+                    .icon_or_fallback(ui, entry.exe.as_deref(), 16.0, entry_fallback, entry_fallback_col);
                 ui.label(
                     egui::RichText::new(&entry.name)
                         .font(fonts::section())
@@ -1366,7 +1507,13 @@ impl ProcessPageState {
                             }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                self.icon_cache.icon_or_placeholder(ui, entry.exe.as_deref(), 16.0);
+                                self.icon_cache.icon_or_fallback(
+                                    ui,
+                                    entry.exe.as_deref(),
+                                    16.0,
+                                    entry_fallback,
+                                    entry_fallback_col,
+                                );
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(&entry.name)
@@ -1396,11 +1543,7 @@ impl ProcessPageState {
                                 .color(pal.fg_tertiary),
                         );
                         if !self.snapshot_time_str.is_empty() {
-                            ui.label(
-                                egui::RichText::new("·")
-                                    .font(fonts::caption())
-                                    .color(pal.fg_tertiary),
-                            );
+                            ui.label(egui::RichText::new("·").font(fonts::caption()).color(pal.fg_tertiary));
                             ui.label(
                                 egui::RichText::new(&self.snapshot_time_str)
                                     .font(fonts::mono_caption())
@@ -1417,6 +1560,7 @@ impl ProcessPageState {
             self.selected_pid = None;
             self.sel_store_idx = None;
             self.shell.selected = None;
+            self.recompute_active_chain();
             return;
         }
         if toggle_dock {
@@ -1516,18 +1660,34 @@ impl ProcessPageState {
                         ui.add_space(8.0);
 
                         // Tab 内容区
+                        let mut jump_to_pid: Option<u32> = None;
                         match self.active_tab {
-                            DetailTab::Chain => self.render_tab_chain(ui, &pal),
+                            DetailTab::Chain => jump_to_pid = self.render_tab_chain(ui, &pal),
                             DetailTab::Network => self.render_tab_network(ui, entry.pid, &pal),
                             DetailTab::Sysmon => self.render_tab_sysmon(ui, entry.pid, sysmon_events, &pal),
                             DetailTab::Autoruns => self.render_tab_autoruns(ui, entry.exe.as_deref(), &pal),
                             DetailTab::Browser => self.render_tab_browser(ui, entry.pid, browser_name, &pal),
                         }
+
+                        if let Some(target_pid) = jump_to_pid {
+                            let mut cur = target_pid;
+                            let mut seen = HashSet::new();
+                            while seen.insert(cur) {
+                                if let Some(&pp) = self.parent_of.get(&cur) {
+                                    self.expanded_pids.insert(pp);
+                                    cur = pp;
+                                } else {
+                                    break;
+                                }
+                            }
+                            self.tree_dirty = true;
+                            self.select_pid(Some(target_pid), ctx, rt);
+                        }
                     });
             });
     }
 
-    fn render_tab_chain(&self, ui: &mut egui::Ui, pal: &Palette) {
+    fn render_tab_chain(&self, ui: &mut egui::Ui, pal: &Palette) -> Option<u32> {
         if self.chain_loading {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -1537,7 +1697,7 @@ impl ProcessPageState {
                         .color(pal.fg_tertiary),
                 );
             });
-            return;
+            return None;
         }
         let Some(ref chain) = self.chain else {
             ui.label(
@@ -1545,7 +1705,7 @@ impl ProcessPageState {
                     .font(fonts::table())
                     .color(pal.fg_tertiary),
             );
-            return;
+            return None;
         };
         if chain.nodes.is_empty() {
             ui.label(
@@ -1553,67 +1713,243 @@ impl ProcessPageState {
                     .font(fonts::table())
                     .color(pal.fg_tertiary),
             );
-            return;
+            return None;
         }
+
+        const SPINE_W: f32 = 22.0;
+        const TRACK_X_OFF: f32 = 9.0;
+        const CARD_GAP: f32 = 8.0;
+
+        ui.spacing_mut().item_spacing.y = 0.0;
 
         // 倒序展示：root -> ... -> target
         let nodes: Vec<&ProcessNode> = chain.nodes.iter().rev().collect();
+        let top = nodes[0];
+        let has_broken_parent = top.pid > 4 && top.ppid != 0 && top.ppid != 4;
+        let mut jump_to_pid: Option<u32> = None;
+
+        if has_broken_parent {
+            let avail_w = ui.available_width().max(120.0);
+            let (row_rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, 22.0), egui::Sense::hover());
+            let track_x = row_rect.left() + TRACK_X_OFF;
+            let cy = row_rect.center().y;
+            let msg = if chain.broken_by_pid_reuse {
+                t!("process.chain.parent-reused", ppid = top.ppid)
+            } else {
+                t!("process.chain.parent-exited", ppid = top.ppid)
+            };
+            let galley = ui
+                .painter()
+                .layout_no_wrap(msg.as_ref().to_string(), fonts::caption(), pal.fg_tertiary);
+            let p = ui.painter();
+            p.circle_stroke(egui::pos2(track_x, cy), 3.5, egui::Stroke::new(1.2, pal.fg_tertiary));
+            paint_dashed_vline(p, track_x, cy + 5.0, row_rect.bottom() + CARD_GAP, pal.border_strong);
+            p.galley(
+                egui::pos2(row_rect.left() + SPINE_W, cy - galley.size().y / 2.0),
+                galley,
+                pal.fg_tertiary,
+            );
+            ui.add_space(CARD_GAP);
+        }
+
         for (i, node) in nodes.iter().enumerate() {
-            let indent = i as f32 * 14.0;
-            ui.horizontal(|ui| {
-                ui.add_space(indent);
-                self.icon_cache.icon_or_placeholder(ui, node.exe.as_deref(), 14.0);
-                let name_col = if node.is_suspicious {
-                    pal.warning.fg
-                } else if node.is_target {
+            let block_left = ui.cursor().left();
+            let track_x = block_left + TRACK_X_OFF;
+            let mut header_cy = ui.cursor().top() + 16.0;
+
+            let node_fallback = process_fallback_icon(
+                node.pid,
+                &node.name.to_ascii_lowercase(),
+                node.exe.as_deref().is_some_and(|s| !s.is_empty()),
+            );
+            let node_col = fallback_icon_color(node.is_suspicious, pal);
+            let can_jump = !node.is_target && self.rows.iter().any(|r| r.pid == node.pid);
+
+            let (card_fill, card_stroke) = if node.is_suspicious {
+                (pal.warning.bg, pal.warning.border)
+            } else if node.is_target {
+                (pal.bg_elev1, pal.selected.border)
+            } else {
+                (pal.bg_subtle, pal.border)
+            };
+
+            let card_rect = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(SPINE_W);
+                    let frame_resp = egui::Frame::new()
+                        .fill(card_fill)
+                        .stroke(egui::Stroke::new(1.0, card_stroke))
+                        .corner_radius(egui::CornerRadius::same(metrics::RADIUS_CTRL))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(ui.available_width().max(120.0));
+                                ui.spacing_mut().item_spacing.y = 0.0;
+
+                                let hdr = ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    self.icon_cache.icon_or_fallback(
+                                        ui,
+                                        node.exe.as_deref(),
+                                        14.0,
+                                        node_fallback,
+                                        node_col,
+                                    );
+                                    let name_col = if node.is_suspicious {
+                                        pal.warning.fg
+                                    } else if node.is_target {
+                                        pal.accent
+                                    } else {
+                                        pal.fg_primary
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(&node.name)
+                                            .font(fonts::table())
+                                            .strong()
+                                            .color(name_col),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!("PID {}", node.pid))
+                                            .font(fonts::mono_caption())
+                                            .color(pal.fg_tertiary),
+                                    );
+                                    if node.is_target {
+                                        widgets::badge(
+                                            ui,
+                                            t!("process.chain.target").as_ref(),
+                                            pal.info.fg,
+                                            pal.info.bg,
+                                            pal.info.border,
+                                        );
+                                    }
+                                    if node.is_suspicious {
+                                        widgets::badge(
+                                            ui,
+                                            t!("process.table.suspicious").as_ref(),
+                                            pal.warning.fg,
+                                            pal.warning.bg,
+                                            pal.warning.border,
+                                        );
+                                    }
+                                });
+                                header_cy = hdr.response.rect.center().y;
+
+                                if can_jump {
+                                    let click_resp = ui
+                                        .interact(
+                                            hdr.response.rect,
+                                            ui.id().with(("chain_jump", node.pid)),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(t!("process.chain.jump-tip").as_ref());
+                                    if click_resp.clicked() {
+                                        jump_to_pid = Some(node.pid);
+                                    }
+                                }
+
+                                if node.exe.is_some() || node.cmdline.is_some() || node.create_time.is_some() {
+                                    ui.add_space(4.0);
+                                    detail_row(ui, t!("process.detail.path").as_ref(), node.exe.as_deref(), true, pal);
+                                    detail_row(
+                                        ui,
+                                        t!("process.detail.cmdline").as_ref(),
+                                        node.cmdline.as_deref(),
+                                        true,
+                                        pal,
+                                    );
+                                    detail_row(
+                                        ui,
+                                        t!("process.detail.create-time").as_ref(),
+                                        node.create_time.as_deref(),
+                                        true,
+                                        pal,
+                                    );
+                                }
+                            });
+                        });
+                    frame_resp.response.rect
+                })
+                .inner;
+
+            // 绘制左侧树干轨道（实线/箭头/节点圆点/目标左缘高亮条）
+            let p = ui.painter();
+            if node.is_target {
+                let accent_bar = egui::Rect::from_min_max(
+                    egui::pos2(card_rect.left(), card_rect.top() + 4.0),
+                    egui::pos2(card_rect.left() + 2.5, card_rect.bottom() - 4.0),
+                );
+                p.rect_filled(accent_bar, 1.0, pal.accent);
+            }
+
+            let dot_r = if node.is_target {
+                3.8
+            } else if node.is_suspicious {
+                3.5
+            } else {
+                3.2
+            };
+
+            if i > 0 {
+                let col = if node.is_target { pal.accent } else { pal.border_strong };
+                let top_y = card_rect.top() - CARD_GAP;
+                let tip_y = header_cy - dot_r - 2.0;
+                if tip_y > top_y {
+                    p.line_segment(
+                        [egui::pos2(track_x, top_y), egui::pos2(track_x, tip_y)],
+                        egui::Stroke::new(1.5, col),
+                    );
+                    p.add(egui::Shape::convex_polygon(
+                        vec![
+                            egui::pos2(track_x - 3.0, tip_y - 4.5),
+                            egui::pos2(track_x + 3.0, tip_y - 4.5),
+                            egui::pos2(track_x, tip_y),
+                        ],
+                        col,
+                        egui::Stroke::NONE,
+                    ));
+                }
+            } else if has_broken_parent {
+                let top_y = card_rect.top() - CARD_GAP;
+                let tip_y = header_cy - dot_r - 2.0;
+                paint_dashed_vline(p, track_x, top_y, tip_y, pal.border_strong);
+            }
+
+            if i + 1 < nodes.len() {
+                let col = if nodes[i + 1].is_target {
                     pal.accent
                 } else {
-                    pal.fg_primary
+                    pal.border_strong
                 };
-                ui.label(
-                    egui::RichText::new(format!("{} ({})", node.name, node.pid))
-                        .font(fonts::table())
-                        .strong()
-                        .color(name_col),
-                );
-                if node.is_target {
-                    widgets::badge(
-                        ui,
-                        t!("process.chain.target").as_ref(),
-                        pal.info.fg,
-                        pal.info.bg,
-                        pal.info.border,
+                let start_y = header_cy + dot_r + 2.0;
+                let end_y = card_rect.bottom() + CARD_GAP;
+                if end_y > start_y {
+                    p.line_segment(
+                        [egui::pos2(track_x, start_y), egui::pos2(track_x, end_y)],
+                        egui::Stroke::new(1.5, col),
                     );
                 }
-                if node.is_suspicious {
-                    widgets::badge(
-                        ui,
-                        t!("process.table.suspicious").as_ref(),
-                        pal.warning.fg,
-                        pal.warning.bg,
-                        pal.warning.border,
-                    );
-                }
-            });
-
-            if node.exe.is_some() || node.cmdline.is_some() || node.create_time.is_some() {
-                ui.horizontal(|ui| {
-                    ui.add_space(indent + 16.0);
-                    ui.vertical(|ui| {
-                        detail_row(ui, t!("process.detail.path").as_ref(), node.exe.as_deref(), true, pal);
-                        detail_row(ui, t!("process.detail.cmdline").as_ref(), node.cmdline.as_deref(), true, pal);
-                        detail_row(
-                            ui,
-                            t!("process.detail.create-time").as_ref(),
-                            node.create_time.as_deref(),
-                            true,
-                            pal,
-                        );
-                    });
-                });
             }
-            ui.add_space(4.0);
+
+            let center = egui::pos2(track_x, header_cy);
+            if node.is_target {
+                p.circle_filled(center, 6.5, pal.selected.bg);
+                p.circle_filled(center, dot_r, pal.accent);
+            } else if node.is_suspicious {
+                p.circle_filled(center, 6.0, pal.warning.bg);
+                p.circle_filled(center, dot_r, pal.warning.fg);
+            } else {
+                p.circle_filled(center, dot_r, pal.bg_elev1);
+                p.circle_stroke(center, dot_r, egui::Stroke::new(1.5, pal.fg_tertiary));
+            }
+
+            if i + 1 < nodes.len() {
+                ui.add_space(CARD_GAP);
+            }
         }
+
+        jump_to_pid
     }
 
     fn render_tab_network(&mut self, ui: &mut egui::Ui, pid: u32, pal: &Palette) {
@@ -1667,13 +2003,7 @@ impl ProcessPageState {
         }
     }
 
-    fn render_tab_sysmon(
-        &mut self,
-        ui: &mut egui::Ui,
-        pid: u32,
-        sysmon_events: &VecDeque<SysmonEvent>,
-        pal: &Palette,
-    ) {
+    fn render_tab_sysmon(&mut self, ui: &mut egui::Ui, pid: u32, sysmon_events: &VecDeque<SysmonEvent>, pal: &Palette) {
         let total = sysmon_events.iter().filter(|e| e.process_id == pid).count();
         if total == 0 {
             ui.label(
@@ -1751,13 +2081,7 @@ impl ProcessPageState {
             for item in &self.autoruns_items {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    widgets::badge(
-                        ui,
-                        &item.category,
-                        pal.neutral.fg,
-                        pal.neutral.bg,
-                        pal.neutral.border,
-                    );
+                    widgets::badge(ui, &item.category, pal.neutral.fg, pal.neutral.bg, pal.neutral.border);
                     ui.label(
                         egui::RichText::new(&item.entry)
                             .font(fonts::table())
@@ -1826,13 +2150,7 @@ enum MenuAction {
     ViewAutoruns,
 }
 
-fn build_context_menu(
-    ui: &mut egui::Ui,
-    rows: &[ProcessRow],
-    view: &[usize],
-    vidx: usize,
-    action: &Cell<MenuAction>,
-) {
+fn build_context_menu(ui: &mut egui::Ui, rows: &[ProcessRow], view: &[usize], vidx: usize, action: &Cell<MenuAction>) {
     let Some(&si) = view.get(vidx) else { return };
     let Some(row) = rows.get(si) else { return };
 
@@ -1845,7 +2163,10 @@ fn build_context_menu(
         ui.close();
     }
     if ui
-        .add_enabled(row.has_exe, egui::Button::new(t!("process.context-menu.copy-path").as_ref()))
+        .add_enabled(
+            row.has_exe,
+            egui::Button::new(t!("process.context-menu.copy-path").as_ref()),
+        )
         .clicked()
     {
         action.set(MenuAction::CopyPath);
@@ -1920,7 +2241,13 @@ fn paint_row(
             }
             table::cell_pad(ui);
             let exe_opt = if item.has_exe { Some(item.d_exe.as_str()) } else { None };
-            icon_cache.icon_or_placeholder(ui, exe_opt, 15.0);
+            icon_cache.icon_or_fallback(
+                ui,
+                exe_opt,
+                15.0,
+                item.fallback_icon,
+                fallback_icon_color(item.is_suspicious, pal),
+            );
             ui.add_space(5.0);
             let col = if item.is_suspicious {
                 pal.warning.fg
@@ -1963,6 +2290,90 @@ fn paint_row(
 
 // ── UI / 语义辅助函数 ───────────────────────────────────────
 
+/// 绘制树节点矢量连接引导线（1px 淡灰基线 + 选中进程祖先链 `pal.accent` 高亮）。
+fn paint_tree_connectors(painter: &egui::Painter, rect: egui::Rect, node: &FlatTreeRow, ppp: f32, pal: &Palette) {
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let trunk_x = |d: usize| rect.left() + 17.0 + d as f32 * 18.0;
+    let cy = snap(rect.center().y);
+    let normal_stroke = egui::Stroke::new(1.0, pal.border);
+    let active_stroke = egui::Stroke::new(1.5, pal.accent);
+
+    // 1. 祖先层级延续的垂直树干（│）
+    for col in 0..node.depth.saturating_sub(1) {
+        if col < 64 && (node.ancestors_have_next & (1u64 << col)) != 0 {
+            let lx = snap(trunk_x(col));
+            let active = (node.active_vert_mask & (1u64 << col)) != 0;
+            painter.line_segment(
+                [egui::pos2(lx, rect.top()), egui::pos2(lx, rect.bottom())],
+                if active { active_stroke } else { normal_stroke },
+            );
+        }
+    }
+
+    // 2. 当前节点向父级的折线（├ / └）
+    if node.depth > 0 {
+        let col = node.depth - 1;
+        let lx = snap(trunk_x(col));
+        let indent = node.depth as f32 * 18.0 + 10.0;
+        let is_self_active = node.in_active_chain;
+        let is_below_active = col < 64 && (node.active_vert_mask & (1u64 << col)) != 0;
+
+        painter.line_segment(
+            [egui::pos2(lx, rect.top()), egui::pos2(lx, cy)],
+            if is_self_active || is_below_active {
+                active_stroke
+            } else {
+                normal_stroke
+            },
+        );
+
+        if !node.is_last_sibling {
+            painter.line_segment(
+                [egui::pos2(lx, cy), egui::pos2(lx, rect.bottom())],
+                if is_below_active { active_stroke } else { normal_stroke },
+            );
+        }
+
+        let elbow_x = if node.has_children {
+            rect.left() + indent + 1.0
+        } else {
+            rect.left() + indent + 14.0
+        };
+        painter.line_segment(
+            [egui::pos2(lx, cy), egui::pos2(elbow_x, cy)],
+            if is_self_active { active_stroke } else { normal_stroke },
+        );
+    }
+
+    // 3. 已展开父节点向下的出线短桩
+    if node.has_children && node.is_expanded {
+        let lx = snap(trunk_x(node.depth));
+        let top_y = cy + 7.0;
+        if rect.bottom() > top_y {
+            painter.line_segment(
+                [egui::pos2(lx, top_y), egui::pos2(lx, rect.bottom())],
+                if node.active_stub_down {
+                    active_stroke
+                } else {
+                    normal_stroke
+                },
+            );
+        }
+    }
+}
+
+/// 绘制垂直虚线（进程链断口提示用）。
+fn paint_dashed_vline(painter: &egui::Painter, x: f32, y0: f32, y1: f32, color: egui::Color32) {
+    let mut y = y0;
+    let dash = 3.0;
+    let gap = 3.0;
+    while y < y1 {
+        let end = (y + dash).min(y1);
+        painter.line_segment([egui::pos2(x, y), egui::pos2(x, end)], egui::Stroke::new(1.2, color));
+        y += dash + gap;
+    }
+}
+
 /// 绘制树节点矢量折叠/展开箭头（不依赖 Unicode 字符，零 tofu）。
 fn paint_tree_chevron(painter: &egui::Painter, center: egui::Pos2, expanded: bool, color: egui::Color32) {
     let stroke = egui::Stroke::new(1.4, color);
@@ -1998,11 +2409,7 @@ fn render_empty_state(ui: &mut egui::Ui, pal: &Palette, ic: Icon, title: &str, h
                 .color(pal.fg_secondary),
         );
         ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(hint)
-                .font(fonts::body())
-                .color(pal.fg_tertiary),
-        );
+        ui.label(egui::RichText::new(hint).font(fonts::body()).color(pal.fg_tertiary));
     });
 }
 
@@ -2023,7 +2430,17 @@ fn tab_pill(ui: &mut egui::Ui, label: &str, count: Option<usize>, active: bool, 
 }
 
 fn nav_link_button(ui: &mut egui::Ui, label: &str, pal: &Palette) -> bool {
-    widgets::flat_button(ui, None, label, pal.bg_elev1, pal.hover, pal.accent, Some(pal.border), true).clicked()
+    widgets::flat_button(
+        ui,
+        None,
+        label,
+        pal.bg_elev1,
+        pal.hover,
+        pal.accent,
+        Some(pal.border),
+        true,
+    )
+    .clicked()
 }
 
 fn detail_row(ui: &mut egui::Ui, label: &str, value: Option<&str>, mono: bool, pal: &Palette) {
@@ -2045,6 +2462,98 @@ fn stat_kv(ui: &mut egui::Ui, label: &str, value: &str, val_color: egui::Color32
                 .color(val_color),
         );
     });
+}
+
+fn process_fallback_icon(pid: u32, name_lower: &str, has_exe: bool) -> Icon {
+    if pid == 0
+        || pid == 4
+        || matches!(
+            name_lower,
+            "[system process]"
+                | "system"
+                | "system idle process"
+                | "secure system"
+                | "registry"
+                | "memory compression"
+                | "smss.exe"
+                | "csrss.exe"
+                | "wininit.exe"
+                | "winlogon.exe"
+                | "dwm.exe"
+                | "fontdrvhost.exe"
+                | "sihost.exe"
+                | "lsaiso.exe"
+                | "vmmem"
+                | "vmmemwsl"
+                | "ntoskrnl.exe"
+        )
+    {
+        return Icon::Cpu;
+    }
+    if matches!(
+        name_lower,
+        "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "conhost.exe"
+            | "wt.exe"
+            | "windowsterminal.exe"
+            | "openconsole.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+            | "mshta.exe"
+            | "bash.exe"
+            | "wsl.exe"
+            | "sh.exe"
+    ) {
+        return Icon::Terminal;
+    }
+    if matches!(
+        name_lower,
+        "services.exe"
+            | "svchost.exe"
+            | "lsass.exe"
+            | "wudfhost.exe"
+            | "wmiprvse.exe"
+            | "unsecapp.exe"
+            | "dllhost.exe"
+            | "spoolsv.exe"
+            | "taskhostw.exe"
+            | "runtimebroker.exe"
+            | "applicationframehost.exe"
+            | "backgroundtaskhost.exe"
+            | "useroobebroker.exe"
+            | "searchhost.exe"
+            | "searchindexer.exe"
+            | "dashost.exe"
+            | "audiodg.exe"
+            | "ctfmon.exe"
+    ) {
+        return Icon::Settings;
+    }
+    if !has_exe
+        || matches!(
+            name_lower,
+            "msmpeng.exe"
+                | "nissrv.exe"
+                | "securityhealthservice.exe"
+                | "securityhealthsystray.exe"
+                | "mpdefendercoreservice.exe"
+                | "sgrmbroker.exe"
+                | "smartscreen.exe"
+        )
+    {
+        return Icon::Shield;
+    }
+    Icon::AppWindow
+}
+
+fn fallback_icon_color(is_suspicious: bool, pal: &Palette) -> egui::Color32 {
+    if is_suspicious {
+        pal.warning.fg
+    } else {
+        pal.fg_tertiary
+    }
 }
 
 fn browser_display_name(name: &str) -> Option<&'static str> {
@@ -2129,5 +2638,154 @@ fn format_endpoint(addr: &str, port: u16) -> String {
         format!("{}:*", a)
     } else {
         format!("{}:{}", a, port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_filters_pid_reuse_into_orphan_root() {
+        let mut state = ProcessPageState::default();
+        state.apply_snapshot(ProcessSnapshot {
+            timestamp: 1_787_000_000,
+            processes: vec![
+                ProcessEntry {
+                    pid: 22416,
+                    ppid: 8120,
+                    name: "Everything.exe".into(),
+                    exe: Some(r"D:\Sofware\Everything\Everything.exe".into()),
+                    is_suspicious: false,
+                    suspicious_reason: None,
+                    create_time_ft: Some(2000),
+                },
+                ProcessEntry {
+                    pid: 22360,
+                    ppid: 22416,
+                    name: "GameViewer.exe".into(),
+                    exe: Some(r"D:\Sofware\UU\GameViewer\bin\GameViewer.exe".into()),
+                    is_suspicious: false,
+                    suspicious_reason: None,
+                    create_time_ft: Some(1000),
+                },
+                ProcessEntry {
+                    pid: 2420,
+                    ppid: 22360,
+                    name: "crashpad_handler.exe".into(),
+                    exe: Some(r"D:\Sofware\UU\GameViewer\bin\crashpad_handler.exe".into()),
+                    is_suspicious: false,
+                    suspicious_reason: None,
+                    create_time_ft: Some(1100),
+                },
+            ],
+        });
+
+        let find_node = |pid: u32| {
+            state
+                .flat_tree
+                .iter()
+                .find(|n| state.rows[n.row_idx].pid == pid)
+                .expect("process should exist in flat_tree")
+        };
+
+        let everything = find_node(22416);
+        assert_eq!(everything.depth, 0);
+        assert!(!everything.has_children);
+
+        let game_viewer = find_node(22360);
+        assert_eq!(game_viewer.depth, 0);
+        assert!(game_viewer.is_orphan);
+        assert!(game_viewer.has_children);
+
+        let crashpad = find_node(2420);
+        assert_eq!(crashpad.depth, 1);
+        assert!(!crashpad.is_orphan);
+    }
+
+    #[test]
+    fn active_chain_highlights_ancestors_and_intervening_trunks() {
+        let mut state = ProcessPageState::default();
+        state.apply_snapshot(ProcessSnapshot {
+            timestamp: 1_787_000_000,
+            processes: vec![
+                ProcessEntry {
+                    pid: 12424,
+                    ppid: 11968,
+                    name: "explorer.exe".into(),
+                    exe: Some(r"C:\Windows\explorer.exe".into()),
+                    is_suspicious: false,
+                    suspicious_reason: None,
+                    create_time_ft: Some(1000),
+                },
+                ProcessEntry {
+                    pid: 13668,
+                    ppid: 12424,
+                    name: "cloudmusic.exe".into(),
+                    exe: Some(r"D:\Sofware\CloudMusic\cloudmusic.exe".into()),
+                    is_suspicious: false,
+                    suspicious_reason: None,
+                    create_time_ft: Some(2000),
+                },
+                ProcessEntry {
+                    pid: 11996,
+                    ppid: 13668,
+                    name: "cloudmusic_reporter.exe".into(),
+                    exe: None,
+                    is_suspicious: false,
+                    suspicious_reason: None,
+                    create_time_ft: Some(2100),
+                },
+                ProcessEntry {
+                    pid: 25968,
+                    ppid: 13668,
+                    name: "cloudmusic.exe".into(),
+                    exe: None,
+                    is_suspicious: false,
+                    suspicious_reason: None,
+                    create_time_ft: Some(2200),
+                },
+                ProcessEntry {
+                    pid: 26092,
+                    ppid: 13668,
+                    name: "cloudmusic.exe".into(),
+                    exe: None,
+                    is_suspicious: false,
+                    suspicious_reason: None,
+                    create_time_ft: Some(2300),
+                },
+            ],
+        });
+
+        state.selected_pid = Some(25968);
+        state.recompute_active_chain();
+
+        let node_for = |pid: u32| {
+            state
+                .flat_tree
+                .iter()
+                .find(|n| state.rows[n.row_idx].pid == pid)
+                .unwrap()
+        };
+
+        let explorer = node_for(12424);
+        assert!(explorer.in_active_chain);
+        assert!(explorer.active_stub_down);
+
+        let parent = node_for(13668);
+        assert!(parent.in_active_chain);
+        assert!(parent.active_stub_down);
+
+        let reporter = node_for(11996);
+        assert!(!reporter.in_active_chain);
+        assert_eq!(reporter.active_vert_mask & (1 << 1), 1 << 1);
+
+        let target = node_for(25968);
+        assert!(target.in_active_chain);
+        assert!(!target.active_stub_down);
+
+        let sibling_below = node_for(26092);
+        assert!(!sibling_below.in_active_chain);
+        assert_eq!(sibling_below.active_vert_mask, 0);
     }
 }

@@ -47,31 +47,49 @@ pub fn batch_extract_icons(paths: &[String]) -> Vec<(String, Option<String>)> {
 
 #[cfg(windows)]
 fn extract_icon_win32(image_path: &str) -> Result<Option<String>, IrError> {
-    use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-    use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
-    use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+    use windows::Win32::UI::Shell::ExtractIconExW;
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 
     let wide_path: Vec<u16> = image_path.encode_utf16().chain(std::iter::once(0)).collect();
 
-    let mut shfi = SHFILEINFOW::default();
-    let result = unsafe {
-        SHGetFileInfoW(
+    let mut large = HICON::default();
+    let mut small = HICON::default();
+    let count = unsafe {
+        ExtractIconExW(
             windows::core::PCWSTR(wide_path.as_ptr()),
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            Some(&mut shfi),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_SMALLICON,
+            0,
+            Some(&mut large),
+            Some(&mut small),
+            1,
         )
     };
 
-    if result == 0 || shfi.hIcon.is_invalid() {
+    if count == 0 || count == u32::MAX {
+        unsafe {
+            if !large.is_invalid() {
+                let _ = DestroyIcon(large);
+            }
+            if !small.is_invalid() {
+                let _ = DestroyIcon(small);
+            }
+        }
         return Ok(None);
     }
 
-    let icon = shfi.hIcon;
-    let png_data = unsafe { icon_to_png(icon) };
+    let chosen = if !large.is_invalid() { large } else { small };
+    let png_data = if !chosen.is_invalid() {
+        unsafe { icon_to_png(chosen) }
+    } else {
+        None
+    };
+
     unsafe {
-        let _ = DestroyIcon(icon);
+        if !large.is_invalid() {
+            let _ = DestroyIcon(large);
+        }
+        if !small.is_invalid() {
+            let _ = DestroyIcon(small);
+        }
     }
 
     match png_data {
@@ -101,6 +119,15 @@ unsafe fn icon_to_png(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> O
         return None;
     }
 
+    let cleanup_bitmaps = || {
+        if has_mask {
+            let _ = DeleteObject(icon_info.hbmMask.into());
+        }
+        if has_color {
+            let _ = DeleteObject(icon_info.hbmColor.into());
+        }
+    };
+
     let hbm_source = if has_color {
         icon_info.hbmColor
     } else {
@@ -114,12 +141,7 @@ unsafe fn icon_to_png(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> O
         Some(&mut bm as *mut _ as *mut _),
     );
     if ret == 0 {
-        if has_mask {
-            let _ = DeleteObject(icon_info.hbmMask.into());
-        }
-        if has_color {
-            let _ = DeleteObject(icon_info.hbmColor.into());
-        }
+        cleanup_bitmaps();
         return None;
     }
 
@@ -132,12 +154,7 @@ unsafe fn icon_to_png(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> O
 
     let hdc = CreateCompatibleDC(None);
     if hdc.is_invalid() {
-        if has_mask {
-            let _ = DeleteObject(icon_info.hbmMask.into());
-        }
-        if has_color {
-            let _ = DeleteObject(icon_info.hbmColor.into());
-        }
+        cleanup_bitmaps();
         return None;
     }
 
@@ -166,17 +183,33 @@ unsafe fn icon_to_png(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> O
         DIB_RGB_COLORS,
     );
 
-    let _ = DeleteDC(hdc);
-    if has_mask {
-        let _ = DeleteObject(icon_info.hbmMask.into());
-    }
-    if has_color {
-        let _ = DeleteObject(icon_info.hbmColor.into());
-    }
-
     if scan_lines == 0 {
+        let _ = DeleteDC(hdc);
+        cleanup_bitmaps();
         return None;
     }
+
+    // Legacy color icons may leave alpha all zero and store transparency in hbmMask (AND mask: 0 = opaque).
+    if has_color && has_mask && pixels.chunks_exact(4).all(|c| c[3] == 0) {
+        let mut mask_pixels: Vec<u8> = vec![0u8; (width * height * 4) as usize];
+        let mask_lines = GetDIBits(
+            hdc,
+            icon_info.hbmMask,
+            0,
+            height,
+            Some(mask_pixels.as_mut_ptr() as *mut _),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        if mask_lines != 0 {
+            for (px, mask) in pixels.chunks_exact_mut(4).zip(mask_pixels.chunks_exact(4)) {
+                px[3] = if mask[0] == 0 { 255 } else { 0 };
+            }
+        }
+    }
+
+    let _ = DeleteDC(hdc);
+    cleanup_bitmaps();
 
     // Convert BGRA to RGBA
     for chunk in pixels.chunks_exact_mut(4) {
@@ -204,4 +237,25 @@ unsafe fn icon_to_png(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> O
     }
 
     Some(png_buf)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::extract_icon_base64;
+    use std::path::Path;
+
+    #[test]
+    fn extract_embedded_only_icons() {
+        let svchost = r"C:\Windows\System32\svchost.exe";
+        if Path::new(svchost).exists() {
+            assert_eq!(extract_icon_base64(svchost).unwrap(), None);
+        }
+
+        let explorer = r"C:\Windows\explorer.exe";
+        if Path::new(explorer).exists() {
+            let res = extract_icon_base64(explorer).unwrap();
+            let url = res.expect("explorer.exe should have an embedded icon");
+            assert!(url.starts_with("data:image/png;base64,"));
+        }
+    }
 }

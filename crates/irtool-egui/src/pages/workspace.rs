@@ -25,14 +25,12 @@ use crate::design::table::{self, TableColumn, TableDensity, TableShell};
 use crate::design::tokens::{Palette, RoleColors};
 use crate::design::{fonts, theme as dtheme, widgets};
 use crate::pages::network::DetailDock;
-pub use crate::pages::workspace_rules::{
-    Condition, ConditionType, Logic, Rule, RuleTarget, Severity,
-};
 use crate::pages::workspace_rules::{
     self, event_key, fields_for_target, find_associations_for_autorun, find_associations_for_event,
     find_associations_for_network, network_key, scan_autoruns, scan_events, scan_network, search_autoruns,
     search_events, search_network, AssociationSummary,
 };
+pub use crate::pages::workspace_rules::{Condition, ConditionType, Logic, Rule, RuleTarget, Severity};
 use crate::theme;
 use crate::widgets::banner;
 
@@ -97,30 +95,114 @@ struct WsEventRow {
 
 fn autoruns_cols() -> Vec<TableColumn> {
     vec![
-        TableColumn { id: "entry", title_key: "workspace.columns.entry", width: 210.0, min_width: 120.0, max_width: 480.0 },
-        TableColumn { id: "path", title_key: "workspace.columns.image-path", width: 340.0, min_width: 140.0, max_width: 720.0 },
-        TableColumn { id: "category", title_key: "workspace.columns.category", width: 120.0, min_width: 80.0, max_width: 240.0 },
-        TableColumn { id: "risk", title_key: "workspace.columns.risk", width: 96.0, min_width: 72.0, max_width: 160.0 },
+        TableColumn {
+            id: "entry",
+            title_key: "workspace.columns.entry",
+            width: 210.0,
+            min_width: 120.0,
+            max_width: 480.0,
+        },
+        TableColumn {
+            id: "path",
+            title_key: "workspace.columns.image-path",
+            width: 340.0,
+            min_width: 140.0,
+            max_width: 720.0,
+        },
+        TableColumn {
+            id: "category",
+            title_key: "workspace.columns.category",
+            width: 120.0,
+            min_width: 80.0,
+            max_width: 240.0,
+        },
+        TableColumn {
+            id: "risk",
+            title_key: "workspace.columns.risk",
+            width: 96.0,
+            min_width: 72.0,
+            max_width: 160.0,
+        },
     ]
 }
 
 fn network_cols() -> Vec<TableColumn> {
     vec![
-        TableColumn { id: "time", title_key: "workspace.columns.time", width: 150.0, min_width: 110.0, max_width: 240.0 },
-        TableColumn { id: "proto", title_key: "workspace.columns.proto", width: 64.0, min_width: 52.0, max_width: 110.0 },
-        TableColumn { id: "remote", title_key: "workspace.columns.remote", width: 210.0, min_width: 120.0, max_width: 420.0 },
-        TableColumn { id: "state", title_key: "workspace.columns.state", width: 108.0, min_width: 80.0, max_width: 180.0 },
-        TableColumn { id: "pid", title_key: "workspace.columns.pid", width: 68.0, min_width: 52.0, max_width: 120.0 },
-        TableColumn { id: "process", title_key: "workspace.columns.process", width: 150.0, min_width: 90.0, max_width: 320.0 },
+        TableColumn {
+            id: "time",
+            title_key: "workspace.columns.time",
+            width: 150.0,
+            min_width: 110.0,
+            max_width: 240.0,
+        },
+        TableColumn {
+            id: "proto",
+            title_key: "workspace.columns.proto",
+            width: 64.0,
+            min_width: 52.0,
+            max_width: 110.0,
+        },
+        TableColumn {
+            id: "remote",
+            title_key: "workspace.columns.remote",
+            width: 210.0,
+            min_width: 120.0,
+            max_width: 420.0,
+        },
+        TableColumn {
+            id: "state",
+            title_key: "workspace.columns.state",
+            width: 108.0,
+            min_width: 80.0,
+            max_width: 180.0,
+        },
+        TableColumn {
+            id: "pid",
+            title_key: "workspace.columns.pid",
+            width: 68.0,
+            min_width: 52.0,
+            max_width: 120.0,
+        },
+        TableColumn {
+            id: "process",
+            title_key: "workspace.columns.process",
+            width: 150.0,
+            min_width: 90.0,
+            max_width: 320.0,
+        },
     ]
 }
 
 fn events_cols() -> Vec<TableColumn> {
     vec![
-        TableColumn { id: "time", title_key: "workspace.columns.time", width: 150.0, min_width: 110.0, max_width: 240.0 },
-        TableColumn { id: "type", title_key: "workspace.columns.type", width: 132.0, min_width: 88.0, max_width: 220.0 },
-        TableColumn { id: "dest", title_key: "workspace.columns.destination", width: 260.0, min_width: 120.0, max_width: 540.0 },
-        TableColumn { id: "process", title_key: "workspace.columns.process", width: 150.0, min_width: 90.0, max_width: 320.0 },
+        TableColumn {
+            id: "time",
+            title_key: "workspace.columns.time",
+            width: 150.0,
+            min_width: 110.0,
+            max_width: 240.0,
+        },
+        TableColumn {
+            id: "type",
+            title_key: "workspace.columns.type",
+            width: 132.0,
+            min_width: 88.0,
+            max_width: 220.0,
+        },
+        TableColumn {
+            id: "dest",
+            title_key: "workspace.columns.destination",
+            width: 260.0,
+            min_width: 120.0,
+            max_width: 540.0,
+        },
+        TableColumn {
+            id: "process",
+            title_key: "workspace.columns.process",
+            width: 150.0,
+            min_width: 90.0,
+            max_width: 320.0,
+        },
     ]
 }
 
@@ -405,10 +487,7 @@ impl WorkspacePageState {
                     .is_none_or(|ids| ids.contains(&item.id))
             })
             .map(|item| {
-                let match_sev = self
-                    .autorun_matched_rules
-                    .get(&item.id)
-                    .and_then(|v| max_severity(v));
+                let match_sev = self.autorun_matched_rules.get(&item.id).and_then(|v| max_severity(v));
                 WsAutorunRow {
                     id: item.id,
                     entry: item.entry.clone(),
@@ -430,7 +509,11 @@ impl WorkspacePageState {
                     "risk" => risk_rank(&a.risk).cmp(&risk_rank(&b.risk)),
                     _ => std::cmp::Ordering::Equal,
                 };
-                if asc { ord } else { ord.reverse() }
+                if asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
             });
         } else {
             // 默认规则命中置顶
@@ -482,7 +565,11 @@ impl WorkspacePageState {
                     "process" => a.d_process.to_lowercase().cmp(&b.d_process.to_lowercase()),
                     _ => std::cmp::Ordering::Equal,
                 };
-                if asc { ord } else { ord.reverse() }
+                if asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
             });
         } else {
             rows.sort_by(|a, b| {
@@ -542,7 +629,11 @@ impl WorkspacePageState {
                     "process" => a.d_process.to_lowercase().cmp(&b.d_process.to_lowercase()),
                     _ => std::cmp::Ordering::Equal,
                 };
-                if asc { ord } else { ord.reverse() }
+                if asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
             });
         } else {
             rows.sort_by(|a, b| {
@@ -634,13 +725,7 @@ impl WorkspacePageState {
 
     // ── 工具栏 ─────────────────────────────────────────────
 
-    fn render_toolbar(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &AppContext,
-        rt: &tokio::runtime::Handle,
-        pal: &Palette,
-    ) {
+    fn render_toolbar(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle, pal: &Palette) {
         let mut do_search = false;
         let mut do_reset = false;
         let mut do_scan = false;
@@ -652,114 +737,114 @@ impl WorkspacePageState {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
 
-                    // 弹性搜索框（30px 统一规格，Enter 触发搜索）
-                    let search_w = (ui.available_width() - 470.0).clamp(150.0, 300.0);
-                    let resp = widgets::search_input(
-                        ui,
-                        &mut self.search_query,
-                        search_w,
-                        t!("workspace.toolbar.search-placeholder").as_ref(),
-                        pal,
-                    );
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        do_search = true;
-                    }
+                // 弹性搜索框（30px 统一规格，Enter 触发搜索）
+                let search_w = (ui.available_width() - 470.0).clamp(150.0, 300.0);
+                let resp = widgets::search_input(
+                    ui,
+                    &mut self.search_query,
+                    search_w,
+                    t!("workspace.toolbar.search-placeholder").as_ref(),
+                    pal,
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    do_search = true;
+                }
 
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Search),
-                        t!("workspace.toolbar.search").as_ref(),
-                        pal.bg_base,
-                        pal.hover,
-                        pal.fg_primary,
-                        Some(pal.border),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        do_search = true;
-                    }
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Search),
+                    t!("workspace.toolbar.search").as_ref(),
+                    pal.bg_base,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    do_search = true;
+                }
 
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::X),
-                        t!("workspace.toolbar.reset").as_ref(),
-                        pal.bg_base,
-                        pal.hover,
-                        pal.fg_secondary,
-                        Some(pal.border),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        do_reset = true;
-                    }
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::X),
+                    t!("workspace.toolbar.reset").as_ref(),
+                    pal.bg_base,
+                    pal.hover,
+                    pal.fg_secondary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    do_reset = true;
+                }
 
-                    widgets::vsep(ui, pal);
+                widgets::vsep(ui, pal);
 
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Shield),
-                        t!("workspace.toolbar.scan").as_ref(),
-                        pal.accent,
-                        pal.accent_hover(),
-                        pal.on_accent,
-                        None,
-                        !self.scanning,
-                    )
-                    .clicked()
-                        && !self.scanning
-                    {
-                        do_scan = true;
-                    }
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Shield),
+                    t!("workspace.toolbar.scan").as_ref(),
+                    pal.accent,
+                    pal.accent_hover(),
+                    pal.on_accent,
+                    None,
+                    !self.scanning,
+                )
+                .clicked()
+                    && !self.scanning
+                {
+                    do_scan = true;
+                }
 
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Settings),
-                        t!("workspace.toolbar.rules").as_ref(),
-                        pal.bg_base,
-                        pal.hover,
-                        pal.fg_primary,
-                        Some(pal.border),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        do_rules = true;
-                    }
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Settings),
+                    t!("workspace.toolbar.rules").as_ref(),
+                    pal.bg_base,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    do_rules = true;
+                }
 
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Download),
-                        t!("workspace.toolbar.export-csv").as_ref(),
-                        pal.bg_base,
-                        pal.hover,
-                        pal.fg_secondary,
-                        Some(pal.border),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        do_export = true;
-                    }
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Download),
+                    t!("workspace.toolbar.export-csv").as_ref(),
+                    pal.bg_base,
+                    pal.hover,
+                    pal.fg_secondary,
+                    Some(pal.border),
+                    true,
+                )
+                .clicked()
+                {
+                    do_export = true;
+                }
 
-                    if widgets::flat_button(
-                        ui,
-                        Some(Icon::Refresh),
-                        t!("workspace.toolbar.refresh").as_ref(),
-                        pal.bg_base,
-                        pal.hover,
-                        pal.fg_secondary,
-                        Some(pal.border),
-                        !self.loading,
-                    )
-                    .clicked()
-                        && !self.loading
-                    {
-                        do_refresh = true;
-                    }
-                });
+                if widgets::flat_button(
+                    ui,
+                    Some(Icon::Refresh),
+                    t!("workspace.toolbar.refresh").as_ref(),
+                    pal.bg_base,
+                    pal.hover,
+                    pal.fg_secondary,
+                    Some(pal.border),
+                    !self.loading,
+                )
+                .clicked()
+                    && !self.loading
+                {
+                    do_refresh = true;
+                }
             });
+        });
 
         if do_search {
             let q = self.search_query.clone();
@@ -1124,7 +1209,9 @@ impl WorkspacePageState {
         }
         if let Some(idx) = out.clicked.or(out.activated) {
             let key = self.network_rows[idx].key.clone();
-            if out.clicked.is_some() && self.selected_network_key.as_deref() == Some(key.as_str()) && self.detail_visible
+            if out.clicked.is_some()
+                && self.selected_network_key.as_deref() == Some(key.as_str())
+                && self.detail_visible
             {
                 self.selected_network_key = None;
                 self.detail_visible = false;
@@ -1238,7 +1325,8 @@ impl WorkspacePageState {
         }
         if let Some(idx) = out.clicked.or(out.activated) {
             let key = self.event_rows[idx].key.clone();
-            if out.clicked.is_some() && self.selected_event_key.as_deref() == Some(key.as_str()) && self.detail_visible {
+            if out.clicked.is_some() && self.selected_event_key.as_deref() == Some(key.as_str()) && self.detail_visible
+            {
                 self.selected_event_key = None;
                 self.detail_visible = false;
             } else {
@@ -1325,7 +1413,8 @@ impl WorkspacePageState {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked()
+                            {
                                 close_detail = true;
                             }
                             if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
@@ -1532,8 +1621,8 @@ impl WorkspacePageState {
                 let p = path.clone();
                 let output_dir = ctx.app_dirs.root().join("samples").to_string_lossy().to_string();
                 let tx = self.refresh_tx.clone();
-                rt.spawn_blocking(move || {
-                    match WorkspaceService::sample_path(p, output_dir, "infected".to_string()) {
+                rt.spawn_blocking(
+                    move || match WorkspaceService::sample_path(p, output_dir, "infected".to_string()) {
                         Ok(_) => {
                             if let Some(tx) = tx {
                                 let _ = tx.send(WorkspaceRefresh {
@@ -1550,8 +1639,8 @@ impl WorkspacePageState {
                                 });
                             }
                         }
-                    }
-                });
+                    },
+                );
             }
         }
 
@@ -1591,7 +1680,13 @@ impl WorkspacePageState {
                             false,
                             pal,
                         );
-                        detail_kv(ui, t!("workspace.detail.image-path").as_ref(), item.image_path.as_deref(), true, pal);
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.image-path").as_ref(),
+                            item.image_path.as_deref(),
+                            true,
+                            pal,
+                        );
                         detail_kv(
                             ui,
                             t!("workspace.detail.launch-string").as_ref(),
@@ -1599,9 +1694,27 @@ impl WorkspacePageState {
                             true,
                             pal,
                         );
-                        detail_kv(ui, t!("workspace.detail.location").as_ref(), Some(&item.location), true, pal);
-                        detail_kv(ui, t!("workspace.detail.publisher").as_ref(), Some(&item.publisher), false, pal);
-                        detail_kv(ui, t!("workspace.detail.description").as_ref(), Some(&item.description), false, pal);
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.location").as_ref(),
+                            Some(&item.location),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.publisher").as_ref(),
+                            Some(&item.publisher),
+                            false,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.description").as_ref(),
+                            Some(&item.description),
+                            false,
+                            pal,
+                        );
                         detail_kv(ui, "MD5", item.md5.as_deref(), true, pal);
                         detail_kv(ui, "SHA256", item.sha256.as_deref(), true, pal);
                     });
@@ -1678,7 +1791,8 @@ impl WorkspacePageState {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked()
+                            {
                                 close_detail = true;
                             }
                             if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
@@ -1781,7 +1895,13 @@ impl WorkspacePageState {
                         ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 0.0;
 
-                        detail_kv(ui, t!("workspace.detail.proto").as_ref(), Some(&format!("{:?}", conn.proto)), false, pal);
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.proto").as_ref(),
+                            Some(&format!("{:?}", conn.proto)),
+                            false,
+                            pal,
+                        );
                         detail_kv(
                             ui,
                             t!("workspace.detail.local").as_ref(),
@@ -1796,11 +1916,41 @@ impl WorkspacePageState {
                             true,
                             pal,
                         );
-                        detail_kv(ui, t!("workspace.detail.state").as_ref(), Some(conn.state.as_str()), false, pal);
-                        detail_kv(ui, t!("workspace.detail.pid").as_ref(), Some(&conn.pid.to_string()), true, pal);
-                        detail_kv(ui, t!("workspace.detail.process").as_ref(), conn.process_name.as_deref(), false, pal);
-                        detail_kv(ui, t!("workspace.detail.path").as_ref(), conn.process_path.as_deref(), true, pal);
-                        detail_kv(ui, t!("workspace.detail.cmdline").as_ref(), conn.process_cmdline.as_deref(), true, pal);
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.state").as_ref(),
+                            Some(conn.state.as_str()),
+                            false,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.pid").as_ref(),
+                            Some(&conn.pid.to_string()),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.process").as_ref(),
+                            conn.process_name.as_deref(),
+                            false,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.path").as_ref(),
+                            conn.process_path.as_deref(),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.cmdline").as_ref(),
+                            conn.process_cmdline.as_deref(),
+                            true,
+                            pal,
+                        );
                         detail_kv(
                             ui,
                             t!("workspace.detail.first-seen").as_ref(),
@@ -1912,7 +2062,8 @@ impl WorkspacePageState {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked() {
+                            if widgets::detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), pal).clicked()
+                            {
                                 close_detail = true;
                             }
                             if widgets::detail_header_icon_btn(ui, dock_icon, dock_tip.as_ref(), pal).clicked() {
@@ -1952,19 +2103,61 @@ impl WorkspacePageState {
                         ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 0.0;
 
-                        detail_kv(ui, t!("workspace.detail.type").as_ref(), Some(event.event_type.label()), false, pal);
-                        detail_kv(ui, t!("workspace.detail.time").as_ref(), Some(&event.timestamp), true, pal);
-                        detail_kv(ui, t!("workspace.detail.process").as_ref(), Some(&event.process_name), false, pal);
-                        detail_kv(ui, t!("workspace.detail.path").as_ref(), Some(&event.process_path), true, pal);
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.type").as_ref(),
+                            Some(event.event_type.label()),
+                            false,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.time").as_ref(),
+                            Some(&event.timestamp),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.process").as_ref(),
+                            Some(&event.process_name),
+                            false,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.path").as_ref(),
+                            Some(&event.process_path),
+                            true,
+                            pal,
+                        );
                         detail_kv(ui, t!("workspace.detail.user").as_ref(), Some(&event.user), false, pal);
-                        detail_kv(ui, t!("workspace.detail.domain").as_ref(), Some(&event.query_name), true, pal);
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.domain").as_ref(),
+                            Some(&event.query_name),
+                            true,
+                            pal,
+                        );
                         let dst = if event.destination_ip.is_empty() {
                             String::new()
                         } else {
                             format!("{}:{}", event.destination_ip, event.destination_port)
                         };
-                        detail_kv(ui, t!("workspace.detail.destination-ip").as_ref(), Some(&dst), true, pal);
-                        detail_kv(ui, t!("workspace.detail.proto").as_ref(), Some(&event.protocol), false, pal);
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.destination-ip").as_ref(),
+                            Some(&dst),
+                            true,
+                            pal,
+                        );
+                        detail_kv(
+                            ui,
+                            t!("workspace.detail.proto").as_ref(),
+                            Some(&event.protocol),
+                            false,
+                            pal,
+                        );
 
                         render_matched_rules_section(ui, &matched, pal);
                         if let Some(t_tab) = render_association_section(ui, &assoc, pal) {
@@ -2006,9 +2199,16 @@ impl WorkspacePageState {
             ui.spacing_mut().item_spacing.x = 8.0;
 
             ui.label(
-                egui::RichText::new(t!("workspace.stats.autoruns", filtered = a_filt, total = self.autorun_items.len()).as_ref())
-                    .font(fonts::caption())
-                    .color(pal.fg_secondary),
+                egui::RichText::new(
+                    t!(
+                        "workspace.stats.autoruns",
+                        filtered = a_filt,
+                        total = self.autorun_items.len()
+                    )
+                    .as_ref(),
+                )
+                .font(fonts::caption())
+                .color(pal.fg_secondary),
             );
             if a_hit > 0 {
                 widgets::badge(
@@ -2023,9 +2223,16 @@ impl WorkspacePageState {
             widgets::vsep(ui, &pal);
 
             ui.label(
-                egui::RichText::new(t!("workspace.stats.network", filtered = n_filt, total = self.network_items.len()).as_ref())
-                    .font(fonts::caption())
-                    .color(pal.fg_secondary),
+                egui::RichText::new(
+                    t!(
+                        "workspace.stats.network",
+                        filtered = n_filt,
+                        total = self.network_items.len()
+                    )
+                    .as_ref(),
+                )
+                .font(fonts::caption())
+                .color(pal.fg_secondary),
             );
             if n_hit > 0 {
                 widgets::badge(
@@ -2040,9 +2247,16 @@ impl WorkspacePageState {
             widgets::vsep(ui, &pal);
 
             ui.label(
-                egui::RichText::new(t!("workspace.stats.events", filtered = e_filt, total = self.event_items.len()).as_ref())
-                    .font(fonts::caption())
-                    .color(pal.fg_secondary),
+                egui::RichText::new(
+                    t!(
+                        "workspace.stats.events",
+                        filtered = e_filt,
+                        total = self.event_items.len()
+                    )
+                    .as_ref(),
+                )
+                .font(fonts::caption())
+                .color(pal.fg_secondary),
             );
             if e_hit > 0 {
                 widgets::badge(
@@ -2159,7 +2373,11 @@ impl WorkspacePageState {
                 widgets::panel_frame(pal, egui::Margin::same(10)).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        let arrow = if self.ioc_editor_open { Icon::ChevronDown } else { Icon::Shield };
+                        let arrow = if self.ioc_editor_open {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::Shield
+                        };
                         if widgets::flat_button(
                             ui,
                             Some(arrow),
@@ -2262,9 +2480,7 @@ impl WorkspacePageState {
                                                 t!("workspace.rules.cond-count", count = rule.conditions.len())
                                             );
                                             ui.label(
-                                                egui::RichText::new(meta)
-                                                    .font(fonts::caption())
-                                                    .color(pal.fg_tertiary),
+                                                egui::RichText::new(meta).font(fonts::caption()).color(pal.fg_tertiary),
                                             );
                                         });
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2832,13 +3048,7 @@ impl WorkspacePageState {
         }
     }
 
-    fn render_kill_confirm(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &AppContext,
-        rt: &tokio::runtime::Handle,
-        pal: &Palette,
-    ) {
+    fn render_kill_confirm(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle, pal: &Palette) {
         let mut open = self.kill_confirm_open;
         let mut confirmed = false;
         let mut cancelled = false;
@@ -3114,7 +3324,11 @@ impl WorkspacePageState {
 fn render_empty_state(ui: &mut egui::Ui, title: &str, hint: &str, pal: &Palette) {
     ui.add_space(72.0);
     ui.vertical_centered(|ui| {
-        ui.label(egui::RichText::new(title).font(fonts::section()).color(pal.fg_secondary));
+        ui.label(
+            egui::RichText::new(title)
+                .font(fonts::section())
+                .color(pal.fg_secondary),
+        );
         ui.add_space(4.0);
         ui.label(egui::RichText::new(hint).font(fonts::caption()).color(pal.fg_tertiary));
     });

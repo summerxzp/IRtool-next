@@ -268,11 +268,7 @@ impl MonitorPageState {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(&fb.message)
-                                    .font(fonts::table())
-                                    .color(role.fg),
-                            );
+                            ui.label(egui::RichText::new(&fb.message).font(fonts::table()).color(role.fg));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, &pal).clicked()
                                 {
@@ -308,27 +304,25 @@ impl MonitorPageState {
             .id_salt("monitor_page_scroll")
             .auto_shrink([false; 2])
             .show(ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::same(16))
-                    .show(ui, |ui| {
-                        let content_w = ui.available_width().min(920.0);
-                        ui.set_max_width(content_w);
+                egui::Frame::new().inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+                    let content_w = ui.available_width().min(920.0);
+                    ui.set_max_width(content_w);
 
-                        self.render_status_section(ui, ctx, rt, &pal);
-                        ui.add_space(12.0);
-                        self.render_alerts_section(ui, &pal);
-                        ui.add_space(12.0);
-                        self.render_storage_section(ui, ctx, rt, &pal);
-                        ui.add_space(12.0);
-                        self.render_event_section(ui, &pal);
-                        ui.add_space(12.0);
-                        self.render_network_section(ui, &pal);
-                        ui.add_space(12.0);
-                        self.render_rules_section(ui, &pal);
-                        ui.add_space(12.0);
-                        self.render_presets_section(ui, ctx, rt, &pal);
-                        ui.add_space(16.0);
-                    });
+                    self.render_status_section(ui, ctx, rt, &pal);
+                    ui.add_space(12.0);
+                    self.render_alerts_section(ui, &pal);
+                    ui.add_space(12.0);
+                    self.render_storage_section(ui, ctx, rt, &pal);
+                    ui.add_space(12.0);
+                    self.render_event_section(ui, &pal);
+                    ui.add_space(12.0);
+                    self.render_network_section(ui, &pal);
+                    ui.add_space(12.0);
+                    self.render_rules_section(ui, &pal);
+                    ui.add_space(12.0);
+                    self.render_presets_section(ui, ctx, rt, &pal);
+                    ui.add_space(16.0);
+                });
             });
 
         if self.confirm_dialog_open {
@@ -431,7 +425,13 @@ impl MonitorPageState {
                         .as_ref()
                         .map(|tel| theme::fmt_uptime(tel.started_at))
                         .unwrap_or_else(|| "-".to_string());
-                    status_cell(ui, t!("monitor-page.status.uptime").as_ref(), &uptime, pal.fg_primary, pal);
+                    status_cell(
+                        ui,
+                        t!("monitor-page.status.uptime").as_ref(),
+                        &uptime,
+                        pal.fg_primary,
+                        pal,
+                    );
 
                     let written = self
                         .telemetry
@@ -447,11 +447,7 @@ impl MonitorPageState {
                     );
 
                     let dropped_n = self.telemetry.as_ref().map(|tel| tel.events_dropped).unwrap_or(0);
-                    let drop_col = if dropped_n > 0 {
-                        pal.warning.fg
-                    } else {
-                        pal.fg_primary
-                    };
+                    let drop_col = if dropped_n > 0 { pal.warning.fg } else { pal.fg_primary };
                     status_cell(
                         ui,
                         t!("monitor-page.status.events-dropped").as_ref(),
@@ -502,7 +498,13 @@ impl MonitorPageState {
                     } else {
                         pal.danger.fg
                     };
-                    status_cell(ui, t!("monitor-page.status.last-error").as_ref(), last_err, err_col, pal);
+                    status_cell(
+                        ui,
+                        t!("monitor-page.status.last-error").as_ref(),
+                        last_err,
+                        err_col,
+                        pal,
+                    );
                     ui.end_row();
                 });
         });
@@ -767,7 +769,12 @@ impl MonitorPageState {
                     let active = self.config.persist_event_types.iter().any(|k| k == key);
                     let lbl = t!(i18n_key);
                     let (ic, rest, fg, outline) = if active {
-                        (Some(Icon::Check), pal.selected.bg, pal.accent, Some(pal.selected.border))
+                        (
+                            Some(Icon::Check),
+                            pal.selected.bg,
+                            pal.accent,
+                            Some(pal.selected.border),
+                        )
                     } else {
                         (None, pal.bg_elev1, pal.fg_secondary, Some(pal.border))
                     };
@@ -1345,12 +1352,8 @@ fn field_label(ui: &mut egui::Ui, text: &str, pal: &Palette) {
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new(text)
-                        .font(fonts::table())
-                        .color(pal.fg_secondary),
-                )
-                .selectable(false),
+                egui::Label::new(egui::RichText::new(text).font(fonts::table()).color(pal.fg_secondary))
+                    .selectable(false),
             );
         },
     );

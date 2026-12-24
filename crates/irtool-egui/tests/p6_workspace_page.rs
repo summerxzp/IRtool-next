@@ -398,12 +398,7 @@ fn workspace_s7_s8_rules_scan_tables_and_cross_source_association() {
     harness.get_by_label("搜索").click();
     harness.run_steps(2);
     assert_eq!(
-        harness
-            .state()
-            .page
-            .filtered_autorun_ids
-            .as_ref()
-            .map(|s| s.len()),
+        harness.state().page.filtered_autorun_ids.as_ref().map(|s| s.len()),
         Some(1)
     );
     harness.get_by_label("重置").click();

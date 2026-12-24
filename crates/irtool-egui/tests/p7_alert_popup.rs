@@ -33,15 +33,13 @@ fn p7_alert_popup_click_body_jumps_and_dismisses() {
     mgr.on_alert(&sample_alert("dns", "C2 恶意域名命中", "c2.evil.example"), 30);
     assert!(mgr.is_open());
 
-    let mut harness = Harness::builder()
-        .with_size(egui::vec2(640.0, 320.0))
-        .build_ui_state(
-            |ui, mgr: &mut AlertPopupManager| {
-                setup_ctx(ui.ctx());
-                mgr.show(ui.ctx());
-            },
-            mgr,
-        );
+    let mut harness = Harness::builder().with_size(egui::vec2(640.0, 320.0)).build_ui_state(
+        |ui, mgr: &mut AlertPopupManager| {
+            setup_ctx(ui.ctx());
+            mgr.show(ui.ctx());
+        },
+        mgr,
+    );
     harness.run_steps(2);
 
     // 点击弹窗主体（以规则名注册的无障碍按钮）
@@ -67,15 +65,13 @@ fn p7_alert_popup_close_button_dismisses_without_jump() {
     let mut mgr = AlertPopupManager::default();
     mgr.on_alert(&sample_alert("network_monitor", "外连可疑 IP", "198.51.100.23"), 30);
 
-    let mut harness = Harness::builder()
-        .with_size(egui::vec2(640.0, 320.0))
-        .build_ui_state(
-            |ui, mgr: &mut AlertPopupManager| {
-                setup_ctx(ui.ctx());
-                mgr.show(ui.ctx());
-            },
-            mgr,
-        );
+    let mut harness = Harness::builder().with_size(egui::vec2(640.0, 320.0)).build_ui_state(
+        |ui, mgr: &mut AlertPopupManager| {
+            setup_ctx(ui.ctx());
+            mgr.show(ui.ctx());
+        },
+        mgr,
+    );
     harness.run_steps(2);
 
     harness.get_by_label("关闭").click();

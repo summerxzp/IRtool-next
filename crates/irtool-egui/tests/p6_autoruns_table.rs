@@ -266,7 +266,10 @@ fn p6_autoruns_table_interactions() {
     harness.run_steps(4);
     let y_legacy = harness.root().get_by_label("LegacyAgentSvc").rect().top();
     let y_updater = harness.root().get_by_label("UpdaterBeacon").rect().top();
-    assert!(y_legacy < y_updater, "条目升序时 LegacyAgentSvc 应在 UpdaterBeacon 上方");
+    assert!(
+        y_legacy < y_updater,
+        "条目升序时 LegacyAgentSvc 应在 UpdaterBeacon 上方"
+    );
 
     // ── 4. 状态下拉过滤（已禁用）──────────────────────────────
     harness.root().get_by_label("全部状态").click();

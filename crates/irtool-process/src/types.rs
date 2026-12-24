@@ -24,6 +24,8 @@ impl SuspiciousFlag {
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct ProcessNode {
     pub pid: u32,
+    #[serde(default)]
+    pub ppid: u32,
     pub name: String,
     /// Full executable path, if available.
     pub exe: Option<String>,
@@ -44,6 +46,9 @@ pub struct ProcessNode {
 pub struct ProcessChain {
     /// Ordered [target, parent, grandparent, ..., root].
     pub nodes: Vec<ProcessNode>,
+    /// True if tracing stopped early because the next parent PID was reused after the child started.
+    #[serde(default)]
+    pub broken_by_pid_reuse: bool,
 }
 
 impl ProcessChain {
@@ -69,6 +74,16 @@ pub struct ProcessEntry {
     pub exe: Option<String>,
     pub is_suspicious: bool,
     pub suspicious_reason: Option<String>,
+    /// Process creation time in Windows FILETIME 100ns UTC ticks (`None` for PID 0/4 or inaccessible).
+    #[serde(default)]
+    pub create_time_ft: Option<u64>,
+}
+
+/// Return true when a candidate parent process was created strictly after the child process,
+/// proving Windows reused the parent PID after the original parent exited.
+/// Returns false when either timestamp is unavailable (e.g. PID 0/4 or protected processes).
+pub fn is_pid_reused(parent_create_time_ft: Option<u64>, child_create_time_ft: Option<u64>) -> bool {
+    matches!((parent_create_time_ft, child_create_time_ft), (Some(p), Some(c)) if p > c)
 }
 
 /// Full process snapshot result.
@@ -95,6 +110,7 @@ mod tests {
             nodes: vec![
                 ProcessNode {
                     pid: 100,
+                    ppid: 4,
                     name: "target.exe".into(),
                     exe: Some(r"C:\temp\target.exe".into()),
                     cmdline: None,
@@ -105,6 +121,7 @@ mod tests {
                 },
                 ProcessNode {
                     pid: 4,
+                    ppid: 0,
                     name: "System".into(),
                     exe: None,
                     cmdline: None,
@@ -114,9 +131,20 @@ mod tests {
                     suspicious_reason: None,
                 },
             ],
+            broken_by_pid_reuse: false,
         };
         assert!(!chain.is_empty());
         assert_eq!(chain.target().unwrap().pid, 100);
         assert_eq!(chain.suspicious_nodes().len(), 1);
+    }
+
+    #[test]
+    fn pid_reuse_detection() {
+        assert!(!is_pid_reused(Some(100), Some(200)));
+        assert!(!is_pid_reused(Some(200), Some(200)));
+        assert!(is_pid_reused(Some(300), Some(200)));
+        assert!(!is_pid_reused(None, Some(200)));
+        assert!(!is_pid_reused(Some(300), None));
+        assert!(!is_pid_reused(None, None));
     }
 }

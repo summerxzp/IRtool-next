@@ -353,9 +353,8 @@ pub fn find_sigcheck_in(tools_dir: &Path) -> Result<PathBuf, IrError> {
 }
 
 fn find_sigcheck_opt(preferred_tools_dir: Option<&Path>) -> Result<PathBuf, IrError> {
-    find_tool_exe("sigcheck", "sigcheck64.exe", preferred_tools_dir).ok_or_else(|| {
-        IrError::Io("sigcheck64.exe not found. 请在设置中下载或手动导入工具。".into())
-    })
+    find_tool_exe("sigcheck", "sigcheck64.exe", preferred_tools_dir)
+        .ok_or_else(|| IrError::Io("sigcheck64.exe not found. 请在设置中下载或手动导入工具。".into()))
 }
 
 /// Open file in Windows Explorer (select the file)
@@ -436,9 +435,8 @@ pub fn open_services_msc() -> Result<(), IrError> {
 }
 
 fn find_autorunsc(preferred_tools_dir: Option<&Path>) -> Result<PathBuf, IrError> {
-    find_tool_exe("autoruns", "autorunsc64.exe", preferred_tools_dir).ok_or_else(|| {
-        IrError::Io("autorunsc64.exe not found. 请在设置中下载或手动导入工具。".into())
-    })
+    find_tool_exe("autoruns", "autorunsc64.exe", preferred_tools_dir)
+        .ok_or_else(|| IrError::Io("autorunsc64.exe not found. 请在设置中下载或手动导入工具。".into()))
 }
 
 /// 统一外部工具定位（支持 portable 与 installed `%APPDATA%\IRtool\tools\` 两种布局）：
@@ -635,10 +633,7 @@ mod tests {
 
     #[test]
     fn find_tool_prefers_managed_and_flat_in_tools_dir() {
-        let base = std::env::temp_dir().join(format!(
-            "irtool_autoruns_find_test_{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("irtool_autoruns_find_test_{}", std::process::id()));
         let managed_dir = base.join("autoruns");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&managed_dir).unwrap();

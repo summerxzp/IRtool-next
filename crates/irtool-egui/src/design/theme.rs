@@ -96,8 +96,15 @@ fn system_prefers_dark() -> bool {
     };
 
     let mut key = HKEY::default();
-    let opened =
-        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), None, KEY_READ, &mut key) };
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            None,
+            KEY_READ,
+            &mut key,
+        )
+    };
     if opened.is_err() {
         return false;
     }
@@ -321,8 +328,12 @@ pub fn apply(ctx: &Context) {
             ctx.set_pixels_per_point(1.15);
         }
         ctx.options_mut(|o| {
-            std::sync::Arc::make_mut(&mut o.dark_style).interaction.selectable_labels = false;
-            std::sync::Arc::make_mut(&mut o.light_style).interaction.selectable_labels = false;
+            std::sync::Arc::make_mut(&mut o.dark_style)
+                .interaction
+                .selectable_labels = false;
+            std::sync::Arc::make_mut(&mut o.light_style)
+                .interaction
+                .selectable_labels = false;
         });
     }
 
@@ -331,11 +342,7 @@ pub fn apply(ctx: &Context) {
     ctx.set_style_of(egui::Theme::Dark, style_from(&Palette::dark()));
     fonts::apply_text_styles(ctx, dark);
 
-    ctx.set_theme(if dark {
-        egui::Theme::Dark
-    } else {
-        egui::Theme::Light
-    });
+    ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
 }
 
 // ── 持久化（ui-state.json，目录由调用方传入 = AppDirs::config_dir）──
@@ -360,7 +367,10 @@ pub fn update_state(config_dir: &std::path::Path, f: impl FnOnce(&mut UiState)) 
     f(&mut state);
     let tmp = config_dir.join("ui-state.json.tmp");
     let body = serde_json::to_string_pretty(&state).unwrap_or_default();
-    if std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+    if std::fs::write(&tmp, body)
+        .and_then(|_| std::fs::rename(&tmp, &path))
+        .is_err()
+    {
         tracing::warn!("failed to persist ui-state.json at {}", path.display());
     }
 }

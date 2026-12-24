@@ -1159,225 +1159,225 @@ impl SysmonPageState {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         let hint = t!("network.detail.click-to-copy");
 
-                // 公共字段
-                detail_row(ui, t!("log-collector.detail.time").as_ref(), Some(&d_time), true, &hint);
-                let proc_val = if !event.process_name.is_empty() && event.process_name != "<unknown process>" {
-                    if event.process_id > 0 {
-                        Some(format!("{} ({})", event.process_name, event.process_id))
-                    } else {
-                        Some(event.process_name.clone())
-                    }
-                } else if event.process_id > 0 {
-                    Some(format!("PID: {}", event.process_id))
-                } else {
-                    None
-                };
-                detail_row(
-                    ui,
-                    t!("log-collector.detail.process").as_ref(),
-                    proc_val.as_deref(),
-                    false,
-                    &hint,
-                );
-                if event.process_path != "<unknown process>" {
-                    detail_row(
-                        ui,
-                        t!("log-collector.detail.path").as_ref(),
-                        nonempty(&event.process_path),
-                        true,
-                        &hint,
-                    );
-                }
-                detail_row(
-                    ui,
-                    t!("log-collector.detail.user").as_ref(),
-                    nonempty(&event.user),
-                    false,
-                    &hint,
-                );
-
-                // 按事件类型渲染专属区块（对齐 React EventDetail.tsx）
-                match event.event_type {
-                    SysmonEventType::Dns | SysmonEventType::DnsClient => {
-                        ui.add_space(4.0);
-                        widgets::separator(ui, pal.border);
-                        ui.add_space(4.0);
-                        detail_row(
-                            ui,
-                            t!("log-collector.detail.domain").as_ref(),
-                            nonempty(&event.query_name),
-                            true,
-                            &hint,
-                        );
-                        detail_row(
-                            ui,
-                            t!("log-collector.detail.results").as_ref(),
-                            nonempty(&event.query_results),
-                            true,
-                            &hint,
-                        );
-                        let st = if event.query_status == 0 {
-                            "0 (Success)".to_string()
+                        // 公共字段
+                        detail_row(ui, t!("log-collector.detail.time").as_ref(), Some(&d_time), true, &hint);
+                        let proc_val = if !event.process_name.is_empty() && event.process_name != "<unknown process>" {
+                            if event.process_id > 0 {
+                                Some(format!("{} ({})", event.process_name, event.process_id))
+                            } else {
+                                Some(event.process_name.clone())
+                            }
+                        } else if event.process_id > 0 {
+                            Some(format!("PID: {}", event.process_id))
                         } else {
-                            event.query_status.to_string()
+                            None
                         };
-                        detail_row(ui, t!("log-collector.detail.status").as_ref(), Some(&st), true, &hint);
-                    }
-                    SysmonEventType::TlsSni | SysmonEventType::DnsPcap => {
-                        ui.add_space(4.0);
-                        widgets::separator(ui, pal.border);
-                        ui.add_space(4.0);
                         detail_row(
                             ui,
-                            t!("log-collector.detail.domain").as_ref(),
-                            nonempty(&event.query_name),
-                            true,
-                            &hint,
-                        );
-                        detail_row(
-                            ui,
-                            t!("log-collector.detail.results").as_ref(),
-                            nonempty(&event.query_results),
-                            true,
-                            &hint,
-                        );
-                        let src = format!("{}:{}", event.source_ip, event.source_port);
-                        let dst = format!("{}:{}", event.destination_ip, event.destination_port);
-                        detail_row(ui, t!("log-collector.detail.source").as_ref(), Some(&src), true, &hint);
-                        detail_row(
-                            ui,
-                            t!("log-collector.detail.destination").as_ref(),
-                            Some(&dst),
-                            true,
-                            &hint,
-                        );
-                        detail_row(
-                            ui,
-                            t!("log-collector.detail.protocol").as_ref(),
-                            nonempty(&event.protocol),
+                            t!("log-collector.detail.process").as_ref(),
+                            proc_val.as_deref(),
                             false,
                             &hint,
                         );
-                    }
-                    SysmonEventType::NetworkConnect => {
-                        ui.add_space(4.0);
-                        widgets::separator(ui, pal.border);
-                        ui.add_space(4.0);
-                        let src = format!("{}:{}", event.source_ip, event.source_port);
-                        let dst = format!("{}:{}", event.destination_ip, event.destination_port);
-                        detail_row(ui, t!("log-collector.detail.source").as_ref(), Some(&src), true, &hint);
+                        if event.process_path != "<unknown process>" {
+                            detail_row(
+                                ui,
+                                t!("log-collector.detail.path").as_ref(),
+                                nonempty(&event.process_path),
+                                true,
+                                &hint,
+                            );
+                        }
                         detail_row(
                             ui,
-                            t!("log-collector.detail.destination").as_ref(),
-                            Some(&dst),
-                            true,
-                            &hint,
-                        );
-                        detail_row(
-                            ui,
-                            t!("log-collector.detail.protocol").as_ref(),
-                            nonempty(&event.protocol),
+                            t!("log-collector.detail.user").as_ref(),
+                            nonempty(&event.user),
                             false,
                             &hint,
                         );
-                        detail_row(
-                            ui,
-                            t!("log-collector.detail.initiated").as_ref(),
-                            Some(if event.initiated { "Yes" } else { "No" }),
-                            false,
-                            &hint,
-                        );
-                        detail_row(
-                            ui,
-                            t!("log-collector.detail.external").as_ref(),
-                            Some(if event.is_external { "Yes" } else { "No" }),
-                            false,
-                            &hint,
-                        );
-                    }
-                    SysmonEventType::CreateRemoteThread => {
-                        ui.add_space(4.0);
-                        widgets::separator(ui, pal.border);
-                        ui.add_space(4.0);
-                        let src_p = format!("{} ({})", event.source_process_name, event.source_process_id);
-                        let dst_p = format!("{} ({})", event.target_process_name, event.target_process_id);
-                        detail_row(
-                            ui,
-                            t!("log-collector.detail.source-process").as_ref(),
-                            Some(&src_p),
-                            false,
-                            &hint,
-                        );
-                        detail_row(
-                            ui,
-                            t!("log-collector.detail.source-path").as_ref(),
-                            nonempty(&event.source_process_path),
-                            true,
-                            &hint,
-                        );
-                        detail_row(
-                            ui,
-                            t!("log-collector.detail.target-process").as_ref(),
-                            Some(&dst_p),
-                            false,
-                            &hint,
-                        );
-                        detail_row(
-                            ui,
-                            t!("log-collector.detail.target-path").as_ref(),
-                            nonempty(&event.target_process_path),
-                            true,
-                            &hint,
-                        );
-                        detail_row(
-                            ui,
-                            t!("log-collector.detail.start-address").as_ref(),
-                            nonempty(&event.start_address),
-                            true,
-                            &hint,
-                        );
-                        detail_row(
-                            ui,
-                            t!("log-collector.detail.start-module").as_ref(),
-                            nonempty(&event.start_module),
-                            true,
-                            &hint,
-                        );
-                    }
-                    SysmonEventType::FileCreate => {
-                        ui.add_space(4.0);
-                        widgets::separator(ui, pal.border);
-                        ui.add_space(4.0);
-                        detail_row(
-                            ui,
-                            t!("log-collector.detail.filename").as_ref(),
-                            nonempty(&event.target_filename),
-                            true,
-                            &hint,
-                        );
-                        detail_row(
-                            ui,
-                            t!("log-collector.detail.creation-time").as_ref(),
-                            nonempty(&event.creation_utc_time),
-                            true,
-                            &hint,
-                        );
-                    }
-                    _ => {}
-                }
 
-                // 进程链（可点击展开单个节点详情，对齐 React ProcessChain）
-                if pid > 0 {
-                    ui.add_space(10.0);
-                    ui.label(
-                        egui::RichText::new(t!("log-collector.detail.process-chain").as_ref())
-                            .font(fonts::caption())
-                            .strong()
-                            .color(pal.fg_secondary),
-                    );
-                    ui.add_space(6.0);
-                    self.render_process_chain(ui, &event, &pal, &hint);
-                }
+                        // 按事件类型渲染专属区块（对齐 React EventDetail.tsx）
+                        match event.event_type {
+                            SysmonEventType::Dns | SysmonEventType::DnsClient => {
+                                ui.add_space(4.0);
+                                widgets::separator(ui, pal.border);
+                                ui.add_space(4.0);
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.domain").as_ref(),
+                                    nonempty(&event.query_name),
+                                    true,
+                                    &hint,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.results").as_ref(),
+                                    nonempty(&event.query_results),
+                                    true,
+                                    &hint,
+                                );
+                                let st = if event.query_status == 0 {
+                                    "0 (Success)".to_string()
+                                } else {
+                                    event.query_status.to_string()
+                                };
+                                detail_row(ui, t!("log-collector.detail.status").as_ref(), Some(&st), true, &hint);
+                            }
+                            SysmonEventType::TlsSni | SysmonEventType::DnsPcap => {
+                                ui.add_space(4.0);
+                                widgets::separator(ui, pal.border);
+                                ui.add_space(4.0);
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.domain").as_ref(),
+                                    nonempty(&event.query_name),
+                                    true,
+                                    &hint,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.results").as_ref(),
+                                    nonempty(&event.query_results),
+                                    true,
+                                    &hint,
+                                );
+                                let src = format!("{}:{}", event.source_ip, event.source_port);
+                                let dst = format!("{}:{}", event.destination_ip, event.destination_port);
+                                detail_row(ui, t!("log-collector.detail.source").as_ref(), Some(&src), true, &hint);
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.destination").as_ref(),
+                                    Some(&dst),
+                                    true,
+                                    &hint,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.protocol").as_ref(),
+                                    nonempty(&event.protocol),
+                                    false,
+                                    &hint,
+                                );
+                            }
+                            SysmonEventType::NetworkConnect => {
+                                ui.add_space(4.0);
+                                widgets::separator(ui, pal.border);
+                                ui.add_space(4.0);
+                                let src = format!("{}:{}", event.source_ip, event.source_port);
+                                let dst = format!("{}:{}", event.destination_ip, event.destination_port);
+                                detail_row(ui, t!("log-collector.detail.source").as_ref(), Some(&src), true, &hint);
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.destination").as_ref(),
+                                    Some(&dst),
+                                    true,
+                                    &hint,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.protocol").as_ref(),
+                                    nonempty(&event.protocol),
+                                    false,
+                                    &hint,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.initiated").as_ref(),
+                                    Some(if event.initiated { "Yes" } else { "No" }),
+                                    false,
+                                    &hint,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.external").as_ref(),
+                                    Some(if event.is_external { "Yes" } else { "No" }),
+                                    false,
+                                    &hint,
+                                );
+                            }
+                            SysmonEventType::CreateRemoteThread => {
+                                ui.add_space(4.0);
+                                widgets::separator(ui, pal.border);
+                                ui.add_space(4.0);
+                                let src_p = format!("{} ({})", event.source_process_name, event.source_process_id);
+                                let dst_p = format!("{} ({})", event.target_process_name, event.target_process_id);
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.source-process").as_ref(),
+                                    Some(&src_p),
+                                    false,
+                                    &hint,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.source-path").as_ref(),
+                                    nonempty(&event.source_process_path),
+                                    true,
+                                    &hint,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.target-process").as_ref(),
+                                    Some(&dst_p),
+                                    false,
+                                    &hint,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.target-path").as_ref(),
+                                    nonempty(&event.target_process_path),
+                                    true,
+                                    &hint,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.start-address").as_ref(),
+                                    nonempty(&event.start_address),
+                                    true,
+                                    &hint,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.start-module").as_ref(),
+                                    nonempty(&event.start_module),
+                                    true,
+                                    &hint,
+                                );
+                            }
+                            SysmonEventType::FileCreate => {
+                                ui.add_space(4.0);
+                                widgets::separator(ui, pal.border);
+                                ui.add_space(4.0);
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.filename").as_ref(),
+                                    nonempty(&event.target_filename),
+                                    true,
+                                    &hint,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("log-collector.detail.creation-time").as_ref(),
+                                    nonempty(&event.creation_utc_time),
+                                    true,
+                                    &hint,
+                                );
+                            }
+                            _ => {}
+                        }
+
+                        // 进程链（可点击展开单个节点详情，对齐 React ProcessChain）
+                        if pid > 0 {
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(t!("log-collector.detail.process-chain").as_ref())
+                                    .font(fonts::caption())
+                                    .strong()
+                                    .color(pal.fg_secondary),
+                            );
+                            ui.add_space(6.0);
+                            self.render_process_chain(ui, &event, &pal, &hint);
+                        }
                     });
             });
     }
@@ -1587,11 +1587,7 @@ impl SysmonPageState {
                     }
                     Some(st) if st.installed => {
                         if let Some(svc) = st.service_name.as_deref().filter(|s| !s.is_empty()) {
-                            ui.label(
-                                egui::RichText::new(svc)
-                                    .font(fonts::caption())
-                                    .color(pal.fg_tertiary),
-                            );
+                            ui.label(egui::RichText::new(svc).font(fonts::caption()).color(pal.fg_tertiary));
                         }
                         widgets::badge(
                             ui,

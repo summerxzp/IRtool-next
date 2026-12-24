@@ -259,9 +259,7 @@ fn render_popup_card(
                 .response
                 .interact(egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-            body_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &popup.rule_name)
-            });
+            body_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &popup.rule_name));
 
             if body_resp.clicked() && !*clicked_close {
                 *clicked_body = true;
@@ -270,12 +268,17 @@ fn render_popup_card(
 
     // 左侧 3px danger 强调条（对齐 AlertPopupWindow.tsx borderLeft: 3px solid var(--danger)）
     let card_rect = frame_resp.response.rect;
-    let stripe = egui::Rect::from_min_max(
-        card_rect.min,
-        egui::pos2(card_rect.min.x + 3.0, card_rect.max.y),
+    let stripe = egui::Rect::from_min_max(card_rect.min, egui::pos2(card_rect.min.x + 3.0, card_rect.max.y));
+    ui.painter().rect_filled(
+        stripe,
+        egui::CornerRadius {
+            nw: 6,
+            sw: 6,
+            ne: 0,
+            se: 0,
+        },
+        pal.danger.fg,
     );
-    ui.painter()
-        .rect_filled(stripe, egui::CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, pal.danger.fg);
 }
 
 #[cfg(test)]

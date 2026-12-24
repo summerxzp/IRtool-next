@@ -8,37 +8,35 @@ use eframe::egui::{self, Sense, Vec2};
 
 /// 渲染设计样板：中性色板 / 角色三件套 / 组件示例 / 字号阶梯。
 pub fn design_board(ui: &mut egui::Ui, pal: &Palette) {
-    egui::ScrollArea::vertical()
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            ui.add_space(18.0);
-            // 标题
-            ui.label(
-                egui::RichText::new("IRtool Design Board")
-                    .font(fonts::display())
-                    .strong()
-                    .color(pal.fg_primary),
-            );
-            ui.label(
-                egui::RichText::new(if pal.dark {
-                    "theme: dark · 基准 ui/src/styles/tokens.css（默认块）"
-                } else {
-                    "theme: light · 基准 ui/src/styles/tokens.css（data-theme=light 块）"
-                })
-                .font(fonts::mono_caption())
-                .color(pal.fg_tertiary),
-            );
-            ui.add_space(14.0);
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        ui.add_space(18.0);
+        // 标题
+        ui.label(
+            egui::RichText::new("IRtool Design Board")
+                .font(fonts::display())
+                .strong()
+                .color(pal.fg_primary),
+        );
+        ui.label(
+            egui::RichText::new(if pal.dark {
+                "theme: dark · 基准 ui/src/styles/tokens.css（默认块）"
+            } else {
+                "theme: light · 基准 ui/src/styles/tokens.css（data-theme=light 块）"
+            })
+            .font(fonts::mono_caption())
+            .color(pal.fg_tertiary),
+        );
+        ui.add_space(14.0);
 
-            neutral_swatches(ui, pal);
-            ui.add_space(12.0);
-            role_swatches(ui, pal);
-            ui.add_space(12.0);
-            widget_samples(ui, pal);
-            ui.add_space(12.0);
-            type_ladder(ui, pal);
-            ui.add_space(24.0);
-        });
+        neutral_swatches(ui, pal);
+        ui.add_space(12.0);
+        role_swatches(ui, pal);
+        ui.add_space(12.0);
+        widget_samples(ui, pal);
+        ui.add_space(12.0);
+        type_ladder(ui, pal);
+        ui.add_space(24.0);
+    });
 }
 
 fn section_title(ui: &mut egui::Ui, pal: &Palette, text: &str, note: &str) {
@@ -300,11 +298,7 @@ pub fn run_preview(dark: bool) -> eframe::Result<()> {
             let ctx = &cc.egui_ctx;
             fonts::install_fonts(ctx);
             fonts::apply_text_styles(ctx, dark);
-            ctx.set_theme(if dark {
-                egui::Theme::Dark
-            } else {
-                egui::Theme::Light
-            });
+            ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
             Ok(Box::new(DesignBoardApp { pal }))
         }),
     )

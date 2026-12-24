@@ -19,6 +19,7 @@ use eframe::egui::{Color32, Pos2, Rect, TextureHandle, Ui, Vec2};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Icon {
     Activity,
+    AppWindow,
     Bell,
     Briefcase,
     Check,
@@ -41,6 +42,7 @@ pub enum Icon {
     Shield,
     Sliders,
     Sun,
+    Terminal,
     Trash,
     X,
 }
@@ -50,6 +52,7 @@ impl Icon {
     pub fn svg_bytes(self) -> &'static [u8] {
         match self {
             Icon::Activity => include_bytes!("../../assets/icons/activity.svg"),
+            Icon::AppWindow => include_bytes!("../../assets/icons/app-window.svg"),
             Icon::Bell => include_bytes!("../../assets/icons/bell.svg"),
             Icon::Briefcase => include_bytes!("../../assets/icons/briefcase.svg"),
             Icon::Check => include_bytes!("../../assets/icons/check.svg"),
@@ -72,6 +75,7 @@ impl Icon {
             Icon::Shield => include_bytes!("../../assets/icons/shield.svg"),
             Icon::Sliders => include_bytes!("../../assets/icons/sliders.svg"),
             Icon::Sun => include_bytes!("../../assets/icons/sun.svg"),
+            Icon::Terminal => include_bytes!("../../assets/icons/terminal.svg"),
             Icon::Trash => include_bytes!("../../assets/icons/trash.svg"),
             Icon::X => include_bytes!("../../assets/icons/x.svg"),
         }
@@ -80,6 +84,7 @@ impl Icon {
     fn name(self) -> &'static str {
         match self {
             Icon::Activity => "activity",
+            Icon::AppWindow => "app-window",
             Icon::Bell => "bell",
             Icon::Briefcase => "briefcase",
             Icon::Check => "check",
@@ -102,6 +107,7 @@ impl Icon {
             Icon::Shield => "shield",
             Icon::Sliders => "sliders",
             Icon::Sun => "sun",
+            Icon::Terminal => "terminal",
             Icon::Trash => "trash",
             Icon::X => "x",
         }
@@ -157,13 +163,16 @@ pub fn draw(ui: &mut Ui, icon: Icon, center: Pos2, size: f32, color: Color32) {
 pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, size: f32) -> eframe::egui::Response {
     let pal = super::theme::palette();
     let pad = 5.0;
-    let (rect, resp) = ui
-        .allocate_exact_size(Vec2::splat(size + pad * 2.0), eframe::egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size + pad * 2.0), eframe::egui::Sense::click());
     let p = ui.painter();
     if resp.hovered() || resp.contains_pointer() {
         p.rect_filled(rect, eframe::egui::CornerRadius::same(6), pal.hover);
     }
-    let col = if resp.hovered() { pal.fg_primary } else { pal.fg_secondary };
+    let col = if resp.hovered() {
+        pal.fg_primary
+    } else {
+        pal.fg_secondary
+    };
     draw(ui, icon, rect.center(), size, col);
     resp.on_hover_text(tip)
         .on_hover_cursor(eframe::egui::CursorIcon::PointingHand)

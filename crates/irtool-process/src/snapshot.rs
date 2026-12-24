@@ -5,6 +5,7 @@ use irtool_core::IrError;
 #[cfg(windows)]
 pub fn take_snapshot() -> Result<ProcessSnapshot, IrError> {
     use std::time::SystemTime;
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::*;
 
     let timestamp = SystemTime::now()
@@ -24,6 +25,7 @@ pub fn take_snapshot() -> Result<ProcessSnapshot, IrError> {
         let mut processes = Vec::with_capacity(512);
 
         if Process32FirstW(snap, &mut entry).is_err() {
+            let _ = CloseHandle(snap);
             return Ok(ProcessSnapshot { processes, timestamp });
         }
 
@@ -43,6 +45,7 @@ pub fn take_snapshot() -> Result<ProcessSnapshot, IrError> {
                 exe: None,
                 is_suspicious: false,
                 suspicious_reason: None,
+                create_time_ft: None,
             });
 
             if Process32NextW(snap, &mut entry).is_err() {
@@ -50,6 +53,7 @@ pub fn take_snapshot() -> Result<ProcessSnapshot, IrError> {
             }
         }
 
+        let _ = CloseHandle(snap);
         Ok(ProcessSnapshot { processes, timestamp })
     }
 }
@@ -64,7 +68,9 @@ pub fn take_snapshot() -> Result<ProcessSnapshot, IrError> {
 pub fn take_snapshot_enriched() -> Result<ProcessSnapshot, IrError> {
     let mut snap = take_snapshot()?;
     for entry in &mut snap.processes {
-        if let Some(exe) = crate::chain::query_exe_path(entry.pid) {
+        let (exe, create_time_ft) = crate::chain::query_exe_and_create_time(entry.pid);
+        entry.create_time_ft = create_time_ft;
+        if let Some(exe) = exe {
             let flag = crate::suspicious::check_suspicious(&entry.name, &exe);
             entry.exe = Some(exe);
             entry.is_suspicious = flag.is_some();

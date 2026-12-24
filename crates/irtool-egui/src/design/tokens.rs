@@ -66,7 +66,13 @@ const fn rgb(hex: u32) -> Color32 {
 
 /// 向黑色方向线性混合（浅色主题的 hover 派生方向）。
 pub const fn mix_toward_black(c: Color32, t: f32) -> Color32 {
-    let t = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t };
+    let t = if t < 0.0 {
+        0.0
+    } else if t > 1.0 {
+        1.0
+    } else {
+        t
+    };
     Color32::from_rgb(
         (c.r() as f32 * (1.0 - t)) as u8,
         (c.g() as f32 * (1.0 - t)) as u8,
@@ -76,7 +82,13 @@ pub const fn mix_toward_black(c: Color32, t: f32) -> Color32 {
 
 /// 向白色方向线性混合（深色主题的 hover 派生方向）。
 pub const fn mix_toward_white(c: Color32, t: f32) -> Color32 {
-    let t = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t };
+    let t = if t < 0.0 {
+        0.0
+    } else if t > 1.0 {
+        1.0
+    } else {
+        t
+    };
     Color32::from_rgb(
         (c.r() as f32 + (255.0 - c.r() as f32) * t) as u8,
         (c.g() as f32 + (255.0 - c.g() as f32) * t) as u8,

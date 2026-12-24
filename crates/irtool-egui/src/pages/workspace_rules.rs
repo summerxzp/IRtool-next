@@ -244,8 +244,8 @@ pub fn load_rules(config_dir: &Path) -> (Vec<Rule>, String) {
 
 pub fn save_rules(config_dir: &Path, rules: &[Rule]) -> std::io::Result<()> {
     std::fs::create_dir_all(config_dir)?;
-    let json = serde_json::to_string_pretty(rules)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let json =
+        serde_json::to_string_pretty(rules).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     std::fs::write(rules_path(config_dir), json)
 }
 

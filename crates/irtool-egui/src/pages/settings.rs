@@ -411,11 +411,7 @@ impl SettingsPageState {
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(&ok)
-                                        .font(fonts::table())
-                                        .color(pal.success.fg),
-                                );
+                                ui.label(egui::RichText::new(&ok).font(fonts::table()).color(pal.success.fg));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, &pal)
                                         .clicked()
@@ -441,33 +437,25 @@ impl SettingsPageState {
                     .id_salt("settings_scroll")
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin::same(16))
-                            .show(ui, |ui| {
-                                let content_w = ui.available_width().min(780.0);
-                                ui.set_max_width(content_w);
+                        egui::Frame::new().inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+                            let content_w = ui.available_width().min(780.0);
+                            ui.set_max_width(content_w);
 
-                                match self.active_tab {
-                                    SettingsTab::AlertRules => self.render_alert_rules(ui, ctx, rt, &pal),
-                                    SettingsTab::Notification => self.render_notification(ui, ctx, rt, &pal),
-                                    SettingsTab::DataSource => self.render_data_source(ui, ctx, rt, &pal),
-                                    SettingsTab::ImportExport => self.render_import_export(ui, ctx, &pal),
-                                }
-                                ui.add_space(16.0);
-                            });
+                            match self.active_tab {
+                                SettingsTab::AlertRules => self.render_alert_rules(ui, ctx, rt, &pal),
+                                SettingsTab::Notification => self.render_notification(ui, ctx, rt, &pal),
+                                SettingsTab::DataSource => self.render_data_source(ui, ctx, rt, &pal),
+                                SettingsTab::ImportExport => self.render_import_export(ui, ctx, &pal),
+                            }
+                            ui.add_space(16.0);
+                        });
                     });
             });
     }
 
     // ── Tab 1: 告警规则 ──────────────────────────────────
 
-    fn render_alert_rules(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &AppContext,
-        rt: &tokio::runtime::Handle,
-        pal: &Palette,
-    ) {
+    fn render_alert_rules(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle, pal: &Palette) {
         let mut do_save = false;
         let mut do_add = false;
         let mut do_export = false;
@@ -647,7 +635,12 @@ impl SettingsPageState {
                             let label = event_type_label(key);
                             let selected = rule.event_types.iter().any(|et| et == *key);
                             let (ic, rest, fg, outline) = if selected {
-                                (Some(Icon::Check), pal.selected.bg, pal.accent, Some(pal.selected.border))
+                                (
+                                    Some(Icon::Check),
+                                    pal.selected.bg,
+                                    pal.accent,
+                                    Some(pal.selected.border),
+                                )
                             } else {
                                 (None, pal.bg_elev1, pal.fg_secondary, Some(pal.border))
                             };
@@ -672,13 +665,7 @@ impl SettingsPageState {
 
     // ── Tab 2: 通知配置 ──────────────────────────────────
 
-    fn render_notification(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &AppContext,
-        rt: &tokio::runtime::Handle,
-        pal: &Palette,
-    ) {
+    fn render_notification(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle, pal: &Palette) {
         let mut do_save = false;
         ui.horizontal(|ui| {
             section_header(ui, Icon::Bell, t!("settings.notification.title").as_ref(), pal);
@@ -781,13 +768,7 @@ impl SettingsPageState {
                                 toggles.push(rule.id.clone());
                             }
                             for et in &rule.event_types {
-                                widgets::badge(
-                                    ui,
-                                    &event_type_label(et),
-                                    pal.info.fg,
-                                    pal.info.bg,
-                                    pal.info.border,
-                                );
+                                widgets::badge(ui, &event_type_label(et), pal.info.fg, pal.info.bg, pal.info.border);
                             }
                         });
                     });
@@ -893,13 +874,7 @@ impl SettingsPageState {
                                 toggles.push(rule.id.clone());
                             }
                             for et in &rule.event_types {
-                                widgets::badge(
-                                    ui,
-                                    &event_type_label(et),
-                                    pal.info.fg,
-                                    pal.info.bg,
-                                    pal.info.border,
-                                );
+                                widgets::badge(ui, &event_type_label(et), pal.info.fg, pal.info.bg, pal.info.border);
                             }
                         });
                     });
@@ -989,13 +964,7 @@ impl SettingsPageState {
 
     // ── Tab 3: 数据源 ────────────────────────────────────
 
-    fn render_data_source(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &AppContext,
-        rt: &tokio::runtime::Handle,
-        pal: &Palette,
-    ) {
+    fn render_data_source(&mut self, ui: &mut egui::Ui, ctx: &AppContext, rt: &tokio::runtime::Handle, pal: &Palette) {
         let mut do_save = false;
         ui.horizontal(|ui| {
             section_header(ui, Icon::Database, t!("settings.data-source.title").as_ref(), pal);
@@ -1183,11 +1152,15 @@ impl SettingsPageState {
         };
         match std::fs::write(&path, &json) {
             Ok(()) => self.report_success(
-                t!("settings.import-export.config-exported", path = path.display().to_string()).to_string(),
+                t!(
+                    "settings.import-export.config-exported",
+                    path = path.display().to_string()
+                )
+                .to_string(),
             ),
-            Err(e) => self.report_error(
-                t!("settings.import-export.export-failed-detail", e = e.to_string()).to_string(),
-            ),
+            Err(e) => {
+                self.report_error(t!("settings.import-export.export-failed-detail", e = e.to_string()).to_string())
+            }
         }
     }
 
@@ -1198,8 +1171,8 @@ impl SettingsPageState {
         match std::fs::read_to_string(&path) {
             Ok(text) => {
                 // 兼容 React 包装结构 `{ monitor_config: ... }` 与裸 `MonitorConfig`
-                let parsed: Result<MonitorConfig, serde_json::Error> =
-                    serde_json::from_str::<serde_json::Value>(&text).and_then(|val| {
+                let parsed: Result<MonitorConfig, serde_json::Error> = serde_json::from_str::<serde_json::Value>(&text)
+                    .and_then(|val| {
                         if let Some(inner) = val.get("monitor_config").or_else(|| val.get("app_config")) {
                             serde_json::from_value::<MonitorConfig>(inner.clone())
                         } else {
@@ -1211,12 +1184,15 @@ impl SettingsPageState {
                         self.config = config;
                         self.sync_drafts_from_config();
                         self.report_success(
-                            t!("settings.import-export.config-imported", path = path.display().to_string()).to_string(),
+                            t!(
+                                "settings.import-export.config-imported",
+                                path = path.display().to_string()
+                            )
+                            .to_string(),
                         );
                     }
-                    Err(e) => self.report_error(
-                        t!("settings.import-export.import-failed-detail", e = e.to_string()).to_string(),
-                    ),
+                    Err(e) => self
+                        .report_error(t!("settings.import-export.import-failed-detail", e = e.to_string()).to_string()),
                 }
             }
             Err(e) => self.report_error(
@@ -1232,10 +1208,7 @@ impl SettingsPageState {
 
     fn export_rules(&mut self, ctx: &AppContext) {
         let json = serde_json::to_string_pretty(&self.config.rules).unwrap_or_default();
-        let default_name = format!(
-            "irtool-alert-rules-{}.json",
-            chrono::Utc::now().format("%Y%m%d")
-        );
+        let default_name = format!("irtool-alert-rules-{}.json", chrono::Utc::now().format("%Y%m%d"));
         let Some(path) = crate::file_dialog::pick_save_json(&ctx.app_dirs.config_dir(), &default_name) else {
             return;
         };
@@ -1243,9 +1216,7 @@ impl SettingsPageState {
             Ok(()) => self.report_success(
                 t!("settings.alert-rules.export-success", path = path.display().to_string()).to_string(),
             ),
-            Err(e) => self.report_error(
-                t!("settings.alert-rules.export-failed-detail", e = e.to_string()).to_string(),
-            ),
+            Err(e) => self.report_error(t!("settings.alert-rules.export-failed-detail", e = e.to_string()).to_string()),
         }
     }
 
@@ -1268,9 +1239,9 @@ impl SettingsPageState {
                         t!("settings.alert-rules.import-success", path = path.display().to_string()).to_string(),
                     );
                 }
-                Err(e) => self.report_error(
-                    t!("settings.alert-rules.import-failed-detail", e = e.to_string()).to_string(),
-                ),
+                Err(e) => {
+                    self.report_error(t!("settings.alert-rules.import-failed-detail", e = e.to_string()).to_string())
+                }
             },
             Err(e) => self.report_error(
                 t!(
@@ -1332,12 +1303,8 @@ fn field_label(ui: &mut egui::Ui, text: &str, pal: &Palette) {
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new(text)
-                        .font(fonts::table())
-                        .color(pal.fg_secondary),
-                )
-                .selectable(false),
+                egui::Label::new(egui::RichText::new(text).font(fonts::table()).color(pal.fg_secondary))
+                    .selectable(false),
             );
         },
     );

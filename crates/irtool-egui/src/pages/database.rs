@@ -354,7 +354,11 @@ impl DatabasePageState {
                     "process_path" => ra.d_process_path.cmp(&rb.d_process_path),
                     _ => ra.record_id.cmp(&rb.record_id),
                 };
-                if asc { ord } else { ord.reverse() }
+                if asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
             });
         }
         self.shell.selected = self
@@ -478,11 +482,7 @@ impl DatabasePageState {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(&fb.message)
-                                    .font(fonts::table())
-                                    .color(role.fg),
-                            );
+                            ui.label(egui::RichText::new(&fb.message).font(fonts::table()).color(role.fg));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, &pal).clicked()
                                 {
@@ -565,10 +565,7 @@ impl DatabasePageState {
 
             // 来源下拉（互斥槽 0）
             let src_labels: Vec<String> = SOURCE_KEYS.iter().map(|k| t!(*k).to_string()).collect();
-            let cur_src = SOURCE_VALUES
-                .iter()
-                .position(|&v| v == self.source)
-                .unwrap_or(0);
+            let cur_src = SOURCE_VALUES.iter().position(|&v| v == self.source).unwrap_or(0);
             if let Some(next_i) = widgets::dropdown(
                 ui,
                 "db_source_dd",
@@ -1021,175 +1018,295 @@ impl DatabasePageState {
                         ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 0.0;
 
-            // 公共字段
-            detail_row(ui, t!("database-search.detail.time").as_ref(), nonempty(&event.timestamp), true, &pal);
-            let proc_val = if event.process_id > 0 {
-                if !event.process_name.is_empty() && event.process_name != "<unknown process>" {
-                    Some(format!("{} ({})", event.process_name, event.process_id))
-                } else {
-                    Some(format!("PID {}", event.process_id))
-                }
-            } else if !event.process_name.is_empty() && event.process_name != "<unknown process>" {
-                Some(event.process_name.clone())
-            } else {
-                None
-            };
-            detail_row(ui, t!("database-search.detail.process").as_ref(), proc_val.as_deref(), false, &pal);
-            let clean_path = if event.process_path == "<unknown process>" {
-                None
-            } else {
-                nonempty(&event.process_path)
-            };
-            detail_row(ui, t!("database-search.detail.path").as_ref(), clean_path, true, &pal);
-            detail_row(ui, t!("database-search.detail.user").as_ref(), nonempty(&event.user), false, &pal);
+                        // 公共字段
+                        detail_row(
+                            ui,
+                            t!("database-search.detail.time").as_ref(),
+                            nonempty(&event.timestamp),
+                            true,
+                            &pal,
+                        );
+                        let proc_val = if event.process_id > 0 {
+                            if !event.process_name.is_empty() && event.process_name != "<unknown process>" {
+                                Some(format!("{} ({})", event.process_name, event.process_id))
+                            } else {
+                                Some(format!("PID {}", event.process_id))
+                            }
+                        } else if !event.process_name.is_empty() && event.process_name != "<unknown process>" {
+                            Some(event.process_name.clone())
+                        } else {
+                            None
+                        };
+                        detail_row(
+                            ui,
+                            t!("database-search.detail.process").as_ref(),
+                            proc_val.as_deref(),
+                            false,
+                            &pal,
+                        );
+                        let clean_path = if event.process_path == "<unknown process>" {
+                            None
+                        } else {
+                            nonempty(&event.process_path)
+                        };
+                        detail_row(ui, t!("database-search.detail.path").as_ref(), clean_path, true, &pal);
+                        detail_row(
+                            ui,
+                            t!("database-search.detail.user").as_ref(),
+                            nonempty(&event.user),
+                            false,
+                            &pal,
+                        );
 
-            // 按事件类型展示专属字段
-            match event.event_type.as_str() {
-                "dns" | "dns_client" => {
-                    ui.add_space(4.0);
-                    widgets::separator(ui, pal.border);
-                    ui.add_space(6.0);
-                    detail_row(ui, t!("database-search.detail.domain").as_ref(), nonempty(&event.query_name), true, &pal);
-                    detail_row(
-                        ui,
-                        t!("database-search.detail.query-results").as_ref(),
-                        nonempty(&event.query_results),
-                        true,
-                        &pal,
-                    );
-                    let st = if event.query_status == 0 {
-                        t!("database-search.detail.dns-ok").to_string()
-                    } else {
-                        let code = event.query_status.to_string();
-                        t!("database-search.detail.dns-err", code = code.as_str()).to_string()
-                    };
-                    detail_row(ui, t!("database-search.detail.status").as_ref(), Some(&st), false, &pal);
-                }
-                "tls_sni" | "dns_pcap" => {
-                    ui.add_space(4.0);
-                    widgets::separator(ui, pal.border);
-                    ui.add_space(6.0);
-                    detail_row(ui, t!("database-search.detail.domain").as_ref(), nonempty(&event.query_name), true, &pal);
-                    detail_row(ui, t!("database-search.detail.result").as_ref(), nonempty(&event.query_results), false, &pal);
-                    let src = format_ip_port(&event.source_ip, event.source_port);
-                    let dst = format_ip_port(&event.destination_ip, event.destination_port);
-                    detail_row(ui, t!("database-search.detail.source").as_ref(), nonempty(&src), true, &pal);
-                    detail_row(ui, t!("database-search.detail.target").as_ref(), nonempty(&dst), true, &pal);
-                    detail_row(ui, t!("database-search.detail.protocol").as_ref(), nonempty(&event.protocol), false, &pal);
-                }
-                "network_connect" => {
-                    ui.add_space(4.0);
-                    widgets::separator(ui, pal.border);
-                    ui.add_space(6.0);
-                    let src = format_ip_port(&event.source_ip, event.source_port);
-                    let dst = format_ip_port(&event.destination_ip, event.destination_port);
-                    detail_row(ui, t!("database-search.detail.source").as_ref(), nonempty(&src), true, &pal);
-                    detail_row(ui, t!("database-search.detail.target").as_ref(), nonempty(&dst), true, &pal);
-                    detail_row(ui, t!("database-search.detail.protocol").as_ref(), nonempty(&event.protocol), false, &pal);
-                    let dir_lbl = if event.initiated {
-                        t!("database-search.detail.outbound")
-                    } else {
-                        t!("database-search.detail.inbound")
-                    };
-                    detail_row(ui, t!("database-search.detail.direction").as_ref(), Some(dir_lbl.as_ref()), false, &pal);
-                    let ext_lbl = if event.is_external {
-                        t!("database-search.detail.yes")
-                    } else {
-                        t!("database-search.detail.no")
-                    };
-                    detail_row(ui, t!("database-search.detail.external").as_ref(), Some(ext_lbl.as_ref()), false, &pal);
-                }
-                "network_monitor" => {
-                    ui.add_space(4.0);
-                    widgets::separator(ui, pal.border);
-                    ui.add_space(6.0);
-                    detail_row(ui, t!("database-search.detail.protocol").as_ref(), nonempty(&event.protocol), false, &pal);
-                    detail_row(ui, t!("database-search.detail.status").as_ref(), nonempty(&event.conn_state), false, &pal);
-                    let src = format_ip_port(&event.source_ip, event.source_port);
-                    let dst = format_ip_port(&event.destination_ip, event.destination_port);
-                    detail_row(ui, t!("database-search.detail.source").as_ref(), nonempty(&src), true, &pal);
-                    detail_row(ui, t!("database-search.detail.target").as_ref(), nonempty(&dst), true, &pal);
-                }
-                "create_remote_thread" => {
-                    ui.add_space(4.0);
-                    widgets::separator(ui, pal.border);
-                    ui.add_space(6.0);
-                    let sp = if event.source_process_id > 0 {
-                        Some(format!("{} ({})", event.source_process_name, event.source_process_id))
-                    } else {
-                        nonempty(&event.source_process_name).map(str::to_string)
-                    };
-                    let tp = if event.target_process_id > 0 {
-                        Some(format!("{} ({})", event.target_process_name, event.target_process_id))
-                    } else {
-                        nonempty(&event.target_process_name).map(str::to_string)
-                    };
-                    detail_row(ui, t!("database-search.detail.source-process").as_ref(), sp.as_deref(), false, &pal);
-                    detail_row(
-                        ui,
-                        t!("database-search.detail.source-path").as_ref(),
-                        nonempty(&event.source_process_path),
-                        true,
-                        &pal,
-                    );
-                    detail_row(ui, t!("database-search.detail.target-process").as_ref(), tp.as_deref(), false, &pal);
-                    detail_row(
-                        ui,
-                        t!("database-search.detail.target-path").as_ref(),
-                        nonempty(&event.target_process_path),
-                        true,
-                        &pal,
-                    );
-                    detail_row(
-                        ui,
-                        t!("database-search.detail.start-address").as_ref(),
-                        nonempty(&event.start_address),
-                        true,
-                        &pal,
-                    );
-                    detail_row(
-                        ui,
-                        t!("database-search.detail.start-module").as_ref(),
-                        nonempty(&event.start_module),
-                        true,
-                        &pal,
-                    );
-                }
-                "file_create" | "file_delete" | "file_delete_detected" => {
-                    ui.add_space(4.0);
-                    widgets::separator(ui, pal.border);
-                    ui.add_space(6.0);
-                    detail_row(
-                        ui,
-                        t!("database-search.detail.filename").as_ref(),
-                        nonempty(&event.target_filename),
-                        true,
-                        &pal,
-                    );
-                    detail_row(
-                        ui,
-                        t!("database-search.detail.creation-time").as_ref(),
-                        nonempty(&event.creation_utc_time),
-                        true,
-                        &pal,
-                    );
-                }
-                _ => {}
-            }
+                        // 按事件类型展示专属字段
+                        match event.event_type.as_str() {
+                            "dns" | "dns_client" => {
+                                ui.add_space(4.0);
+                                widgets::separator(ui, pal.border);
+                                ui.add_space(6.0);
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.domain").as_ref(),
+                                    nonempty(&event.query_name),
+                                    true,
+                                    &pal,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.query-results").as_ref(),
+                                    nonempty(&event.query_results),
+                                    true,
+                                    &pal,
+                                );
+                                let st = if event.query_status == 0 {
+                                    t!("database-search.detail.dns-ok").to_string()
+                                } else {
+                                    let code = event.query_status.to_string();
+                                    t!("database-search.detail.dns-err", code = code.as_str()).to_string()
+                                };
+                                detail_row(ui, t!("database-search.detail.status").as_ref(), Some(&st), false, &pal);
+                            }
+                            "tls_sni" | "dns_pcap" => {
+                                ui.add_space(4.0);
+                                widgets::separator(ui, pal.border);
+                                ui.add_space(6.0);
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.domain").as_ref(),
+                                    nonempty(&event.query_name),
+                                    true,
+                                    &pal,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.result").as_ref(),
+                                    nonempty(&event.query_results),
+                                    false,
+                                    &pal,
+                                );
+                                let src = format_ip_port(&event.source_ip, event.source_port);
+                                let dst = format_ip_port(&event.destination_ip, event.destination_port);
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.source").as_ref(),
+                                    nonempty(&src),
+                                    true,
+                                    &pal,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.target").as_ref(),
+                                    nonempty(&dst),
+                                    true,
+                                    &pal,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.protocol").as_ref(),
+                                    nonempty(&event.protocol),
+                                    false,
+                                    &pal,
+                                );
+                            }
+                            "network_connect" => {
+                                ui.add_space(4.0);
+                                widgets::separator(ui, pal.border);
+                                ui.add_space(6.0);
+                                let src = format_ip_port(&event.source_ip, event.source_port);
+                                let dst = format_ip_port(&event.destination_ip, event.destination_port);
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.source").as_ref(),
+                                    nonempty(&src),
+                                    true,
+                                    &pal,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.target").as_ref(),
+                                    nonempty(&dst),
+                                    true,
+                                    &pal,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.protocol").as_ref(),
+                                    nonempty(&event.protocol),
+                                    false,
+                                    &pal,
+                                );
+                                let dir_lbl = if event.initiated {
+                                    t!("database-search.detail.outbound")
+                                } else {
+                                    t!("database-search.detail.inbound")
+                                };
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.direction").as_ref(),
+                                    Some(dir_lbl.as_ref()),
+                                    false,
+                                    &pal,
+                                );
+                                let ext_lbl = if event.is_external {
+                                    t!("database-search.detail.yes")
+                                } else {
+                                    t!("database-search.detail.no")
+                                };
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.external").as_ref(),
+                                    Some(ext_lbl.as_ref()),
+                                    false,
+                                    &pal,
+                                );
+                            }
+                            "network_monitor" => {
+                                ui.add_space(4.0);
+                                widgets::separator(ui, pal.border);
+                                ui.add_space(6.0);
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.protocol").as_ref(),
+                                    nonempty(&event.protocol),
+                                    false,
+                                    &pal,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.status").as_ref(),
+                                    nonempty(&event.conn_state),
+                                    false,
+                                    &pal,
+                                );
+                                let src = format_ip_port(&event.source_ip, event.source_port);
+                                let dst = format_ip_port(&event.destination_ip, event.destination_port);
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.source").as_ref(),
+                                    nonempty(&src),
+                                    true,
+                                    &pal,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.target").as_ref(),
+                                    nonempty(&dst),
+                                    true,
+                                    &pal,
+                                );
+                            }
+                            "create_remote_thread" => {
+                                ui.add_space(4.0);
+                                widgets::separator(ui, pal.border);
+                                ui.add_space(6.0);
+                                let sp = if event.source_process_id > 0 {
+                                    Some(format!("{} ({})", event.source_process_name, event.source_process_id))
+                                } else {
+                                    nonempty(&event.source_process_name).map(str::to_string)
+                                };
+                                let tp = if event.target_process_id > 0 {
+                                    Some(format!("{} ({})", event.target_process_name, event.target_process_id))
+                                } else {
+                                    nonempty(&event.target_process_name).map(str::to_string)
+                                };
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.source-process").as_ref(),
+                                    sp.as_deref(),
+                                    false,
+                                    &pal,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.source-path").as_ref(),
+                                    nonempty(&event.source_process_path),
+                                    true,
+                                    &pal,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.target-process").as_ref(),
+                                    tp.as_deref(),
+                                    false,
+                                    &pal,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.target-path").as_ref(),
+                                    nonempty(&event.target_process_path),
+                                    true,
+                                    &pal,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.start-address").as_ref(),
+                                    nonempty(&event.start_address),
+                                    true,
+                                    &pal,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.start-module").as_ref(),
+                                    nonempty(&event.start_module),
+                                    true,
+                                    &pal,
+                                );
+                            }
+                            "file_create" | "file_delete" | "file_delete_detected" => {
+                                ui.add_space(4.0);
+                                widgets::separator(ui, pal.border);
+                                ui.add_space(6.0);
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.filename").as_ref(),
+                                    nonempty(&event.target_filename),
+                                    true,
+                                    &pal,
+                                );
+                                detail_row(
+                                    ui,
+                                    t!("database-search.detail.creation-time").as_ref(),
+                                    nonempty(&event.creation_utc_time),
+                                    true,
+                                    &pal,
+                                );
+                            }
+                            _ => {}
+                        }
 
-            // Footer
-            ui.add_space(10.0);
-            let id_s = event.record_id.to_string();
-            let footer = t!(
-                "database-search.detail.footer",
-                source = event.source.as_str(),
-                id = id_s.as_str()
-            );
-            ui.label(
-                egui::RichText::new(footer.as_ref())
-                    .font(fonts::mono_caption())
-                    .color(pal.fg_tertiary),
-            );
+                        // Footer
+                        ui.add_space(10.0);
+                        let id_s = event.record_id.to_string();
+                        let footer = t!(
+                            "database-search.detail.footer",
+                            source = event.source.as_str(),
+                            id = id_s.as_str()
+                        );
+                        ui.label(
+                            egui::RichText::new(footer.as_ref())
+                                .font(fonts::mono_caption())
+                                .color(pal.fg_tertiary),
+                        );
                     });
             });
     }
@@ -1451,13 +1568,7 @@ enum MenuAction {
     CopyRow,
 }
 
-fn build_context_menu(
-    ui: &mut egui::Ui,
-    rows: &[DbRow],
-    view: &[usize],
-    vidx: usize,
-    action: &Cell<MenuAction>,
-) {
+fn build_context_menu(ui: &mut egui::Ui, rows: &[DbRow], view: &[usize], vidx: usize, action: &Cell<MenuAction>) {
     let Some(&si) = view.get(vidx) else { return };
     let Some(r) = rows.get(si) else { return };
 
@@ -1492,7 +1603,10 @@ fn build_context_menu(
         ui.close();
     }
     ui.separator();
-    if ui.button(t!("database-search.context-menu.copy-row").as_ref()).clicked() {
+    if ui
+        .button(t!("database-search.context-menu.copy-row").as_ref())
+        .clicked()
+    {
         action.set(MenuAction::CopyRow);
         ui.close();
     }
@@ -1760,13 +1874,9 @@ fn event_type_role(et: &str, pal: &Palette) -> RoleColors {
         | "registry_event"
         | "file_create_stream_hash" => pal.warning,
         "network_connect" | "network_monitor" => pal.success,
-        "process_create"
-        | "pipe_event"
-        | "dns"
-        | "dns_client"
-        | "clipboard_change"
-        | "tls_sni"
-        | "dns_pcap" => pal.info,
+        "process_create" | "pipe_event" | "dns" | "dns_client" | "clipboard_change" | "tls_sni" | "dns_pcap" => {
+            pal.info
+        }
         _ => pal.neutral,
     }
 }
@@ -1791,7 +1901,11 @@ fn compute_destination(e: &DbEvent) -> String {
             }
         }
     };
-    if v.is_empty() { "-".to_string() } else { v }
+    if v.is_empty() {
+        "-".to_string()
+    } else {
+        v
+    }
 }
 
 fn compute_remote_addr(e: &DbEvent) -> String {
@@ -1802,7 +1916,11 @@ fn compute_remote_addr(e: &DbEvent) -> String {
     } else {
         String::new()
     };
-    if v.is_empty() { "-".to_string() } else { v }
+    if v.is_empty() {
+        "-".to_string()
+    } else {
+        v
+    }
 }
 
 fn format_ip_port(ip: &str, port: u16) -> String {
@@ -1832,11 +1950,7 @@ fn render_empty_state(ui: &mut egui::Ui, pal: &Palette, ic: Icon, title: &str, h
                 .color(pal.fg_secondary),
         );
         ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(hint)
-                .font(fonts::body())
-                .color(pal.fg_tertiary),
-        );
+        ui.label(egui::RichText::new(hint).font(fonts::body()).color(pal.fg_tertiary));
     });
 }
 
@@ -1862,12 +1976,20 @@ fn stat_kv(ui: &mut egui::Ui, label: &str, value: &str, val_color: egui::Color32
 }
 
 fn nonempty(s: &str) -> Option<&str> {
-    if s.is_empty() { None } else { Some(s) }
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 fn opt_str(s: &str) -> Option<String> {
     let t = s.trim();
-    if t.is_empty() { None } else { Some(t.to_string()) }
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
 }
 
 fn write_csv(path: &Path, events: &[DbEvent]) -> std::io::Result<()> {

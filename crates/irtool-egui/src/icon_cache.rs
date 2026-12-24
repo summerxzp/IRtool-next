@@ -3,57 +3,64 @@ use std::sync::mpsc;
 
 use eframe::egui;
 
+use crate::design::icon::{self, Icon};
 use crate::design::theme as dtheme;
 
 /// 可执行文件图标缓存：路径 -> 已加载的 egui 纹理。
 ///
 /// 与主 UI 的 `iconCache` 对应：异步批量提取图标（复用 `irtool_autoruns::batch_extract_icons`），
 /// 在主线程解码为 egui TextureHandle 后缓存。
-#[derive(Default)]
 pub struct IconCache {
     textures: HashMap<String, Option<egui::TextureHandle>>,
     pending: HashSet<String>,
-    #[allow(clippy::type_complexity)]
-    rx: Option<mpsc::Receiver<Vec<(String, Option<String>)>>>,
+    tx: mpsc::Sender<Vec<(String, Option<String>)>>,
+    rx: mpsc::Receiver<Vec<(String, Option<String>)>>,
+}
+
+impl Default for IconCache {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            textures: HashMap::new(),
+            pending: HashSet::new(),
+            tx,
+            rx,
+        }
+    }
 }
 
 impl IconCache {
-    /// 预加载指定路径的图标。跳过已缓存、正在加载或空路径。
-    pub fn preload(&mut self, rt: &tokio::runtime::Handle, paths: Vec<String>) {
-        let uncached: Vec<String> = paths
-            .into_iter()
-            .filter(|p| !p.is_empty())
-            .filter(|p| !self.textures.contains_key(p) && !self.pending.contains(p))
-            .collect();
+    /// 预加载指定路径的图标。跳过已缓存、正在加载或空路径；完成后自动请求重绘。
+    pub fn preload(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Handle, paths: Vec<String>) {
+        let mut uncached = Vec::new();
+        for p in paths {
+            if p.is_empty() || self.textures.contains_key(&p) || self.pending.contains(&p) {
+                continue;
+            }
+            if self.pending.insert(p.clone()) {
+                uncached.push(p);
+            }
+        }
 
         if uncached.is_empty() {
             return;
         }
 
-        for p in &uncached {
-            self.pending.insert(p.clone());
-        }
-
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
+        let tx = self.tx.clone();
+        let egui_ctx = ctx.clone();
         rt.spawn_blocking(move || {
             let results = irtool_autoruns::batch_extract_icons(&uncached);
             let _ = tx.send(results);
+            egui_ctx.request_repaint();
         });
     }
 
     /// 轮询异步提取结果并生成纹理（必须在主线程调用，需要 egui::Context）。
     pub fn poll(&mut self, ctx: &egui::Context) {
-        let rx = match self.rx.take() {
-            Some(r) => r,
-            None => return,
-        };
-
         let mut all_results = Vec::new();
-        while let Ok(results) = rx.try_recv() {
+        while let Ok(results) = self.rx.try_recv() {
             all_results.extend(results);
         }
-        self.rx = Some(rx);
 
         if !all_results.is_empty() {
             self.apply_batch(ctx, all_results);
@@ -75,17 +82,51 @@ impl IconCache {
         self.textures.get(path).and_then(|opt| opt.as_ref())
     }
 
-    /// 渲染图标；未加载或不存在时渲染占位方块。
-    pub fn icon_or_placeholder(&self, ui: &mut egui::Ui, path: Option<&str>, size: f32) {
-        if let Some(path) = path {
-            if let Some(tex) = self.get(path) {
-                let sized = egui::load::SizedTexture::new(tex.id(), egui::vec2(size, size));
-                ui.add(egui::Image::new(sized).fit_to_exact_size(egui::vec2(size, size)));
+    /// 路径是否仍在后台提取队列中。
+    pub fn is_pending(&self, path: &str) -> bool {
+        self.pending.contains(path)
+    }
+
+    /// 在指定矩形内绘制真实图标；加载中画柔和占位，无内嵌图标时绘制语义线性图标。
+    pub fn paint_in_rect(
+        &self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        path: Option<&str>,
+        fallback: Icon,
+        fallback_color: egui::Color32,
+    ) {
+        if let Some(p) = path {
+            if let Some(tex) = self.get(p) {
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                ui.painter().image(tex.id(), rect, uv, egui::Color32::WHITE);
+                return;
+            }
+            if self.is_pending(p) {
+                ui.painter().rect_filled(rect, 3.0, dtheme::palette().bg_elev2);
                 return;
             }
         }
-        let rect = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover()).0;
-        ui.painter().rect_filled(rect, 2.0, dtheme::palette().bg_elev2);
+        let icon_size = (rect.width().min(rect.height()) - 1.0).max(12.0);
+        icon::draw(ui, fallback, rect.center(), icon_size, fallback_color);
+    }
+
+    /// 分配正方形槽位并渲染真实图标或语义兜底线性图标。
+    pub fn icon_or_fallback(
+        &self,
+        ui: &mut egui::Ui,
+        path: Option<&str>,
+        size: f32,
+        fallback: Icon,
+        fallback_color: egui::Color32,
+    ) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+        self.paint_in_rect(ui, rect, path, fallback, fallback_color);
+    }
+
+    /// 渲染图标；未加载或不存在时渲染通用应用线性图标。
+    pub fn icon_or_placeholder(&self, ui: &mut egui::Ui, path: Option<&str>, size: f32) {
+        self.icon_or_fallback(ui, path, size, Icon::AppWindow, dtheme::palette().fg_tertiary);
     }
 }
 

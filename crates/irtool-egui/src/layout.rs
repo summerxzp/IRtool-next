@@ -204,7 +204,11 @@ impl IrtoolApp {
                     );
                 }
                 mresp.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, if maximized { "还原" } else { "最大化" })
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        if maximized { "还原" } else { "最大化" },
+                    )
                 });
                 if mresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
@@ -221,7 +225,10 @@ impl IrtoolApp {
                     let y = nrect.center().y;
                     let col = if hot { pal.fg_primary } else { pal.fg_secondary };
                     p.line_segment(
-                        [egui::pos2(nrect.center().x - 5.5, y), egui::pos2(nrect.center().x + 5.5, y)],
+                        [
+                            egui::pos2(nrect.center().x - 5.5, y),
+                            egui::pos2(nrect.center().x + 5.5, y),
+                        ],
                         egui::Stroke::new(1.2, col),
                     );
                 }
@@ -250,12 +257,7 @@ impl IrtoolApp {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
         ui.painter().circle_filled(rect.center(), 3.5, dot);
         ui.add(
-            egui::Label::new(
-                egui::RichText::new(label)
-                    .font(fonts::table())
-                    .color(pal.fg_secondary),
-            )
-            .selectable(false),
+            egui::Label::new(egui::RichText::new(label).font(fonts::table()).color(pal.fg_secondary)).selectable(false),
         );
         ui.add_space(6.0);
     }
@@ -297,8 +299,7 @@ impl IrtoolApp {
             galley,
             pal.fg_secondary,
         );
-        resp.on_hover_text(tip)
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
+        resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
     /// Render the navigation rail（Design v2 · 方案 A 极简浮卡风格）：
@@ -382,12 +383,8 @@ impl IrtoolApp {
         let rad = egui::CornerRadius::same(metrics::RADIUS_NAV);
         if active {
             ui.painter().rect_filled(btn, rad, pal.nav_active_bg);
-            ui.painter().rect_stroke(
-                btn,
-                rad,
-                egui::Stroke::new(1.0, pal.border),
-                egui::StrokeKind::Inside,
-            );
+            ui.painter()
+                .rect_stroke(btn, rad, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
         } else if resp.hovered() {
             ui.painter().rect_filled(btn, rad, pal.hover);
         }
@@ -446,10 +443,7 @@ mod tests {
             events,
             ..Default::default()
         };
-        raw.viewports
-            .entry(ViewportId::ROOT)
-            .or_default()
-            .maximized = Some(maximized);
+        raw.viewports.entry(ViewportId::ROOT).or_default().maximized = Some(maximized);
 
         let mut output = ctx.run_ui(raw, |ui| {
             handle_window_edge_resize(ui.ctx());
@@ -598,13 +592,33 @@ mod tests {
         use egui::viewport::ResizeDirection as Dir;
         let cases = [
             (Pos2::new(2.0, 2.0), Dir::NorthWest, egui::CursorIcon::ResizeNwSe),
-            (Pos2::new(WIN_W - 2.0, 2.0), Dir::NorthEast, egui::CursorIcon::ResizeNeSw),
+            (
+                Pos2::new(WIN_W - 2.0, 2.0),
+                Dir::NorthEast,
+                egui::CursorIcon::ResizeNeSw,
+            ),
             (Pos2::new(500.0, 2.0), Dir::North, egui::CursorIcon::ResizeVertical),
-            (Pos2::new(2.0, WIN_H - 2.0), Dir::SouthWest, egui::CursorIcon::ResizeNeSw),
-            (Pos2::new(WIN_W - 2.0, WIN_H - 2.0), Dir::SouthEast, egui::CursorIcon::ResizeNwSe),
-            (Pos2::new(500.0, WIN_H - 2.0), Dir::South, egui::CursorIcon::ResizeVertical),
+            (
+                Pos2::new(2.0, WIN_H - 2.0),
+                Dir::SouthWest,
+                egui::CursorIcon::ResizeNeSw,
+            ),
+            (
+                Pos2::new(WIN_W - 2.0, WIN_H - 2.0),
+                Dir::SouthEast,
+                egui::CursorIcon::ResizeNwSe,
+            ),
+            (
+                Pos2::new(500.0, WIN_H - 2.0),
+                Dir::South,
+                egui::CursorIcon::ResizeVertical,
+            ),
             (Pos2::new(2.0, 350.0), Dir::West, egui::CursorIcon::ResizeHorizontal),
-            (Pos2::new(WIN_W - 2.0, 350.0), Dir::East, egui::CursorIcon::ResizeHorizontal),
+            (
+                Pos2::new(WIN_W - 2.0, 350.0),
+                Dir::East,
+                egui::CursorIcon::ResizeHorizontal,
+            ),
         ];
 
         for (pos, expected_dir, expected_cursor) in cases {
@@ -652,7 +666,11 @@ mod tests {
                     },
                 ],
             );
-            assert_eq!(cur_max, egui::CursorIcon::Default, "maximized must not set resize cursor");
+            assert_eq!(
+                cur_max,
+                egui::CursorIcon::Default,
+                "maximized must not set resize cursor"
+            );
             assert!(
                 !cmds_max.iter().any(|c| matches!(c, ViewportCommand::BeginResize(_))),
                 "maximized must not emit BeginResize"

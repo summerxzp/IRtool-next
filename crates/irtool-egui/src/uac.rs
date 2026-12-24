@@ -15,8 +15,7 @@ pub fn should_skip_elevation(args: &[String], env_no_elevate: bool) -> bool {
     if env_no_elevate {
         return true;
     }
-    args.iter()
-        .any(|a| a == FLAG_NO_ELEVATE || a == FLAG_ELEVATED_RETRY)
+    args.iter().any(|a| a == FLAG_NO_ELEVATE || a == FLAG_ELEVATED_RETRY)
 }
 
 /// 构造传递给 `ShellExecuteW` 的命令行参数字符串，保留原始参数并追加 `--elevated-retry` 防死循环。
@@ -90,10 +89,7 @@ pub fn maybe_relaunch_elevated() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let params_wide: Vec<u16> = OsStr::new(&params)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let params_wide: Vec<u16> = OsStr::new(&params).encode_wide().chain(std::iter::once(0)).collect();
 
     let hinst = unsafe {
         ShellExecuteW(
@@ -153,10 +149,7 @@ mod tests {
 
     #[test]
     fn relaunch_params_preserve_flags_and_quote_spaces() {
-        let params = build_relaunch_params(&[
-            "--renderer=cpu".into(),
-            r"C:\Program Files\IRtool\test dir".into(),
-        ]);
+        let params = build_relaunch_params(&["--renderer=cpu".into(), r"C:\Program Files\IRtool\test dir".into()]);
         assert_eq!(
             params,
             r#"--renderer=cpu "C:\Program Files\IRtool\test dir" --elevated-retry"#

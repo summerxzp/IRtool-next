@@ -12,21 +12,19 @@
 //! 行底色优先级：选中（selected.bg）＞ risk（role.bg 软色）＞ 键盘焦点（hover）。
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
 use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 
 use eframe::egui;
 use irtool_net_monitor::Family;
 use irtool_service::context::AppContext;
-use irtool_service::dto::network::{
-    NetworkEnrichmentPayload, NetworkPollingControl, NetworkSnapshotPayload,
-};
+use irtool_service::dto::network::{NetworkEnrichmentPayload, NetworkPollingControl, NetworkSnapshotPayload};
 use irtool_service::services::network::NetworkService;
 use irtool_service::types::{CmdlineStatus, ConnState, NetConn, Proto};
 use rust_i18n::t;
 
-use crate::design::table::{self, RowCtx, TableColumn, TableShell};
 use crate::design::icon::Icon;
+use crate::design::table::{self, RowCtx, TableColumn, TableShell};
 use crate::design::{theme as dtheme, tokens::Palette, widgets};
 use crate::theme;
 use crate::widgets::banner;
@@ -306,17 +304,83 @@ fn format_endpoint(addr: &str, port: u16) -> String {
 
 fn columns_def() -> Vec<TableColumn> {
     vec![
-        TableColumn { id: "first_seen", title_key: "network.columns.first-seen", width: 150.0, min_width: 90.0, max_width: 260.0 },
-        TableColumn { id: "pid", title_key: "network.columns.pid", width: 48.0, min_width: 35.0, max_width: 120.0 },
-        TableColumn { id: "process", title_key: "network.columns.process", width: 160.0, min_width: 80.0, max_width: 320.0 },
-        TableColumn { id: "local", title_key: "network.columns.local", width: 170.0, min_width: 100.0, max_width: 360.0 },
-        TableColumn { id: "remote", title_key: "network.columns.remote", width: 170.0, min_width: 100.0, max_width: 360.0 },
-        TableColumn { id: "state", title_key: "network.columns.state", width: 96.0, min_width: 60.0, max_width: 200.0 },
-        TableColumn { id: "proto", title_key: "network.columns.proto", width: 60.0, min_width: 36.0, max_width: 120.0 },
-        TableColumn { id: "family", title_key: "network.columns.family", width: 50.0, min_width: 30.0, max_width: 120.0 },
-        TableColumn { id: "path", title_key: "network.columns.path", width: 280.0, min_width: 100.0, max_width: 520.0 },
-        TableColumn { id: "cmdline", title_key: "network.columns.cmdline", width: 200.0, min_width: 100.0, max_width: 520.0 },
-        TableColumn { id: "last_seen", title_key: "network.columns.last-seen", width: 160.0, min_width: 90.0, max_width: 260.0 },
+        TableColumn {
+            id: "first_seen",
+            title_key: "network.columns.first-seen",
+            width: 150.0,
+            min_width: 90.0,
+            max_width: 260.0,
+        },
+        TableColumn {
+            id: "pid",
+            title_key: "network.columns.pid",
+            width: 48.0,
+            min_width: 35.0,
+            max_width: 120.0,
+        },
+        TableColumn {
+            id: "process",
+            title_key: "network.columns.process",
+            width: 160.0,
+            min_width: 80.0,
+            max_width: 320.0,
+        },
+        TableColumn {
+            id: "local",
+            title_key: "network.columns.local",
+            width: 170.0,
+            min_width: 100.0,
+            max_width: 360.0,
+        },
+        TableColumn {
+            id: "remote",
+            title_key: "network.columns.remote",
+            width: 170.0,
+            min_width: 100.0,
+            max_width: 360.0,
+        },
+        TableColumn {
+            id: "state",
+            title_key: "network.columns.state",
+            width: 96.0,
+            min_width: 60.0,
+            max_width: 200.0,
+        },
+        TableColumn {
+            id: "proto",
+            title_key: "network.columns.proto",
+            width: 60.0,
+            min_width: 36.0,
+            max_width: 120.0,
+        },
+        TableColumn {
+            id: "family",
+            title_key: "network.columns.family",
+            width: 50.0,
+            min_width: 30.0,
+            max_width: 120.0,
+        },
+        TableColumn {
+            id: "path",
+            title_key: "network.columns.path",
+            width: 280.0,
+            min_width: 100.0,
+            max_width: 520.0,
+        },
+        TableColumn {
+            id: "cmdline",
+            title_key: "network.columns.cmdline",
+            width: 200.0,
+            min_width: 100.0,
+            max_width: 520.0,
+        },
+        TableColumn {
+            id: "last_seen",
+            title_key: "network.columns.last-seen",
+            width: 160.0,
+            min_width: 90.0,
+            max_width: 260.0,
+        },
     ]
 }
 
@@ -556,14 +620,29 @@ impl NetworkPageState {
                 match col {
                     "first_seen" => a.first_seen.cmp(&b.first_seen),
                     "pid" => a.pid.cmp(&b.pid),
-                    "process" => a.process_name.as_deref().unwrap_or("").cmp(b.process_name.as_deref().unwrap_or("")),
+                    "process" => a
+                        .process_name
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(b.process_name.as_deref().unwrap_or("")),
                     "local" => a.local_addr.cmp(&b.local_addr).then(a.local_port.cmp(&b.local_port)),
-                    "remote" => a.remote_addr.cmp(&b.remote_addr).then(a.remote_port.cmp(&b.remote_port)),
+                    "remote" => a
+                        .remote_addr
+                        .cmp(&b.remote_addr)
+                        .then(a.remote_port.cmp(&b.remote_port)),
                     "state" => a.state.as_str().cmp(b.state.as_str()),
                     "proto" => proto_rank(a.proto).cmp(&proto_rank(b.proto)),
                     "family" => fam_rank(a.family).cmp(&fam_rank(b.family)),
-                    "path" => a.process_path.as_deref().unwrap_or("").cmp(b.process_path.as_deref().unwrap_or("")),
-                    "cmdline" => a.process_cmdline.as_deref().unwrap_or("").cmp(b.process_cmdline.as_deref().unwrap_or("")),
+                    "path" => a
+                        .process_path
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(b.process_path.as_deref().unwrap_or("")),
+                    "cmdline" => a
+                        .process_cmdline
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(b.process_cmdline.as_deref().unwrap_or("")),
                     "last_seen" => a.last_seen.cmp(&b.last_seen),
                     _ => std::cmp::Ordering::Equal,
                 }
@@ -576,12 +655,10 @@ impl NetworkPageState {
         }
 
         // 解析选中行的 store 下标（被过滤掉也能在详情面板显示——扫全量兜底）
-        self.sel_store_idx = self.selected.as_ref().and_then(|k| {
-            self.store
-                .iter()
-                .position(|r| k.matches(r))
-                .map(|p| p as u32)
-        });
+        self.sel_store_idx = self
+            .selected
+            .as_ref()
+            .and_then(|k| self.store.iter().position(|r| k.matches(r)).map(|p| p as u32));
 
         // 视图长度变化后收敛键盘焦点
         let len = self.view.len();
@@ -786,9 +863,7 @@ impl NetworkPageState {
                 } else {
                     (pal.bg_elev1, pal.fg_primary, pal.border_ctrl)
                 };
-                if widgets::flat_button(ui, None, &hist_label, rest, pal.hover, fg, Some(border), true)
-                    .clicked()
-                {
+                if widgets::flat_button(ui, None, &hist_label, rest, pal.hover, fg, Some(border), true).clicked() {
                     self.show_history = !self.show_history;
                     self.view_dirty = true;
                 }
@@ -839,11 +914,7 @@ impl NetworkPageState {
         let state_label = if all_selected {
             t!("network.toolbar.state-all").to_string()
         } else {
-            format!(
-                "{} ({})",
-                t!("network.toolbar.state-label"),
-                self.state_filter.len()
-            )
+            format!("{} ({})", t!("network.toolbar.state-label"), self.state_filter.len())
         };
 
         let state_btn = widgets::dropdown_trigger(ui, &state_label, 108.0, self.state_dropdown_open, pal);
@@ -1059,7 +1130,8 @@ impl NetworkPageState {
                                 if detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), &pal).clicked() {
                                     close_clicked = true;
                                 }
-                                if detail_header_icon_btn(ui, Icon::PanelLeftOpen, "切换到右侧停靠", &pal).clicked() {
+                                if detail_header_icon_btn(ui, Icon::PanelLeftOpen, "切换到右侧停靠", &pal).clicked()
+                                {
                                     toggle_dock = true;
                                 }
                             });
@@ -1084,7 +1156,8 @@ impl NetworkPageState {
                                 if detail_header_icon_btn(ui, Icon::X, t!("common.close").as_ref(), &pal).clicked() {
                                     close_clicked = true;
                                 }
-                                if detail_header_icon_btn(ui, Icon::PanelLeft, "切换到底部停靠", &pal).clicked() {
+                                if detail_header_icon_btn(ui, Icon::PanelLeft, "切换到底部停靠", &pal).clicked()
+                                {
                                     toggle_dock = true;
                                 }
                             });
@@ -1155,11 +1228,7 @@ impl NetworkPageState {
         // 3. 自适应滚动正文（右侧：精细单列 + 细分隔线 + 路径/命令行卡片；底栏：左右双栏充分利用横宽）
         let hint = t!("network.detail.click-to-copy");
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(pal.bg_elev1)
-                    .inner_margin(egui::Margin::ZERO),
-            )
+            .frame(egui::Frame::new().fill(pal.bg_elev1).inner_margin(egui::Margin::ZERO))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("network_detail_scroll")
@@ -1176,13 +1245,49 @@ impl NetworkPageState {
                                         cols[0].spacing_mut().item_spacing = egui::vec2(12.0, 0.0);
                                         let left_w = cols[0].available_width();
                                         cols[0].columns(2, |sub| {
-                                            detail_row(&mut sub[0], t!("network.columns.local").as_ref(), Some(&conn.d_local), true, &hint);
-                                            detail_row(&mut sub[0], t!("network.detail.first-seen").as_ref(), Some(&conn.d_first_seen), true, &hint);
-                                            detail_row(&mut sub[0], t!("network.columns.proto").as_ref(), Some(&format!("{} / {}", conn.d_proto, conn.d_family)), true, &hint);
+                                            detail_row(
+                                                &mut sub[0],
+                                                t!("network.columns.local").as_ref(),
+                                                Some(&conn.d_local),
+                                                true,
+                                                &hint,
+                                            );
+                                            detail_row(
+                                                &mut sub[0],
+                                                t!("network.detail.first-seen").as_ref(),
+                                                Some(&conn.d_first_seen),
+                                                true,
+                                                &hint,
+                                            );
+                                            detail_row(
+                                                &mut sub[0],
+                                                t!("network.columns.proto").as_ref(),
+                                                Some(&format!("{} / {}", conn.d_proto, conn.d_family)),
+                                                true,
+                                                &hint,
+                                            );
 
-                                            detail_row(&mut sub[1], t!("network.columns.remote").as_ref(), Some(&conn.d_remote), true, &hint);
-                                            detail_row(&mut sub[1], t!("network.detail.last-seen").as_ref(), Some(&conn.d_last_seen), true, &hint);
-                                            detail_row(&mut sub[1], t!("network.columns.state").as_ref(), Some(conn.state.as_str()), false, &hint);
+                                            detail_row(
+                                                &mut sub[1],
+                                                t!("network.columns.remote").as_ref(),
+                                                Some(&conn.d_remote),
+                                                true,
+                                                &hint,
+                                            );
+                                            detail_row(
+                                                &mut sub[1],
+                                                t!("network.detail.last-seen").as_ref(),
+                                                Some(&conn.d_last_seen),
+                                                true,
+                                                &hint,
+                                            );
+                                            detail_row(
+                                                &mut sub[1],
+                                                t!("network.columns.state").as_ref(),
+                                                Some(conn.state.as_str()),
+                                                false,
+                                                &hint,
+                                            );
                                         });
                                         let _ = left_w;
 
@@ -1197,10 +1302,7 @@ impl NetworkPageState {
                                             &pal,
                                         );
                                         let pending = t!("network.detail.command-line-pending");
-                                        let cmd_text = conn
-                                            .process_cmdline
-                                            .as_deref()
-                                            .filter(|s| !s.is_empty());
+                                        let cmd_text = conn.process_cmdline.as_deref().filter(|s| !s.is_empty());
                                         detail_code_card(
                                             &mut cols[1],
                                             t!("network.detail.command-line").as_ref(),
@@ -1212,11 +1314,41 @@ impl NetworkPageState {
                                     });
                                 } else {
                                     // 右侧停靠：单列精细属性表 + 路径/命令行代码卡片
-                                    detail_row(ui, t!("network.columns.local").as_ref(), Some(&conn.d_local), true, &hint);
-                                    detail_row(ui, t!("network.columns.remote").as_ref(), Some(&conn.d_remote), true, &hint);
-                                    detail_row(ui, t!("network.columns.proto").as_ref(), Some(&format!("{} / {}", conn.d_proto, conn.d_family)), true, &hint);
-                                    detail_row(ui, t!("network.detail.first-seen").as_ref(), Some(&conn.d_first_seen), true, &hint);
-                                    detail_row(ui, t!("network.detail.last-seen").as_ref(), Some(&conn.d_last_seen), true, &hint);
+                                    detail_row(
+                                        ui,
+                                        t!("network.columns.local").as_ref(),
+                                        Some(&conn.d_local),
+                                        true,
+                                        &hint,
+                                    );
+                                    detail_row(
+                                        ui,
+                                        t!("network.columns.remote").as_ref(),
+                                        Some(&conn.d_remote),
+                                        true,
+                                        &hint,
+                                    );
+                                    detail_row(
+                                        ui,
+                                        t!("network.columns.proto").as_ref(),
+                                        Some(&format!("{} / {}", conn.d_proto, conn.d_family)),
+                                        true,
+                                        &hint,
+                                    );
+                                    detail_row(
+                                        ui,
+                                        t!("network.detail.first-seen").as_ref(),
+                                        Some(&conn.d_first_seen),
+                                        true,
+                                        &hint,
+                                    );
+                                    detail_row(
+                                        ui,
+                                        t!("network.detail.last-seen").as_ref(),
+                                        Some(&conn.d_last_seen),
+                                        true,
+                                        &hint,
+                                    );
 
                                     ui.add_space(10.0);
                                     detail_code_card(
@@ -1229,10 +1361,7 @@ impl NetworkPageState {
                                     );
                                     ui.add_space(8.0);
                                     let pending = t!("network.detail.command-line-pending");
-                                    let cmd_text = conn
-                                        .process_cmdline
-                                        .as_deref()
-                                        .filter(|s| !s.is_empty());
+                                    let cmd_text = conn.process_cmdline.as_deref().filter(|s| !s.is_empty());
                                     detail_code_card(
                                         ui,
                                         t!("network.detail.command-line").as_ref(),
@@ -1465,14 +1594,30 @@ fn paint_row(
     }
 
     // 1 first_seen / 11 last_seen（时间戳 mono，spec §3.1）
-    cell!(row, |ui: &mut egui::Ui| table::cell_mono_label(ui, &item.d_first_seen, fg_sec));
+    cell!(row, |ui: &mut egui::Ui| table::cell_mono_label(
+        ui,
+        &item.d_first_seen,
+        fg_sec
+    ));
     // 2 pid
-    cell!(row, |ui: &mut egui::Ui| table::cell_mono_label(ui, &item.d_pid, fg_main));
+    cell!(row, |ui: &mut egui::Ui| table::cell_mono_label(
+        ui,
+        &item.d_pid,
+        fg_main
+    ));
     // 3 process
     cell!(row, |ui: &mut egui::Ui| table::cell_label(ui, &item.d_process, fg_main));
     // 4 local / 5 remote
-    cell!(row, |ui: &mut egui::Ui| table::cell_mono_label(ui, &item.d_local, fg_main));
-    cell!(row, |ui: &mut egui::Ui| table::cell_mono_label(ui, &item.d_remote, fg_main));
+    cell!(row, |ui: &mut egui::Ui| table::cell_mono_label(
+        ui,
+        &item.d_local,
+        fg_main
+    ));
+    cell!(row, |ui: &mut egui::Ui| table::cell_mono_label(
+        ui,
+        &item.d_remote,
+        fg_main
+    ));
     // 6 state：无状态 "-"、历史灰字、当前软色徽章（spec §2.2 role 映射）
     cell!(row, |ui: &mut egui::Ui| {
         if item.state == ConnState::None || item.state.as_str().is_empty() {
@@ -1517,7 +1662,11 @@ fn paint_row(
         table::row_hover(r, cmd);
     }
     // 11 last_seen
-    cell!(row, |ui: &mut egui::Ui| table::cell_mono_label(ui, &item.d_last_seen, fg_sec));
+    cell!(row, |ui: &mut egui::Ui| table::cell_mono_label(
+        ui,
+        &item.d_last_seen,
+        fg_sec
+    ));
 }
 
 /// 状态徽章的 role 映射（spec §2.2：ESTABLISHED→success / LISTEN→info /
@@ -1584,7 +1733,9 @@ fn build_context_menu(
 /// 「复制行」动作：以当前选中行拼接整行概要（对齐 React 版格式）。
 fn copy_row_text(store: &VecDeque<NetRow>, selected: Option<&ConnKey>, ui: &egui::Ui) {
     let Some(key) = selected else { return };
-    let Some(item) = store.iter().find(|r| key.matches(r)) else { return };
+    let Some(item) = store.iter().find(|r| key.matches(r)) else {
+        return;
+    };
     let text = format!(
         "{} {}:{} -> {}:{} pid={} {}",
         item.d_proto,
@@ -1630,19 +1781,21 @@ fn table_empty_state(ui: &mut egui::Ui, pal: &Palette) {
 fn detail_header_icon_btn(ui: &mut egui::Ui, icon: Icon, tip: &str, pal: &Palette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(26.0), egui::Sense::click());
     if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(6), pal.hover);
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(6), pal.hover);
     }
     crate::design::icon::draw(
         ui,
         icon,
         rect.center(),
         13.5,
-        if resp.hovered() { pal.fg_primary } else { pal.fg_secondary },
+        if resp.hovered() {
+            pal.fg_primary
+        } else {
+            pal.fg_secondary
+        },
     );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
-    resp.on_hover_text(tip)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// PID 标签胶囊（保持精确 `PID {pid}` 文本供读屏与 kittest 寻址）。
@@ -1750,8 +1903,7 @@ fn detail_code_card(
                     ui.ctx().copy_text(text.to_string());
                 }
                 if resp.hovered() && text != "-" {
-                    resp.on_hover_text(hint)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    resp.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand);
                 }
             });
         });

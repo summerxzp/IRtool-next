@@ -506,7 +506,11 @@ impl AutorunsPageState {
                     "publisher" => ra.d_publisher.cmp(&rb.d_publisher),
                     _ => ra.id.cmp(&rb.id),
                 };
-                if asc { ord } else { ord.reverse() }
+                if asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
             });
         }
 
@@ -575,7 +579,7 @@ impl AutorunsPageState {
         if self.icons_need_preload {
             self.icons_need_preload = false;
             let paths: Vec<String> = self.items.iter().filter_map(|i| i.image_path.clone()).collect();
-            self.icon_cache.preload(rt, paths);
+            self.icon_cache.preload(ui.ctx(), rt, paths);
         }
         self.icon_cache.poll(ui.ctx());
 
@@ -601,11 +605,7 @@ impl AutorunsPageState {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(&fb.message)
-                                    .font(fonts::table())
-                                    .color(role.fg),
-                            );
+                            ui.label(egui::RichText::new(&fb.message).font(fonts::table()).color(role.fg));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if widgets::icon_button(ui, Icon::X, t!("common.close").as_ref(), false, &pal).clicked()
                                 {
@@ -875,7 +875,11 @@ impl AutorunsPageState {
             Icon::ChevronDown,
             egui::Pos2::new(rect.right() - 16.5, rect.center().y),
             13.0,
-            if resp.hovered() { pal.fg_primary } else { pal.fg_tertiary },
+            if resp.hovered() {
+                pal.fg_primary
+            } else {
+                pal.fg_tertiary
+            },
         );
         // 稳定无障碍 label（不随选中数量漂移）
         resp.widget_info(|| {
@@ -1298,9 +1302,27 @@ impl AutorunsPageState {
         // 3. 中部自适应滚动内容区（底栏宽屏双列，右栏单列）
         let copy_hint = t!("common.click-copy");
         let render_meta = |ui: &mut egui::Ui| {
-            detail_row(ui, t!("autoruns.detail.publisher").as_ref(), Some(&item.publisher), false, &pal);
-            detail_row(ui, t!("autoruns.detail.description").as_ref(), Some(&item.description), false, &pal);
-            detail_row(ui, t!("autoruns.detail.timestamp").as_ref(), item.timestamp.as_deref(), true, &pal);
+            detail_row(
+                ui,
+                t!("autoruns.detail.publisher").as_ref(),
+                Some(&item.publisher),
+                false,
+                &pal,
+            );
+            detail_row(
+                ui,
+                t!("autoruns.detail.description").as_ref(),
+                Some(&item.description),
+                false,
+                &pal,
+            );
+            detail_row(
+                ui,
+                t!("autoruns.detail.timestamp").as_ref(),
+                item.timestamp.as_deref(),
+                true,
+                &pal,
+            );
             if let Some(ref v) = item.file_version {
                 detail_row(ui, t!("autoruns.detail.version").as_ref(), Some(v), false, &pal);
             }
@@ -1457,8 +1479,20 @@ impl AutorunsPageState {
             let filtered = self.view.len();
             let stats = self.stats;
 
-            stat_kv(ui, t!("autoruns.stats.current").as_ref(), &filtered.to_string(), pal.fg_primary, &pal);
-            stat_kv(ui, t!("autoruns.stats.total").as_ref(), &stats.total.to_string(), pal.fg_primary, &pal);
+            stat_kv(
+                ui,
+                t!("autoruns.stats.current").as_ref(),
+                &filtered.to_string(),
+                pal.fg_primary,
+                &pal,
+            );
+            stat_kv(
+                ui,
+                t!("autoruns.stats.total").as_ref(),
+                &stats.total.to_string(),
+                pal.fg_primary,
+                &pal,
+            );
             stat_kv(
                 ui,
                 t!("autoruns.stats.signed").as_ref(),
@@ -1556,7 +1590,11 @@ impl AutorunsPageState {
                     entry = entry_name.as_str(),
                     category = category_name.as_str()
                 );
-                ui.label(egui::RichText::new(msg.as_ref()).font(fonts::body()).color(pal.fg_primary));
+                ui.label(
+                    egui::RichText::new(msg.as_ref())
+                        .font(fonts::body())
+                        .color(pal.fg_primary),
+                );
             },
             |ui| {
                 if widgets::flat_button(
@@ -1850,7 +1888,10 @@ impl AutorunsPageState {
         let refresh_tx = self.refresh_tx.clone();
         let async_tx = self.async_tx.clone();
         rt.spawn(async move {
-            match (AutorunsService { ctx: &ctx_clone }).batch_calculate_hash(entry_ids).await {
+            match (AutorunsService { ctx: &ctx_clone })
+                .batch_calculate_hash(entry_ids)
+                .await
+            {
                 Ok(task_id) => {
                     while ctx_clone.tasks.is_active(task_id) {
                         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -2105,7 +2146,11 @@ fn paint_row(
     };
 
     let primary_fg = if item.enabled { pal.fg_primary } else { pal.fg_tertiary };
-    let secondary_fg = if item.enabled { pal.fg_secondary } else { pal.fg_tertiary };
+    let secondary_fg = if item.enabled {
+        pal.fg_secondary
+    } else {
+        pal.fg_tertiary
+    };
 
     // 1. enabled（lucide Check / X，禁裸 Unicode 符号防 tofu）
     row.col(|ui| {
@@ -2234,11 +2279,7 @@ fn render_empty_state(ui: &mut egui::Ui, pal: &Palette, ic: Icon, title: &str, h
                 .color(pal.fg_secondary),
         );
         ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(hint)
-                .font(fonts::body())
-                .color(pal.fg_tertiary),
-        );
+        ui.label(egui::RichText::new(hint).font(fonts::body()).color(pal.fg_tertiary));
     });
 }
 
