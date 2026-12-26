@@ -24,7 +24,7 @@ pub struct AppContext {
     pub net_polling: Arc<Mutex<NetworkPollingState>>,
     pub net_enricher: Arc<CmdlineEnricher>,
     // --- P2 ---
-    pub autoruns_scanner: Arc<Option<AutorunsScanner>>,
+    pub autoruns_scanner: Arc<Mutex<Option<Arc<AutorunsScanner>>>>,
     pub autoruns_store: Arc<AutorunsStore>,
     pub autoruns_scanning: Arc<AtomicBool>,
     // --- P4 ---
@@ -68,10 +68,14 @@ impl Default for NetworkPollingState {
 impl AppContext {
     pub fn new(app_dirs: AppDirs) -> Self {
         let root = app_dirs.root().to_path_buf();
-        let autoruns_scanner = match AutorunsScanner::new() {
-            Ok(s) => Some(s),
+        let autoruns_scanner = match AutorunsScanner::with_tools_dir(&app_dirs.tools_dir()) {
+            Ok(s) => Some(Arc::new(s)),
             Err(e) => {
-                tracing::warn!("autoruns scanner init failed: {} — autoruns features disabled", e);
+                tracing::warn!(
+                    "autoruns scanner init failed (tools_dir={}): {} — will retry lazily on scan",
+                    app_dirs.tools_dir().display(),
+                    e
+                );
                 None
             }
         };
@@ -82,7 +86,7 @@ impl AppContext {
             net_history: Arc::new(HistoryStore::new()),
             net_polling: Arc::new(Mutex::new(NetworkPollingState::default())),
             net_enricher: Arc::new(CmdlineEnricher::new()),
-            autoruns_scanner: Arc::new(autoruns_scanner),
+            autoruns_scanner: Arc::new(Mutex::new(autoruns_scanner)),
             autoruns_store: Arc::new(AutorunsStore::new()),
             autoruns_scanning: Arc::new(AtomicBool::new(false)),
             sysmon_reader: Arc::new(irtool_sysmon::SysmonReader::new()),

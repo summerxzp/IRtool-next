@@ -18,7 +18,7 @@ chrono = { workspace = true }
 thiserror = { workspace = true }
 ipnetwork = "0.21"
 aho-corasick = { workspace = true }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 reqwest = { workspace = true }
 tokio = { workspace = true }
 specta = { workspace = true, features = ["derive", "serde"] }

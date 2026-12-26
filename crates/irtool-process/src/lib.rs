@@ -7,4 +7,4 @@ pub mod types;
 
 pub use chain::get_process_chain;
 pub use snapshot::{take_snapshot, take_snapshot_enriched};
-pub use types::{ProcessChain, ProcessEntry, ProcessNode, ProcessSnapshot, SuspiciousFlag};
+pub use types::{is_pid_reused, ProcessChain, ProcessEntry, ProcessNode, ProcessSnapshot, SuspiciousFlag};

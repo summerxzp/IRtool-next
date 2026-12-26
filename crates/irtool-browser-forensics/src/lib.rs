@@ -11,6 +11,7 @@ pub mod extension_inventory;
 pub mod extension_risk;
 pub mod history;
 pub mod install_helper;
+pub mod netlog;
 pub mod permission_matcher;
 pub mod profile;
 pub mod session_recovery;
@@ -33,6 +34,7 @@ pub use history::{
     attribute_history, build_navigation_chain, scan_history, transition_to_string, HistoryAttribution, HistoryEntry,
     HistoryList, NavChainNode, RecentActivity, TimeTier,
 };
+pub use netlog::{parse_netlog_file, parse_netlog_str, NetLogAnalysisResult, NetLogAttributionEntry};
 pub use permission_matcher::{match_domain_to_extensions, MatchedExtension, PermissionMatchResult};
 pub use profile::{enumerate_all_profiles, enumerate_profiles, BrowserProfile};
 pub use session_recovery::{recover_tabs, RecoveredTab, SessionRecoveryResult};

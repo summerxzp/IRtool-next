@@ -250,7 +250,9 @@ impl EventStorage {
             .prepare("SELECT event_type, COUNT(*) as cnt FROM events GROUP BY event_type ORDER BY cnt DESC")
             .map_err(|e| IrError::Internal(format!("查询事件类型统计失败: {}", e)))?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+            })
             .map_err(|e| IrError::Internal(format!("查询事件类型统计失败: {}", e)))?;
         let mut result = Vec::new();
         for row in rows {

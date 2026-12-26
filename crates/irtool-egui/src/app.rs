@@ -9,6 +9,11 @@ use irtool_service::services::tools::ToolsService;
 use irtool_service::types::AutorunItem;
 use irtool_service::types::ToolStatus;
 
+use crate::design::fonts;
+use crate::design::icon::{self as design_icon, Icon};
+use crate::design::theme as dtheme;
+use crate::design::tokens::metrics;
+use crate::design::widgets::{self as dwidgets, ModalConfig};
 use crate::event_bridge::EventBridge;
 use crate::nav::Page;
 use crate::pages::{
@@ -16,18 +21,13 @@ use crate::pages::{
     browser_forensics::BrowserForensicsPageState,
     database::{DatabasePageState, DbRefresh},
     monitor::{MonitorPageState, MonitorRefresh},
-    network::NetworkPageState,
-    process::ProcessPageState,
+    network::{DetailDock, NetworkPageState},
+    process::{ProcessNavTarget, ProcessPageState},
     settings::{SettingsPageState, SettingsRefresh},
     sysmon::{SysmonPageState, SysmonRefresh},
     workspace::{WorkspacePageState, WorkspaceRefresh},
 };
 use crate::theme;
-use crate::StartupMode;
-
-/// WebView2 下载页地址（微软官方）。
-const WEBVIEW2_DOWNLOAD_URL: &str =
-    "https://developer.microsoft.com/zh-cn/microsoft-edge/webview2?form=MA13LH#download";
 
 /// The main egui application struct.
 pub struct IrtoolApp {
@@ -38,16 +38,18 @@ pub struct IrtoolApp {
 
     // Navigation
     pub current_page: Page,
+    /// 侧栏展开态（图标+文字 / 纯图标；session 内记忆）。
+    pub sidebar_expanded: bool,
 
     // Global state
     pub is_admin: bool,
-    pub is_fallback: bool,
     theme_applied: bool,
 
     // Startup dialogs
-    fallback_notice_open: bool,
     tools_check_open: bool,
     tools_status: Vec<ToolStatus>,
+    /// 外部工具管理弹窗各工具的勾选状态（默认全部勾选为 true）。
+    tools_selected: std::collections::BTreeMap<String, bool>,
     tools_downloading: bool,
     tools_download_progress: std::collections::HashMap<String, u8>,
     tools_download_error: Option<String>,
@@ -65,6 +67,9 @@ pub struct IrtoolApp {
     pub database: DatabasePageState,
     pub workspace: WorkspacePageState,
     pub settings: SettingsPageState,
+
+    // P7 独立告警弹窗（多视口）
+    alert_popup: crate::alert_popup::AlertPopupManager,
 
     // Async data refresh channels
     autoruns_refresh_tx: std::sync::mpsc::Sender<Vec<AutorunItem>>,
@@ -108,11 +113,18 @@ impl IrtoolApp {
         ctx: AppContext,
         event_bridge: EventBridge,
         rt: tokio::runtime::Runtime,
-        mode: StartupMode,
         log_guard: tracing_appender::non_blocking::WorkerGuard,
         single_instance_guard: crate::single_instance::SingleInstanceGuard,
     ) -> Self {
         let is_admin = is_running_as_admin();
+
+        // 主题/语言运行时初始化：读取 config/ui-state.json（无文件 → System / zh-CN），
+        // System 按注册表 AppsUseLightTheme 解析；语言同路加载并应用 rust-i18n locale
+        // （须在 create_tray 之前，保证托盘菜单文本使用启动语言）。
+        let ui_state = dtheme::load_state(&ctx.app_dirs.config_dir());
+        dtheme::init(ui_state.theme);
+        dtheme::set_language(ui_state.language);
+
         let (autoruns_refresh_tx, autoruns_refresh_rx) = std::sync::mpsc::channel::<Vec<AutorunItem>>();
         let (sysmon_refresh_tx, sysmon_refresh_rx) = std::sync::mpsc::channel::<SysmonRefresh>();
         let (monitor_refresh_tx, monitor_refresh_rx) = std::sync::mpsc::channel::<MonitorRefresh>();
@@ -123,9 +135,11 @@ impl IrtoolApp {
 
         let mut autoruns = AutorunsPageState::default();
         autoruns.refresh_tx = Some(autoruns_refresh_tx.clone());
+        autoruns.load_table_state(&ctx.app_dirs.config_dir());
 
         let mut sysmon = SysmonPageState::default();
         sysmon.refresh_tx = Some(sysmon_refresh_tx);
+        sysmon.load_table_state(&ctx.app_dirs.config_dir());
         // Kick off initial status / config fetch.
         sysmon.refresh_status(&ctx, rt.handle());
 
@@ -133,25 +147,29 @@ impl IrtoolApp {
         monitor.refresh_tx = Some(monitor_refresh_tx);
         monitor.trigger_config_load(&ctx, rt.handle());
 
-        // 进程页：首次加载快照
+        // 进程页：首次加载快照 + 恢复表格列宽/密度/排序
         let mut process = ProcessPageState::default();
+        process.load_table_state(&ctx.app_dirs.config_dir());
         process.trigger_refresh(&ctx, rt.handle());
 
-        let database = DatabasePageState {
-            refresh_tx: Some(database_refresh_tx),
-            ..Default::default()
-        };
+        let mut database = DatabasePageState::default();
+        database.refresh_tx = Some(database_refresh_tx);
+        database.load_table_state(&ctx.app_dirs.config_dir());
         database.trigger_initial_load(&ctx, rt.handle());
 
-        let workspace = WorkspacePageState {
-            refresh_tx: Some(workspace_refresh_tx),
-            ..Default::default()
-        };
+        let mut workspace = WorkspacePageState::default();
+        workspace.refresh_tx = Some(workspace_refresh_tx);
+        workspace.load_persisted(&ctx.app_dirs.config_dir());
 
-        let settings = SettingsPageState {
-            refresh_tx: Some(settings_refresh_tx),
-            ..Default::default()
-        };
+        let mut settings = SettingsPageState::default();
+        settings.refresh_tx = Some(settings_refresh_tx);
+
+        // network / browser_forensics 页：启动时恢复表格持久化状态
+        let mut network = NetworkPageState::default();
+        network.load_table_state(&ctx.app_dirs.config_dir());
+
+        let mut browser_forensics = BrowserForensicsPageState::default();
+        browser_forensics.load_table_state(&ctx.app_dirs.config_dir());
 
         // 启动时检测外部工具是否缺失（参考主 UI AppShell 的逻辑）
         let (tools_refresh_tx, tools_refresh_rx) = std::sync::mpsc::channel::<Vec<ToolStatus>>();
@@ -173,27 +191,28 @@ impl IrtoolApp {
             rt,
             event_bridge,
             current_page: Page::Network,
+            sidebar_expanded: false,
             is_admin,
-            is_fallback: mode == StartupMode::Fallback,
             theme_applied: false,
-            fallback_notice_open: mode == StartupMode::Fallback,
             tools_check_open: false,
             tools_status: Vec::new(),
+            tools_selected: std::collections::BTreeMap::new(),
             tools_downloading: false,
             tools_download_progress: std::collections::HashMap::new(),
             tools_download_error: None,
             tools_download_done: false,
             tools_refresh_tx,
             tools_refresh_rx,
-            network: NetworkPageState::default(),
+            network,
             process,
             autoruns,
-            browser_forensics: BrowserForensicsPageState::default(),
+            browser_forensics,
             sysmon,
             monitor,
             database,
             workspace,
             settings,
+            alert_popup: crate::alert_popup::AlertPopupManager::default(),
             autoruns_refresh_tx,
             autoruns_refresh_rx,
             sysmon_refresh_rx,
@@ -220,12 +239,14 @@ impl IrtoolApp {
     fn handle_event(&mut self, event: AppEvent, ctx: &egui::Context) {
         match event {
             AppEvent::NetworkSnapshot(payload) => {
+                self.browser_forensics.handle_network_snapshot(&payload);
                 self.network.handle_snapshot(payload);
             }
             AppEvent::NetworkError(err) => {
                 self.network.handle_error(err);
             }
             AppEvent::NetworkEnrichment(enrichment) => {
+                self.browser_forensics.handle_network_enrichment(&enrichment);
                 self.network.handle_enrichment(enrichment);
             }
             AppEvent::MonitorAlert(alert) => {
@@ -235,6 +256,9 @@ impl IrtoolApp {
                     alert.event_type,
                     alert.key_field
                 );
+                self.monitor.push_alert(&alert);
+                let dur = self.monitor.config.notify_config.popup_duration_secs;
+                self.alert_popup.on_alert(&alert, dur);
             }
             AppEvent::BrowserMaliciousConnection(payload) => {
                 tracing::info!(
@@ -244,6 +268,8 @@ impl IrtoolApp {
                     payload.domain,
                     payload.ip,
                 );
+                self.browser_forensics
+                    .on_malicious_connection(payload, &self.ctx, self.rt.handle());
             }
             AppEvent::ExtensionAttribution(payload) => {
                 tracing::info!(
@@ -253,15 +279,16 @@ impl IrtoolApp {
                     payload.attribution_status,
                     payload.extension_name,
                 );
+                self.browser_forensics.push_extension_event(*payload);
             }
             AppEvent::AutorunsProgress(p) => {
                 self.autoruns.handle_scan_progress(p);
             }
-            AppEvent::AutorunsSignatureProgress(_) => {
-                // Signature progress not shown in toolbar; could be added later
+            AppEvent::AutorunsSignatureProgress(p) => {
+                self.autoruns.handle_signature_progress(p);
             }
-            AppEvent::AutorunsHashProgress(_) => {
-                // Hash progress not shown in toolbar; could be added later
+            AppEvent::AutorunsHashProgress(p) => {
+                self.autoruns.handle_hash_progress(p);
             }
             AppEvent::AutorunsScanComplete { count } => {
                 self.autoruns.handle_scan_complete(count);
@@ -291,9 +318,11 @@ impl IrtoolApp {
                 self.autoruns.handle_scan_failed(task_id, error);
             }
             AppEvent::SysmonEvent(ev) => {
+                self.browser_forensics.handle_sysmon_event(&ev);
                 self.sysmon.handle_sysmon_event(*ev);
             }
             AppEvent::PcapEvent(ev) => {
+                self.browser_forensics.handle_pcap_event(&ev);
                 self.sysmon.handle_pcap_event(ev);
             }
             AppEvent::ToolsDownloadProgress {
@@ -336,244 +365,341 @@ impl IrtoolApp {
         }
     }
 
-    /// Fallback 通知弹窗：告知用户因 WebView2 缺失而降级到备用界面。
-    fn render_fallback_notice(&mut self, ctx: &egui::Context) {
-        if !self.fallback_notice_open {
-            return;
-        }
-        let mut open = self.fallback_notice_open;
-        let mut know_clicked = false;
-        egui::Window::new("备用界面提示")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .min_width(420.0)
-            .max_width(520.0)
-            .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("ℹ").size(20.0).color(theme::SEMANTIC_WARNING));
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new("当前正在使用备用界面").strong().size(14.0));
-                    });
-                    ui.add_space(8.0);
-
-                    ui.label(
-                        egui::RichText::new(
-                            "由于系统未安装 Microsoft Edge WebView2 运行时，IRTool 已自动降级为备用界面（egui）。\n\
-                             备用界面提供与主界面相同的核心功能，但视觉效果和部分交互体验有所简化。",
-                        )
-                        .size(12.0)
-                        .color(theme::FG_SECONDARY),
-                    );
-                    ui.add_space(10.0);
-
-                    ui.label(
-                        egui::RichText::new("安装 WebView2 运行时后即可恢复主界面：")
-                            .size(12.0)
-                            .color(theme::FG_PRIMARY),
-                    );
-                    ui.add_space(4.0);
-
-                    // 推荐选项说明
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new("• 推荐下载「常青独立安装程序」（Evergreen Standalone Installer）")
-                                .size(11.0)
-                                .color(theme::FG_SECONDARY),
-                        );
-                        ui.label(
-                            egui::RichText::new("  相比引导程序（Bootstrapper），直接下载安装包速度更快，体积相近。")
-                                .size(11.0)
-                                .color(theme::FG_TERTIARY),
-                        );
-                    });
-                    ui.add_space(10.0);
-
-                    ui.horizontal(|ui| {
-                        if ui.button("打开 WebView2 下载页").clicked() {
-                            let _ = webbrowser::open(WEBVIEW2_DOWNLOAD_URL);
-                        }
-                        ui.add_space((ui.available_width() - 60.0).max(0.0));
-                        if ui.button("知道了").clicked() {
-                            know_clicked = true;
-                        }
-                    });
-                });
-            });
-        if know_clicked {
-            open = false;
-        }
-        self.fallback_notice_open = open;
-    }
-
-    /// 外部工具检测弹窗：参考主 UI ToolsCheckDialog 实现。
+    /// 外部工具检测弹窗（Design v2 统一三段式模态弹窗：居中 + 遮罩 + 工具卡片 + 主次按钮）。
     fn render_tools_check(&mut self, ctx: &egui::Context) {
         if !self.tools_check_open {
             return;
         }
+        let pal = dtheme::palette();
         let mut open = self.tools_check_open;
         let mut close_clicked = false;
         let mut recheck_clicked = false;
         let mut download_clicked = false;
         let mut relaunch_clicked = false;
+        let mut toggle_tool_id: Option<String> = None;
+        let title = rust_i18n::t!("shell.tools.title");
+        let intro = rust_i18n::t!("shell.tools.intro");
+        let source = rust_i18n::t!("shell.tools.source");
 
-        egui::Window::new("外部工具管理")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .min_width(440.0)
-            .max_width(560.0)
-            .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "以下工具需要从 Microsoft 官方下载，IRTool 不会内置或二次分发这些二进制文件。",
-                        )
-                        .size(11.0)
-                        .color(theme::FG_TERTIARY),
-                    );
-                    ui.add_space(6.0);
+        dwidgets::show_modal(
+            ctx,
+            &pal,
+            ModalConfig {
+                id: "irtool_modal_tools_check",
+                title: title.as_ref(),
+                icon: Some(Icon::Download),
+                icon_color: Some(pal.accent),
+                width: 500.0,
+                footer_hint: None,
+            },
+            &mut open,
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(intro.as_ref())
+                            .font(fonts::table())
+                            .color(pal.fg_secondary),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
 
-                    if self.tools_status.is_empty() {
-                        ui.label(egui::RichText::new("检测中...").size(12.0).color(theme::FG_TERTIARY));
-                    } else {
-                        for tool in &self.tools_status {
-                            ui.horizontal(|ui| {
-                                let (icon, color) = if tool.installed {
-                                    ("√", theme::SEMANTIC_SUCCESS)
-                                } else {
-                                    ("!", theme::SEMANTIC_WARNING)
-                                };
-                                ui.label(egui::RichText::new(icon).size(14.0).color(color));
-                                ui.vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(egui::RichText::new(tool_label(&tool.id)).strong().size(12.0));
-                                        if tool.optional {
-                                            ui.label(egui::RichText::new("可选").size(10.0).color(theme::FG_TERTIARY));
-                                        }
-                                    });
-                                    let detail = if tool.installed {
-                                        format!(
-                                            "v{} — {}",
-                                            tool.version.as_deref().unwrap_or("?"),
-                                            tool.files.join(", ")
-                                        )
-                                    } else {
-                                        format!("缺失: {}", tool.missing_files.join(", "))
-                                    };
-                                    ui.label(egui::RichText::new(detail).size(10.0).color(theme::FG_TERTIARY));
-                                });
-                            });
-                            ui.add_space(2.0);
-                        }
-                    }
-
-                    // 下载进度
-                    if self.tools_downloading && !self.tools_download_progress.is_empty() {
-                        ui.add_space(4.0);
-                        let entries: Vec<u8> = self.tools_download_progress.values().copied().collect();
-                        let overall = if entries.is_empty() {
-                            0
-                        } else {
-                            entries.iter().map(|&v| v as u32).sum::<u32>() / entries.len() as u32
-                        };
-                        ui.label(
-                            egui::RichText::new(format!("正在下载... {}%", overall))
-                                .size(11.0)
-                                .color(theme::FG_SECONDARY),
-                        );
-                        let progress = overall as f32 / 100.0;
-                        ui.add(egui::ProgressBar::new(progress).desired_width(400.0));
-                    }
-
-                    // 下载完成提示
-                    if self.tools_download_done && !self.tools_downloading {
-                        ui.add_space(4.0);
-                        if self.tools_download_error.is_none() {
-                            egui::Frame::new()
-                                .fill(theme::SEMANTIC_SUCCESS.linear_multiply(0.15))
-                                .inner_margin(6.0)
-                                .corner_radius(4.0)
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "下载完成，EULA 已自动接受。点击「立即重启生效」以加载新工具。",
-                                        )
-                                        .size(11.0)
-                                        .color(theme::SEMANTIC_SUCCESS),
-                                    );
-                                });
-                        } else {
-                            egui::Frame::new()
-                                .fill(theme::SEMANTIC_DANGER.linear_multiply(0.15))
-                                .inner_margin(6.0)
-                                .corner_radius(4.0)
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "部分工具下载失败:\n{}",
-                                            self.tools_download_error.as_deref().unwrap_or("")
-                                        ))
-                                        .size(11.0)
-                                        .color(theme::SEMANTIC_DANGER),
-                                    );
-                                });
-                        }
-                    }
-
-                    // 错误信息（下载中）
-                    if self.tools_downloading {
-                        if let Some(ref err) = self.tools_download_error {
-                            ui.add_space(4.0);
-                            egui::Frame::new()
-                                .fill(theme::SEMANTIC_DANGER.linear_multiply(0.15))
-                                .inner_margin(6.0)
-                                .corner_radius(4.0)
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!("下载失败:\n{}", err))
-                                            .size(11.0)
-                                            .color(theme::SEMANTIC_DANGER),
-                                    );
-                                });
-                        }
-                    }
-
-                    ui.add_space(6.0);
+                if self.tools_status.is_empty() {
+                    let checking = rust_i18n::t!("shell.tools.checking");
                     ui.horizontal(|ui| {
+                        ui.spinner();
                         ui.label(
-                            egui::RichText::new("来源: download.sysinternals.com (Microsoft 官方)")
-                                .size(10.0)
-                                .color(theme::FG_TERTIARY),
+                            egui::RichText::new(checking.as_ref())
+                                .font(fonts::table())
+                                .color(pal.fg_tertiary),
                         );
-                        ui.add_space((ui.available_width() - 200.0).max(0.0));
-                        if self.tools_download_done
-                            && !self.tools_downloading
-                            && self.tools_download_error.is_none()
-                            && ui.button("立即重启生效").clicked()
-                        {
-                            relaunch_clicked = true;
-                        }
-                        if ui.button("重新检测").clicked() {
-                            recheck_clicked = true;
-                        }
-                        let missing = self.tools_status.iter().any(|t| !t.installed);
-                        if missing
-                            && !self.tools_downloading
-                            && !self.tools_download_done
-                            && ui.button("一键下载缺失工具").clicked()
-                        {
-                            download_clicked = true;
-                        }
-                        if ui.button("关闭").clicked() {
-                            close_clicked = true;
-                        }
                     });
-                });
-            });
+                } else {
+                    let installed_label = rust_i18n::t!("shell.tools.installed");
+                    for tool in &self.tools_status {
+                        let role = if tool.installed {
+                            pal.success
+                        } else if tool.optional {
+                            pal.neutral
+                        } else {
+                            pal.warning
+                        };
+                        let tile_icon = if tool.installed {
+                            Icon::Check
+                        } else if tool.optional {
+                            Icon::Shield
+                        } else {
+                            Icon::Bell
+                        };
+                        let selected = if tool.installed {
+                            true
+                        } else {
+                            self.tools_selected.get(&tool.id).copied().unwrap_or(true)
+                        };
+                        let cb_enabled = !tool.installed && !self.tools_downloading;
+
+                        egui::Frame::new()
+                            .fill(pal.bg_subtle)
+                            .stroke(egui::Stroke::new(1.0, pal.border))
+                            .corner_radius(egui::CornerRadius::same(metrics::RADIUS_CTRL))
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                let row_w = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    egui::Vec2::new(row_w, 34.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        // 左侧复选框（默认全部勾选；已下载项锁定为勾选态）
+                                        let cb_resp = dwidgets::checkbox_box(
+                                            ui,
+                                            selected,
+                                            cb_enabled,
+                                            tool_label(&tool.id),
+                                            &pal,
+                                        );
+                                        if tool.installed {
+                                            cb_resp.on_hover_text(installed_label.as_ref());
+                                        } else if cb_resp.clicked() && cb_enabled {
+                                            toggle_tool_id = Some(tool.id.clone());
+                                        }
+
+                                        // 状态图标块（28×28）
+                                        let (tile_r, _) =
+                                            ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::hover());
+                                        let rad = egui::CornerRadius::same(metrics::RADIUS_CTRL);
+                                        ui.painter().rect_filled(tile_r, rad, role.bg);
+                                        ui.painter().rect_stroke(
+                                            tile_r,
+                                            rad,
+                                            egui::Stroke::new(1.0, role.border),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        design_icon::draw(ui, tile_icon, tile_r.center(), 14.0, role.fg);
+
+                                        // 中间名称 + 详情
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                ui.label(
+                                                    egui::RichText::new(tool_label(&tool.id))
+                                                        .font(fonts::control())
+                                                        .strong()
+                                                        .color(pal.fg_primary),
+                                                );
+                                                if tool.optional {
+                                                    let optional = rust_i18n::t!("shell.tools.optional");
+                                                    egui::Frame::new()
+                                                        .fill(pal.bg_elev2)
+                                                        .corner_radius(egui::CornerRadius::same(4))
+                                                        .inner_margin(egui::Margin::symmetric(5, 1))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(optional.as_ref())
+                                                                    .font(fonts::caption())
+                                                                    .color(pal.fg_tertiary),
+                                                            );
+                                                        });
+                                                }
+                                            });
+                                            let missing = rust_i18n::t!("shell.tools.missing");
+                                            let detail = if tool.installed {
+                                                format!(
+                                                    "v{} — {}",
+                                                    tool.version.as_deref().unwrap_or("?"),
+                                                    tool.files.join(", ")
+                                                )
+                                            } else {
+                                                format!("{}: {}", missing.as_ref(), tool.missing_files.join(", "))
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(detail)
+                                                    .font(fonts::mono_caption())
+                                                    .color(pal.fg_tertiary),
+                                            );
+                                        });
+
+                                        // 右侧状态徽章
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            let badge_text = if tool.installed {
+                                                rust_i18n::t!("shell.tools.installed")
+                                            } else if tool.optional {
+                                                rust_i18n::t!("shell.tools.optional")
+                                            } else {
+                                                rust_i18n::t!("shell.tools.missing")
+                                            };
+                                            dwidgets::badge(ui, badge_text.as_ref(), role.fg, role.bg, role.border);
+                                        });
+                                    },
+                                );
+                            });
+                    }
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(source.as_ref())
+                                .font(fonts::mono_caption())
+                                .color(pal.fg_tertiary),
+                        )
+                        .wrap(),
+                    );
+                }
+
+                // 下载进度
+                if self.tools_downloading && !self.tools_download_progress.is_empty() {
+                    ui.add_space(4.0);
+                    let entries: Vec<u8> = self.tools_download_progress.values().copied().collect();
+                    let overall = if entries.is_empty() {
+                        0
+                    } else {
+                        entries.iter().map(|&v| v as u32).sum::<u32>() / entries.len() as u32
+                    };
+                    ui.label(
+                        egui::RichText::new(rust_i18n::t!("shell.tools.downloading", percent = overall).as_ref())
+                            .font(fonts::caption())
+                            .color(pal.fg_secondary),
+                    );
+                    let progress = overall as f32 / 100.0;
+                    ui.add(egui::ProgressBar::new(progress).desired_width(ui.available_width()));
+                }
+
+                // 下载完成提示
+                if self.tools_download_done && !self.tools_downloading {
+                    ui.add_space(2.0);
+                    if self.tools_download_error.is_none() {
+                        let done = rust_i18n::t!("shell.tools.download-done");
+                        egui::Frame::new()
+                            .fill(pal.success.bg)
+                            .stroke(egui::Stroke::new(1.0, pal.success.border))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .corner_radius(egui::CornerRadius::same(metrics::RADIUS_CTRL))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    egui::RichText::new(done.as_ref())
+                                        .font(fonts::caption())
+                                        .color(pal.success.fg),
+                                );
+                            });
+                    } else {
+                        let partial = rust_i18n::t!("shell.tools.partial-failed");
+                        let msg = format!(
+                            "{}\n{}",
+                            partial.as_ref(),
+                            self.tools_download_error.as_deref().unwrap_or("")
+                        );
+                        egui::Frame::new()
+                            .fill(pal.danger.bg)
+                            .stroke(egui::Stroke::new(1.0, pal.danger.border))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .corner_radius(egui::CornerRadius::same(metrics::RADIUS_CTRL))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(egui::RichText::new(msg).font(fonts::caption()).color(pal.danger.fg));
+                            });
+                    }
+                }
+
+                // 错误信息（下载中）
+                if self.tools_downloading {
+                    if let Some(ref err) = self.tools_download_error {
+                        ui.add_space(2.0);
+                        let failed = rust_i18n::t!("shell.tools.download-failed");
+                        let msg = format!("{}\n{}", failed.as_ref(), err);
+                        egui::Frame::new()
+                            .fill(pal.danger.bg)
+                            .stroke(egui::Stroke::new(1.0, pal.danger.border))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .corner_radius(egui::CornerRadius::same(metrics::RADIUS_CTRL))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(egui::RichText::new(msg).font(fonts::caption()).color(pal.danger.fg));
+                            });
+                    }
+                }
+            },
+            |ui| {
+                // right_to_left：最右侧放主操作按钮
+                let relaunch = rust_i18n::t!("shell.tools.relaunch");
+                let recheck = rust_i18n::t!("shell.tools.recheck");
+                let download_missing = rust_i18n::t!("shell.tools.download-missing");
+                let close = rust_i18n::t!("shell.tools.close");
+
+                let has_missing = self.tools_status.iter().any(|t| !t.installed);
+                let has_selected_missing = self
+                    .tools_status
+                    .iter()
+                    .any(|t| !t.installed && self.tools_selected.get(&t.id).copied().unwrap_or(true));
+                if self.tools_download_done && !self.tools_downloading && self.tools_download_error.is_none() {
+                    if dwidgets::flat_button(
+                        ui,
+                        Some(Icon::Refresh),
+                        relaunch.as_ref(),
+                        pal.accent,
+                        pal.accent_hover(),
+                        pal.on_accent,
+                        None,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        relaunch_clicked = true;
+                    }
+                } else if has_missing
+                    && !self.tools_downloading
+                    && !self.tools_download_done
+                    && dwidgets::flat_button(
+                        ui,
+                        Some(Icon::Download),
+                        download_missing.as_ref(),
+                        pal.accent,
+                        pal.accent_hover(),
+                        pal.on_accent,
+                        None,
+                        has_selected_missing,
+                    )
+                    .clicked()
+                {
+                    download_clicked = true;
+                }
+
+                if dwidgets::flat_button(
+                    ui,
+                    None,
+                    recheck.as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border_ctrl),
+                    !self.tools_downloading,
+                )
+                .clicked()
+                {
+                    recheck_clicked = true;
+                }
+
+                if dwidgets::flat_button(
+                    ui,
+                    None,
+                    close.as_ref(),
+                    pal.bg_elev1,
+                    pal.hover,
+                    pal.fg_primary,
+                    Some(pal.border_ctrl),
+                    true,
+                )
+                .clicked()
+                {
+                    close_clicked = true;
+                }
+            },
+        );
+
+        if let Some(id) = toggle_tool_id {
+            let entry = self.tools_selected.entry(id).or_insert(true);
+            *entry = !*entry;
+        }
 
         if close_clicked {
             self.tools_download_done = false;
@@ -593,13 +719,13 @@ impl IrtoolApp {
         }
 
         if download_clicked {
-            let missing: Vec<String> = self
+            let to_download: Vec<String> = self
                 .tools_status
                 .iter()
-                .filter(|t| !t.installed)
+                .filter(|t| !t.installed && self.tools_selected.get(&t.id).copied().unwrap_or(true))
                 .map(|t| t.id.clone())
                 .collect();
-            if !missing.is_empty() {
+            if !to_download.is_empty() {
                 self.tools_downloading = true;
                 self.tools_download_done = false;
                 self.tools_download_progress.clear();
@@ -607,7 +733,7 @@ impl IrtoolApp {
                 let ctx_clone = self.ctx.clone();
                 self.rt.handle().spawn(async move {
                     let svc = ToolsService { ctx: &ctx_clone };
-                    if let Err(e) = svc.download(missing).await {
+                    if let Err(e) = svc.download(to_download).await {
                         tracing::error!("下载工具失败: {}", e);
                     }
                 });
@@ -669,6 +795,16 @@ impl IrtoolApp {
         self.tools_check_open = open;
     }
 
+    /// 标记当前处于软件渲染（WARP / 纯 CPU），降低高频事件流重绘密度。
+    pub fn set_software_renderer(&mut self, is_software: bool) {
+        let ms = if is_software {
+            crate::event_bridge::SOFTWARE_REPAINT_INTERVAL_MS
+        } else {
+            crate::event_bridge::HARDWARE_REPAINT_INTERVAL_MS
+        };
+        self.event_bridge.set_min_repaint_interval_ms(ms);
+    }
+
     /// 请求退出：异步检查后台监控模式，根据结果决定隐藏到托盘或直接退出。
     pub fn request_exit(&mut self) {
         if self.exit_check_pending {
@@ -695,8 +831,12 @@ fn tool_label(id: &str) -> &str {
     }
 }
 
-impl eframe::App for IrtoolApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl IrtoolApp {
+    /// 主 UI 帧渲染逻辑（由 `eframe::App::ui` 与纯 CPU `softbuffer` 兜底后端共享）。
+    pub fn render_ui(&mut self, ui: &mut egui::Ui) {
+        // eframe 0.36: App::update(ctx) -> App::ui(&mut Ui)，Context 从 Ui 取。
+        let ctx = ui.ctx().clone();
+
         // 拦截窗口关闭请求：检查后台模式后决定隐藏到托盘或退出
         if ctx.input(|i| i.viewport().close_requested()) && !self.force_exit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -744,29 +884,19 @@ impl eframe::App for IrtoolApp {
 
         // Apply theme on first update (when we have the real egui context)
         if !self.theme_applied {
-            theme::apply_light_theme(ctx);
+            theme::apply(&ctx);
             self.theme_applied = true;
             self.event_bridge.attach_context(ctx.clone());
         }
 
-        // 0. 全屏白色底层：防止 Panel 之间因 DPI 缩放/对齐产生缝隙，露出 eframe 默认深色背景。
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::background())
-            .rect_filled(screen, 0.0, theme::BG_PRIMARY);
-
         // 1. Drain events from EventBus
         for event in self.event_bridge.drain() {
-            self.handle_event(event, ctx);
+            self.handle_event(event, &ctx);
         }
 
         // 1b. Drain autoruns data refresh results
         while let Ok(items) = self.autoruns_refresh_rx.try_recv() {
-            self.autoruns.items = items;
-            // Keep selected_item in sync with refreshed data (e.g. after hash calculation)
-            if let Some(id) = self.autoruns.selected_id {
-                self.autoruns.selected_item = self.autoruns.items.iter().find(|i| i.id == id).cloned();
-            }
-            self.autoruns.mark_cache_dirty();
+            self.autoruns.replace_items(items);
         }
 
         // 1c. Drain sysmon async refresh results
@@ -797,6 +927,9 @@ impl eframe::App for IrtoolApp {
         // 1h. Drain tools check results — 缺失则弹窗
         while let Ok(statuses) = self.tools_refresh_rx.try_recv() {
             let was_downloading = self.tools_downloading;
+            for tool in &statuses {
+                self.tools_selected.entry(tool.id.clone()).or_insert(true);
+            }
             self.tools_status = statuses.clone();
             if was_downloading {
                 // 下载完成后的重新检测，不自动关闭弹窗，让用户看到结果
@@ -819,181 +952,438 @@ impl eframe::App for IrtoolApp {
             }
         }
 
-        // 2. Top bar
-        egui::TopBottomPanel::top("topbar")
-            .frame(theme::panel_frame(egui::Margin::symmetric(8, 6)))
-            .show(ctx, |ui| {
+        // 1b. 8 向边缘 resize（decorations=false 后系统边框消失，统一归口 layout.rs）
+        crate::layout::handle_window_edge_resize(&ctx);
+
+        // 2. Top bar（Design v2 壳体：bg_base 冷灰底，满高 38px，右侧窗口控制贴边无多余留白）
+        egui::Panel::top("topbar")
+            .exact_size(metrics::TOPBAR_H)
+            .frame(dtheme::shell_panel_frame(egui::Margin::ZERO))
+            .show_separator_line(false)
+            .show(ui, |ui| {
                 self.render_topbar(ui);
             });
 
-        // 3. Sidebar
-        egui::SidePanel::left("sidebar")
+        // 3. Navigation rail（方案 A：bg_base 冷灰壳底 + 38×38 圆角浮卡选中态）
+        let rail_target = if self.sidebar_expanded {
+            metrics::RAIL_EXPANDED_W
+        } else {
+            metrics::RAIL_W
+        };
+        let rail_w = ctx.animate_value_with_time(egui::Id::new("sidebar_width"), rail_target, 0.12);
+        egui::Panel::left("sidebar")
             .resizable(false)
-            .exact_width(theme::SIDEBAR_WIDTH)
-            .frame(theme::panel_frame(egui::Margin {
-                left: 4,
-                right: 0,
-                top: 8,
-                bottom: 4,
-            }))
+            .exact_size(rail_w)
+            .frame(dtheme::shell_panel_frame(egui::Margin::ZERO))
             .show_separator_line(false)
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 self.render_sidebar(ui);
             });
 
-        // 4. Stats bar (bottom, always at the very bottom)
+        // 4. Stats bar（Design v2：bg_base 壳底，28px 数学垂直居中）
         if matches!(
             self.current_page,
-            Page::Network | Page::Autoruns | Page::Sysmon | Page::Database | Page::Workspace
+            Page::Network
+                | Page::Process
+                | Page::Autoruns
+                | Page::BrowserForensics
+                | Page::Sysmon
+                | Page::Database
+                | Page::Workspace
         ) {
-            egui::TopBottomPanel::bottom("stats_bar")
-                .frame(theme::panel_frame(egui::Margin::symmetric(8, 4)))
-                .show(ctx, |ui| match self.current_page {
-                    Page::Autoruns => self.autoruns.render_stats_bar(ui),
-                    Page::Sysmon => self.sysmon.render_stats_bar(ui),
-                    Page::Database => self.database.render_stats_bar(ui),
-                    Page::Workspace => self.workspace.render_stats_bar(ui),
-                    _ => {
-                        ui.label("");
-                    }
+            egui::Panel::bottom("stats_bar")
+                .exact_size(metrics::STATUSBAR_H)
+                .frame(dtheme::shell_panel_frame(egui::Margin::symmetric(12, 0)))
+                .show_separator_line(true)
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| match self.current_page {
+                        Page::Network => {
+                            let (total, hist) = self.network.row_counts();
+                            let text = if hist > 0 {
+                                rust_i18n::t!(
+                                    "network.stats.count-history",
+                                    total = total.to_string(),
+                                    history = hist.to_string()
+                                )
+                            } else {
+                                rust_i18n::t!("network.stats.count", total = total.to_string())
+                            };
+                            ui.label(
+                                egui::RichText::new(text.as_ref())
+                                    .font(fonts::caption())
+                                    .color(dtheme::palette().fg_secondary),
+                            );
+                        }
+                        Page::Process => self.process.render_stats_bar(ui),
+                        Page::Autoruns => self.autoruns.render_stats_bar(ui),
+                        Page::BrowserForensics => self.browser_forensics.render_stats_bar(ui),
+                        Page::Sysmon => self.sysmon.render_stats_bar(ui),
+                        Page::Database => self.database.render_stats_bar(ui),
+                        Page::Workspace => self.workspace.render_stats_bar(ui),
+                        _ => {}
+                    });
                 });
         }
 
         // 4b. Detail panel (bottom, above stats bar — declared after so it stacks above)
-        if self.current_page == Page::Network && self.network.detail_visible && self.network.selected_pid.is_some() {
-            egui::TopBottomPanel::bottom("detail_panel")
-                .default_height(theme::DETAIL_PANEL_HEIGHT)
-                .resizable(true)
-                .frame(theme::panel_frame(egui::Margin::symmetric(8, 4)))
-                .show(ctx, |ui| {
-                    self.network.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                });
+        // Design v2 统一右/底双停靠外壳（零外边距 + 1px 齐边顶线与分隔线，全 7 页完全一致）
+        let show_detail_dock = |ui: &mut egui::Ui,
+                                dock: DetailDock,
+                                right_id: &'static str,
+                                bottom_id: &'static str,
+                                body: &mut dyn FnMut(&mut egui::Ui)| {
+            let pal = dtheme::palette();
+            let frame = egui::Frame::new()
+                .fill(pal.bg_elev1)
+                .inner_margin(egui::Margin::ZERO)
+                .outer_margin(egui::Margin::ZERO)
+                .stroke(egui::Stroke::NONE);
+            match dock {
+                DetailDock::Right => {
+                    egui::Panel::right(right_id)
+                        .default_size(380.0)
+                        .size_range(300.0..=620.0)
+                        .resizable(true)
+                        .frame(frame)
+                        .show_separator_line(true)
+                        .show(ui, |ui| {
+                            let top_r = ui.max_rect();
+                            ui.painter()
+                                .hline(top_r.x_range(), top_r.top() + 0.5, egui::Stroke::new(1.0, pal.border));
+                            body(ui);
+                        });
+                }
+                DetailDock::Bottom => {
+                    egui::Panel::bottom(bottom_id)
+                        .default_size(248.0)
+                        .size_range(190.0..=460.0)
+                        .resizable(true)
+                        .frame(frame)
+                        .show_separator_line(true)
+                        .show(ui, body);
+                }
+            }
+        };
+
+        if self.current_page == Page::Network && self.network.detail_visible {
+            let dock = self.network.detail_dock;
+            show_detail_dock(ui, dock, "detail_panel_right", "detail_panel_bottom", &mut |ui| {
+                self.network.render_detail_panel(ui, &self.ctx, self.rt.handle());
+            });
         } else if self.current_page == Page::Process
             && self.process.detail_visible
             && self.process.selected_pid.is_some()
         {
-            egui::TopBottomPanel::bottom("process_detail_panel")
-                .default_height(theme::DETAIL_PANEL_HEIGHT)
-                .resizable(true)
-                .frame(theme::panel_frame(egui::Margin::symmetric(8, 4)))
-                .show(ctx, |ui| {
+            let dock = self.process.detail_dock;
+            show_detail_dock(
+                ui,
+                dock,
+                "process_detail_panel_right",
+                "process_detail_panel_bottom",
+                &mut |ui| {
                     self.process
                         .render_detail_panel(ui, &self.ctx, self.rt.handle(), &self.sysmon.events);
-                });
+                },
+            );
         } else if self.current_page == Page::Autoruns
             && self.autoruns.detail_visible
             && self.autoruns.selected_id.is_some()
         {
-            egui::TopBottomPanel::bottom("autoruns_detail_panel")
-                .default_height(theme::DETAIL_PANEL_HEIGHT)
-                .resizable(true)
-                .frame(theme::panel_frame(egui::Margin::symmetric(8, 4)))
-                .show(ctx, |ui| {
+            let dock = self.autoruns.detail_dock;
+            show_detail_dock(
+                ui,
+                dock,
+                "autoruns_detail_panel_right",
+                "autoruns_detail_panel_bottom",
+                &mut |ui| {
                     self.autoruns.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                });
+                },
+            );
+            if let Some(path) = self.autoruns.take_nav_process_path() {
+                self.process.set_search(path);
+                self.current_page = Page::Process;
+            }
         } else if self.current_page == Page::Sysmon && self.sysmon.detail_visible {
-            egui::TopBottomPanel::bottom("sysmon_detail_panel")
-                .default_height(theme::DETAIL_PANEL_HEIGHT)
-                .resizable(true)
-                .frame(theme::panel_frame(egui::Margin::symmetric(8, 4)))
-                .show(ctx, |ui| {
+            let dock = self.sysmon.detail_dock;
+            show_detail_dock(
+                ui,
+                dock,
+                "sysmon_detail_panel_right",
+                "sysmon_detail_panel_bottom",
+                &mut |ui| {
                     self.sysmon.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                });
+                },
+            );
         } else if self.current_page == Page::Database && self.database.detail_visible {
-            egui::TopBottomPanel::bottom("database_detail_panel")
-                .default_height(theme::DETAIL_PANEL_HEIGHT)
-                .resizable(true)
-                .frame(theme::panel_frame(egui::Margin::symmetric(8, 4)))
-                .show(ctx, |ui| {
+            let dock = self.database.detail_dock;
+            show_detail_dock(
+                ui,
+                dock,
+                "database_detail_panel_right",
+                "database_detail_panel_bottom",
+                &mut |ui| {
                     self.database.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                });
+                },
+            );
         } else if self.current_page == Page::Workspace && self.workspace.detail_visible {
-            egui::TopBottomPanel::bottom("workspace_detail_panel")
-                .default_height(theme::DETAIL_PANEL_HEIGHT)
-                .resizable(true)
-                .frame(theme::panel_frame(egui::Margin::symmetric(8, 4)))
-                .show(ctx, |ui| {
+            let dock = self.workspace.detail_dock;
+            show_detail_dock(
+                ui,
+                dock,
+                "workspace_detail_panel_right",
+                "workspace_detail_panel_bottom",
+                &mut |ui| {
                     self.workspace.render_detail_panel(ui, &self.ctx, self.rt.handle());
-                });
+                },
+            );
+        } else if self.current_page == Page::BrowserForensics && self.browser_forensics.detail_visible {
+            let dock = self.browser_forensics.detail_dock;
+            show_detail_dock(ui, dock, "bf_detail_panel_right", "bf_detail_panel_bottom", &mut |ui| {
+                self.browser_forensics.render_detail_panel(ui);
+            });
         }
 
-        // 5. Content area
-        egui::CentralPanel::default()
-            .frame(theme::panel_frame(egui::Margin::ZERO))
-            .show(ctx, |ui| match self.current_page {
-                Page::Network => {
-                    self.network.render(ui, &self.ctx, self.rt.handle());
-                }
-                Page::Process => {
-                    self.process
-                        .render(ui, &self.ctx, self.rt.handle(), &self.sysmon.events);
-                }
-                Page::Autoruns => {
-                    self.autoruns.render(ui, &self.ctx, self.rt.handle());
-                }
-                Page::BrowserForensics => {
-                    self.browser_forensics.show(ui, &self.ctx, self.rt.handle());
-                }
-                Page::Sysmon => {
-                    self.sysmon.render(ui, &self.ctx, self.rt.handle());
-                }
-                Page::Monitor => {
-                    self.monitor.render(ui, &self.ctx, self.rt.handle());
-                }
-                Page::Database => {
-                    self.database.render(ui, &self.ctx, self.rt.handle());
-                }
-                Page::Workspace => {
-                    self.workspace.render(ui, &self.ctx, self.rt.handle());
-                }
-                Page::Settings => {
-                    self.settings.render(ui, &self.ctx, self.rt.handle());
-                }
-            });
-
-        // 6. Startup dialogs (fallback notice + tools check)
-        self.render_fallback_notice(ctx);
-        self.render_tools_check(ctx);
-
-        // 6b. Exit confirmation dialog (background monitoring running)
-        if self.exit_confirm_open {
-            egui::Window::new("后台监控运行中")
-                .collapsible(false)
-                .resizable(false)
-                .min_width(320.0)
-                .show(ctx, |ui| {
-                    ui.label("当前处于后台监控模式，数据采集仍在运行。");
-                    ui.label("关闭窗口将中断监控。请选择：");
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("后台运行").clicked() {
-                            self.exit_confirm_open = false;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                        }
-                        if ui.button("彻底退出").clicked() {
-                            self.exit_confirm_open = false;
-                            self.force_exit = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        if ui.button("取消").clicked() {
-                            self.exit_confirm_open = false;
-                        }
-                    });
+        // 5. Content area（方案 B Fluent 左上圆角内容页片，嵌在 bg_base 壳体上）
+        // 固定 id_salt：egui 0.36 的 CentralPanel 走 ui.new_child()（auto_id），
+        // 前方动态增删详情 Panel 会导致 CentralPanel 子树 ID 跳变（右键菜单瞬关/滚动重置）。
+        ui.scope_builder(egui::UiBuilder::new().id_salt("central_panel_root"), |ui| {
+            let pal = dtheme::palette();
+            egui::CentralPanel::default()
+                .frame(dtheme::shell_panel_frame(egui::Margin::ZERO))
+                .show(ui, |ui| {
+                    egui::Frame::new()
+                        .fill(pal.bg_elev1)
+                        .corner_radius(egui::CornerRadius {
+                            nw: metrics::RADIUS_SHEET,
+                            ne: 0,
+                            sw: 0,
+                            se: 0,
+                        })
+                        .stroke(egui::Stroke::new(1.0, pal.border))
+                        .inner_margin(egui::Margin {
+                            left: 1,
+                            top: 1,
+                            right: 0,
+                            bottom: 0,
+                        })
+                        .outer_margin(egui::Margin::ZERO)
+                        .show(ui, |ui| {
+                            ui.set_min_size(ui.available_size());
+                            match self.current_page {
+                                Page::Network => {
+                                    self.network.render(ui, &self.ctx, self.rt.handle());
+                                }
+                                Page::Process => {
+                                    self.process
+                                        .render(ui, &self.ctx, self.rt.handle(), &self.sysmon.events);
+                                }
+                                Page::Autoruns => {
+                                    self.autoruns.render(ui, &self.ctx, self.rt.handle());
+                                }
+                                Page::BrowserForensics => {
+                                    self.browser_forensics.show(ui, &self.ctx, self.rt.handle());
+                                }
+                                Page::Sysmon => {
+                                    self.sysmon.render(ui, &self.ctx, self.rt.handle());
+                                }
+                                Page::Monitor => {
+                                    self.monitor.render(ui, &self.ctx, self.rt.handle());
+                                    if self.monitor.take_nav_settings() {
+                                        self.current_page = Page::Settings;
+                                    }
+                                }
+                                Page::Database => {
+                                    self.database.render(ui, &self.ctx, self.rt.handle());
+                                }
+                                Page::Workspace => {
+                                    self.workspace.render(ui, &self.ctx, self.rt.handle());
+                                }
+                                Page::Settings => {
+                                    self.settings.render(ui, &self.ctx, self.rt.handle());
+                                }
+                            }
+                        });
                 });
+        });
+
+        // 6. P7 独立告警弹窗（eframe viewport 多窗口 + 点击跳页与恢复主窗）
+        self.alert_popup.show(ui.ctx());
+        if let Some(jump) = self.alert_popup.take_jump() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.current_page = jump.page;
+            if !jump.key_field.is_empty() {
+                match jump.page {
+                    Page::Network => self.network.set_search(jump.key_field),
+                    Page::Sysmon => self.sysmon.set_search(jump.key_field),
+                    _ => {}
+                }
+            }
+        }
+
+        // 5b. 消费进程页跨页跳转请求（右键菜单 / 详情 Tab 均可能触发）
+        if let Some(target) = self.process.take_nav_request() {
+            match target {
+                ProcessNavTarget::Network(pid) => {
+                    self.network.set_search(pid.to_string());
+                    self.current_page = Page::Network;
+                }
+                ProcessNavTarget::Sysmon(pid) => {
+                    self.sysmon.set_search(pid.to_string());
+                    self.current_page = Page::Sysmon;
+                }
+                ProcessNavTarget::Autoruns(path) => {
+                    self.autoruns.set_search(path);
+                    self.current_page = Page::Autoruns;
+                }
+                ProcessNavTarget::BrowserForensics => {
+                    self.current_page = Page::BrowserForensics;
+                }
+            }
+        }
+
+        // 6. Startup dialogs (tools check)
+        self.render_tools_check(&ctx);
+
+        // 6b. Exit confirmation dialog (Design v2 统一三段式模态弹窗)
+        if self.exit_confirm_open {
+            let pal = dtheme::palette();
+            let title = rust_i18n::t!("shell.exit-confirm.title");
+            let msg1 = rust_i18n::t!("shell.exit-confirm.msg1");
+            let msg2 = rust_i18n::t!("shell.exit-confirm.msg2");
+            let mut open = self.exit_confirm_open;
+            let mut action = 0u8; // 1 = background, 2 = quit, 3 = cancel
+            dwidgets::show_modal(
+                &ctx,
+                &pal,
+                ModalConfig {
+                    id: "irtool_modal_exit_confirm",
+                    title: title.as_ref(),
+                    icon: Some(Icon::Bell),
+                    icon_color: Some(pal.warning.fg),
+                    width: 420.0,
+                    footer_hint: None,
+                },
+                &mut open,
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(msg1.as_ref())
+                                .font(fonts::body())
+                                .color(pal.fg_primary),
+                        )
+                        .wrap(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(msg2.as_ref())
+                                .font(fonts::table())
+                                .color(pal.fg_secondary),
+                        )
+                        .wrap(),
+                    );
+                },
+                |ui| {
+                    if dwidgets::flat_button(
+                        ui,
+                        None,
+                        rust_i18n::t!("shell.exit-confirm.background").as_ref(),
+                        pal.accent,
+                        pal.accent_hover(),
+                        pal.on_accent,
+                        None,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        action = 1;
+                    }
+                    if dwidgets::flat_button(
+                        ui,
+                        None,
+                        rust_i18n::t!("shell.exit-confirm.quit").as_ref(),
+                        pal.danger.fg,
+                        pal.danger_hover(),
+                        pal.on_accent,
+                        None,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        action = 2;
+                    }
+                    if dwidgets::flat_button(
+                        ui,
+                        None,
+                        rust_i18n::t!("common.cancel").as_ref(),
+                        pal.bg_elev1,
+                        pal.hover,
+                        pal.fg_primary,
+                        Some(pal.border_ctrl),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        action = 3;
+                    }
+                },
+            );
+            self.exit_confirm_open = open;
+            match action {
+                1 => {
+                    self.exit_confirm_open = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+                2 => {
+                    self.exit_confirm_open = false;
+                    self.force_exit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                3 => {
+                    self.exit_confirm_open = false;
+                }
+                _ => {}
+            }
         }
 
         // 7. Request periodic repaint for polling updates
         ctx.request_repaint_after(Duration::from_millis(1000));
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    /// 退出前清理（由 `eframe::App::on_exit` 与纯 CPU 后端共享）。
+    pub fn shutdown(&mut self) {
         tracing::info!("egui frontend exiting");
+        // 持久化已迁移表格状态（列宽/密度/排序）
+        let config_dir = self.ctx.app_dirs.config_dir();
+        self.network.save_table_state(&config_dir);
+        self.sysmon.save_table_state(&config_dir);
+        self.autoruns.save_table_state(&config_dir);
+        self.process.save_table_state(&config_dir);
+        self.database.save_table_state(&config_dir);
+        self.workspace.save_table_state(&config_dir);
+        self.browser_forensics.save_table_state(&config_dir);
         // 重置后台模式，防止下次启动时状态不一致
         let ctx = self.ctx.clone();
         self.rt.block_on(async move {
             let svc = MonitorService { ctx: &ctx };
             let _ = svc.exit_background().await;
         });
+    }
+}
+
+impl eframe::App for IrtoolApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_ui(ui);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // 用壳体底色清屏，替代额外的 LayerId::background 全屏过绘，避免面板缝隙露出默认黑底
+        dtheme::palette().bg_base.to_normalized_gamma_f32()
+    }
+
+    fn on_exit(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -1066,13 +1456,14 @@ fn post_close_to_window() {}
 
 /// 创建系统托盘图标和菜单。
 /// 返回 (TrayIcon, 显示窗口菜单项ID, 退出菜单项ID)。
+/// 注意：菜单文本取启动时语言（托盘菜单无法逐帧刷新）。
 fn create_tray() -> (Option<tray_icon::TrayIcon>, muda::MenuId, muda::MenuId) {
     use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIconBuilder};
 
     let menu = Menu::new();
-    let show_item = MenuItem::new("显示窗口", true, None);
-    let quit_item = MenuItem::new("退出", true, None);
+    let show_item = MenuItem::new(rust_i18n::t!("shell.tray.show").as_ref(), true, None);
+    let quit_item = MenuItem::new(rust_i18n::t!("shell.tray.quit").as_ref(), true, None);
     let sep = PredefinedMenuItem::separator();
     let _ = menu.append(&show_item);
     let _ = menu.append(&sep);
@@ -1082,16 +1473,15 @@ fn create_tray() -> (Option<tray_icon::TrayIcon>, muda::MenuId, muda::MenuId) {
     let quit_id = quit_item.id().clone();
 
     // 加载图标（与窗口图标相同的 PNG）
-    let icon_bytes = include_bytes!("../../irtool-tauri/icons/icon.png");
+    let icon_bytes = include_bytes!("../assets/icon.png");
     let icon = image::load_from_memory(icon_bytes).ok().and_then(|img| {
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
         Icon::from_rgba(rgba.to_vec(), w, h).ok()
     });
 
-    let mut builder = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("IRtool - 应急响应工具");
+    let tooltip = format!("{} - {}", rust_i18n::t!("app.name"), rust_i18n::t!("app.tagline"));
+    let mut builder = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(tooltip);
 
     if let Some(icon) = icon {
         builder = builder.with_icon(icon);

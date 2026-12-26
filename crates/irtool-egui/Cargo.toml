@@ -13,9 +13,12 @@ irtool-net-monitor = { path = "../irtool-net-monitor" }
 irtool-autoruns = { path = "../irtool-autoruns" }
 irtool-browser-forensics = { path = "../irtool-browser-forensics" }
 
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
-egui_extras = "0.31"
-egui = "0.31"
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "wgpu", "accesskit"] }
+egui_extras = { version = "0.36", features = ["svg"] }
+egui = "0.36"
+egui-winit = { version = "0.36", default-features = false, features = ["arboard", "links"] }
+winit = "0.30"
+softbuffer = "0.4"
 
 arboard = "3"
 regex = { workspace = true }
@@ -31,15 +34,26 @@ chrono = { workspace = true }
 parking_lot = "0.12"
 serde = { workspace = true }
 serde_json = { workspace = true }
-webbrowser = "1.2"
+rfd = "0.16"
 
 tray-icon = "0.23"
 muda = "0.19"
 
+rust-i18n = "3"
+
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Threading",
     "Win32_System_Registry",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+egui_kittest = { version = "0.36", features = ["wgpu", "snapshot"] }

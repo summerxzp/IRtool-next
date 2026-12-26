@@ -64,7 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "[E2E] 抓到事件: {} {} | type={:?} | status={} | ext_id={:?}",
                     evt.method, evt.url, evt.resource_type, evt.attribution_status, evt.extension_id
                 );
-                got_events.push(evt);
+                got_events.push(*evt);
                 if got_events.len() >= 3 {
                     break;
                 }

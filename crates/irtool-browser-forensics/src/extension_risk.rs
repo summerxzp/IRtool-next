@@ -79,24 +79,29 @@ impl RiskLevel {
 /// 官方商店域名
 const OFFICIAL_STORE_DOMAINS: &[&str] = &["google.com", "microsoft.com"];
 
+/// 判断 host pattern 是否属于全网广域访问权限（`<all_urls>` / `*://*/*` / `http://*/*` / `https://*/*`）
+fn is_broad_host_pattern(pattern: &str) -> bool {
+    matches!(pattern, "<all_urls>" | "*://*/*" | "http://*/*" | "https://*/*")
+}
+
 /// 风险标注规则
 ///
 /// 基于权限组合和元数据对扩展进行风险标注，不做数值评分。
 pub fn compute_risk_flags(ext: &ExtensionInfo) -> Vec<String> {
     let mut flags = Vec::new();
 
-    // high_privilege_combo: 同时拥有 webRequest + tabs + cookies + <all_urls>
+    // high_privilege_combo: 同时拥有 webRequest + tabs + cookies + 广域 host 权限
     let has_webrequest = ext.permissions.iter().any(|p| p == "webRequest");
     let has_tabs = ext.permissions.iter().any(|p| p == "tabs");
     let has_cookies = ext.permissions.iter().any(|p| p == "cookies");
-    let has_all_urls =
-        ext.host_permissions.iter().any(|p| p == "<all_urls>") || ext.permissions.iter().any(|p| p == "<all_urls>");
+    let has_all_urls = ext.host_permissions.iter().any(|p| is_broad_host_pattern(p))
+        || ext.permissions.iter().any(|p| is_broad_host_pattern(p));
     if has_webrequest && has_tabs && has_cookies && has_all_urls {
         flags.push("high_privilege_combo".to_string());
     }
 
-    // broad_host_access: host_permissions 包含 <all_urls>
-    if ext.host_permissions.iter().any(|p| p == "<all_urls>") {
+    // broad_host_access: host_permissions 或 MV2 permissions 包含广域 host 权限
+    if has_all_urls {
         flags.push("broad_host_access".to_string());
     }
 
@@ -105,8 +110,11 @@ pub fn compute_risk_flags(ext: &ExtensionInfo) -> Vec<String> {
         flags.push("content_script_inject".to_string());
     }
 
-    // side_loaded: install_source 为 side_loaded
-    if ext.install_source.as_deref() == Some("side_loaded") {
+    // side_loaded: 非商店侧载/开发者未打包/命令行/注册表安装
+    if matches!(
+        ext.install_source.as_deref(),
+        Some("side_loaded" | "unpacked" | "command_line" | "external_registry" | "external_pref")
+    ) {
         flags.push("side_loaded".to_string());
     }
 
@@ -149,10 +157,18 @@ pub fn compute_risk_score_with_weights(ext: &ExtensionInfo, weights: &Permission
 
     let mut score: u32 = 0;
 
+    let mut counted_all_urls = false;
+
     // 检查 permissions 数组
     for perm in &ext.permissions {
+        if is_broad_host_pattern(perm) {
+            if !counted_all_urls {
+                score += weights.all_urls;
+                counted_all_urls = true;
+            }
+            continue;
+        }
         match perm.as_str() {
-            "<all_urls>" => score += weights.all_urls,
             "webRequest" => score += weights.web_request,
             "webRequestBlocking" => score += weights.web_request_blocking,
             "cookies" => score += weights.cookies,
@@ -166,8 +182,9 @@ pub fn compute_risk_score_with_weights(ext: &ExtensionInfo, weights: &Permission
 
     // 检查 host_permissions（Manifest V3）
     for host in &ext.host_permissions {
-        if host == "<all_urls>" {
+        if is_broad_host_pattern(host) && !counted_all_urls {
             score += weights.all_urls;
+            counted_all_urls = true;
         }
     }
 
@@ -233,9 +250,18 @@ fn get_or_load_ioc_database() -> &'static Vec<IocEntry> {
     })
 }
 
-/// 检查 update_url 是否属于官方商店
+/// 检查 update_url 是否属于官方商店（按 URL host 校验，防止子串绕过）
 fn is_official_store_url(url: &str) -> bool {
-    OFFICIAL_STORE_DOMAINS.iter().any(|domain| url.contains(domain))
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_lower = host.to_lowercase();
+    OFFICIAL_STORE_DOMAINS
+        .iter()
+        .any(|domain| host_lower == *domain || host_lower.ends_with(&format!(".{}", domain)))
 }
 
 /// 检查安装时间是否在 7 天以内
@@ -415,6 +441,8 @@ mod tests {
     #[test]
     fn is_official_store_url_evil() {
         assert!(!is_official_store_url("https://evil.com/update.crx"));
+        assert!(!is_official_store_url("https://evil.com/?ref=google.com"));
+        assert!(!is_official_store_url("https://fakegoogle.com/update.crx"));
     }
 
     #[test]

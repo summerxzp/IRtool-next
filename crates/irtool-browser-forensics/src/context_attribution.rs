@@ -102,8 +102,7 @@ pub fn attribute_browser_context(
         return empty_evidence_object(domain, ip, process_name, pid, timestamp, browser, "Unknown".to_string());
     }
 
-    // 对每个 Profile 执行关联，合并结果
-    // 优先使用 total_score 最高的 Profile（基于 RecentActivity 评分汇总）
+    // 对每个 Profile 执行关联，优先选择聚合分最高（而非多条无关记录简单叠加）的 Profile
     let mut best_parts: Option<ContextParts> = None;
     let mut best_profile_name = String::new();
     let mut best_total_score = 0u32;
@@ -111,12 +110,8 @@ pub fn attribute_browser_context(
     for profile in &target_profiles {
         let parts = build_context_parts(domain, profile, timestamp);
 
-        // 汇总 RecentActivity 的 score.total 作为 Profile 评分
-        let total_score: u32 = parts
-            .recent_browser_activity
-            .iter()
-            .filter_map(|a| a.score.as_ref().map(|s| s.total))
-            .sum();
+        // 使用各维最大值聚合分，避免多条无关记录简单求和虚高到 Probable
+        let total_score = aggregate_activity_score(&parts.recent_browser_activity).total;
 
         if total_score > best_total_score || best_parts.is_none() {
             best_total_score = total_score;

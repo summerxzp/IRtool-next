@@ -29,7 +29,7 @@ use tracing::{error, info, warn};
 
 use crate::dto::browser_forensics::ExtensionAttributionPayload;
 use crate::event_bus::{AppEvent, EventBus};
-use crate::services::browser_forensics::compute_attribution_level;
+use crate::services::browser_forensics::{compute_attribution_level, get_native_config_filter_domains};
 
 /// 周期校准间隔（秒）
 const CALIBRATE_INTERVAL_SECS: u64 = 60;
@@ -41,29 +41,48 @@ const RECONNECT_BACKOFF_SECS: u64 = 5;
 
 /// 判断 target 类型是否需要 attach。
 ///
-/// 比 `SessionManager::should_attach` 多支持 `background_page`：
-/// Edge 的 MV2 扩展在某些版本下用此类型承载 background 上下文。
+/// 覆盖页面、扩展 SW/BG、跨站 OOPIF iframe、Worker、SharedWorker、Offscreen Document(`other`)。
 fn should_attach_target(target_type: &str) -> bool {
-    matches!(target_type, "page" | "service_worker" | "background_page")
+    matches!(
+        target_type,
+        "page" | "service_worker" | "background_page" | "iframe" | "worker" | "shared_worker" | "other"
+    )
 }
 
 /// 根据 target 类型和扩展 ID 是否存在，推断归因状态。
 ///
-/// - 扩展 SW / background_page 且能提取出 extension_id → `high-confidence`
-/// - page → `page-originated`
-/// - 其他（含扩展 SW 但无法识别 extension_id）→ `browser-owned`
+/// - 任何来自 `chrome-extension://` 的 target（SW/background_page/page/offscreen）→ `high-confidence`
+/// - page / iframe / worker → `page-originated`
+/// - 其他（如站点注册的非扩展 SW）→ `browser-owned`
 fn compute_attribution_status(target_type: &str, extension_id: Option<&String>) -> String {
+    if extension_id.is_some() {
+        return "high-confidence".to_string();
+    }
     match target_type {
-        "service_worker" | "background_page" => {
-            if extension_id.is_some() {
-                "high-confidence".to_string()
-            } else {
-                "browser-owned".to_string()
-            }
-        }
-        "page" => "page-originated".to_string(),
+        "page" | "iframe" | "worker" | "shared_worker" => "page-originated".to_string(),
         _ => "browser-owned".to_string(),
     }
+}
+
+/// 检查 URL 是否命中用户配置的 watch_targets（空列表表示不过滤，全量采集）
+fn matches_watch_domains(url: &str, filter_domains: &[String]) -> bool {
+    if filter_domains.is_empty() {
+        return true;
+    }
+    filter_domains.iter().any(|d| {
+        let d = d.trim();
+        if d.is_empty() {
+            return false;
+        }
+        if let Some(suffix) = d.strip_prefix("*.") {
+            // 通配符 *.bad.net：仅匹配子域名（排除根域本身）
+            irtool_browser_forensics::domain_matches_url(suffix, url)
+                && !url.to_lowercase().contains(&format!("://{}/", suffix.to_lowercase()))
+                && !url.to_lowercase().ends_with(&format!("://{}", suffix.to_lowercase()))
+        } else {
+            irtool_browser_forensics::domain_matches_url(d, url)
+        }
+    })
 }
 
 /// 从 `Network.requestWillBeSent` 事件构造 `ExtensionAttributionPayload`。
@@ -77,27 +96,47 @@ fn build_payload(event: &CdpEvent, target_info: &TargetInfo) -> Result<Extension
     let cdp_req = parse_request_will_be_sent(&event.params)
         .map_err(|e| IrError::Internal(format!("parse cdp request failed: {}", e)))?;
 
-    let extension_id = extract_extension_id(&target_info.url);
+    let initiator_url = cdp_req.effective_initiator_url();
+    // 扩展 ID 可来自 target URL（扩展 SW/background_page）或 initiator URL（Content Script/扩展脚本）
+    let extension_id =
+        extract_extension_id(&target_info.url).or_else(|| initiator_url.as_deref().and_then(extract_extension_id));
     let attribution_status = compute_attribution_status(&target_info.target_type, extension_id.as_ref());
     let level = compute_attribution_level(&attribution_status);
     let resource_type = event.params.get("type").and_then(|v| v.as_str()).map(String::from);
 
-    // CDP 路径无法访问 chrome.management API 获取扩展友好名称，
-    // 用 target_info.url 作为源头标识（如 chrome-extension://<id>/background.js）。
-    // 这样前端能展示请求是由哪个 target（扩展 SW / 页面）发起的。
     let source_label = if extension_id.is_some() {
         Some(target_info.url.clone())
     } else {
         None
     };
 
+    let document_url = if cdp_req.document_url.is_empty() {
+        None
+    } else {
+        Some(cdp_req.document_url.clone())
+    };
+    let tab_url = if matches!(target_info.target_type.as_str(), "page" | "iframe") && !target_info.url.is_empty() {
+        Some(target_info.url.clone())
+    } else {
+        document_url.clone()
+    };
+
+    // 优先使用 CDP wallTime（Unix 秒 → 毫秒），缺失则使用系统当前时间
+    let timestamp = cdp_req
+        .wall_time
+        .filter(|&wt| wt > 1_000_000_000.0)
+        .map(|wt| (wt * 1000.0) as u64)
+        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis() as u64);
+
+    let call_stack = cdp_req.format_call_stack(3);
+
     Ok(ExtensionAttributionPayload {
-        timestamp: chrono::Utc::now().timestamp_millis() as u64,
+        timestamp,
         request_id: cdp_req.request_id,
         url: cdp_req.url,
         method: cdp_req.method,
         resource_type,
-        initiator: cdp_req.initiator.url,
+        initiator: initiator_url,
         attribution_status,
         extension_id,
         extension_name: source_label,
@@ -109,6 +148,16 @@ fn build_payload(event: &CdpEvent, target_info: &TargetInfo) -> Result<Extension
             Some(target_info.title.clone())
         },
         initiator_type: Some(cdp_req.initiator.init_type.clone()),
+        tab_id: None,
+        tab_url,
+        frame_id: None,
+        document_url,
+        redirect_from: cdp_req.redirect_from_url,
+        server_ip: None,
+        call_stack,
+        status_code: None,
+        error_text: None,
+        is_update: false,
     })
 }
 
@@ -178,13 +227,25 @@ async fn selective_attach_with_bg_page(
     })
 }
 
-/// 启用 `Target.setDiscoverTargets`，让浏览器推送 targetCreated/Destroyed 事件。
+/// 启用 `Target.setDiscoverTargets`，让浏览器推送 targetCreated/Destroyed/InfoChanged 事件。
 async fn enable_target_discovery(client: &CdpClient) -> Result<(), CdpError> {
     let mut params = serde_json::Map::new();
     params.insert("discover".to_string(), serde_json::Value::Bool(true));
     client
         .send_command("Target.setDiscoverTargets", serde_json::Value::Object(params))
         .await?;
+    Ok(())
+}
+
+/// 启用 `Target.setAutoAttach`，由浏览器内核同步自动附着新生成的 OOPIF iframe / SW / Worker / Page，
+/// 消除手动 `targetCreated → attachToTarget` 异步竞态导致的短命请求漏抓。
+async fn enable_auto_attach(client: &CdpClient) -> Result<(), CdpError> {
+    let params = serde_json::json!({
+        "autoAttach": true,
+        "waitForDebuggerOnStart": false,
+        "flatten": true
+    });
+    client.send_command("Target.setAutoAttach", params).await?;
     Ok(())
 }
 
@@ -216,10 +277,152 @@ async fn handle_event(event: &CdpEvent, client: &CdpClient, manager: &mut Sessio
             };
             match build_payload(event, target_info) {
                 Ok(payload) => {
-                    event_bus.publish(AppEvent::ExtensionAttribution(payload));
+                    let watch_domains = get_native_config_filter_domains();
+                    if matches_watch_domains(&payload.url, &watch_domains) {
+                        event_bus.publish(AppEvent::ExtensionAttribution(Box::new(payload)));
+                    }
                 }
                 Err(e) => {
                     warn!("build_payload failed: {}", e);
+                }
+            }
+        }
+        "Network.responseReceived" => {
+            let Some(req_id) = event.params.get("requestId").and_then(|v| v.as_str()) else {
+                return;
+            };
+            let Some(resp) = event.params.get("response") else {
+                return;
+            };
+            let url = resp.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let status_code = resp.get("status").and_then(|v| v.as_u64()).map(|c| c as u16);
+            let server_ip = resp
+                .get("remoteIPAddress")
+                .and_then(|v| v.as_str())
+                .map(|ip| ip.trim_matches(['[', ']']).to_string())
+                .filter(|ip| !ip.is_empty());
+            if status_code.is_some() || server_ip.is_some() {
+                event_bus.publish(AppEvent::ExtensionAttribution(Box::new(ExtensionAttributionPayload {
+                    timestamp: chrono::Utc::now().timestamp_millis() as u64,
+                    request_id: req_id.to_string(),
+                    url,
+                    method: String::new(),
+                    resource_type: None,
+                    initiator: None,
+                    attribution_status: "page-originated".to_string(),
+                    extension_id: None,
+                    extension_name: None,
+                    level: irtool_browser_forensics::AttributionLevel::Possible,
+                    target_type: None,
+                    target_title: None,
+                    initiator_type: None,
+                    tab_id: None,
+                    tab_url: None,
+                    frame_id: None,
+                    document_url: None,
+                    redirect_from: None,
+                    server_ip,
+                    call_stack: None,
+                    status_code,
+                    error_text: None,
+                    is_update: true,
+                })));
+            }
+        }
+        "Network.loadingFailed" => {
+            let Some(req_id) = event.params.get("requestId").and_then(|v| v.as_str()) else {
+                return;
+            };
+            let error_text = event
+                .params
+                .get("errorText")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if error_text.is_some() {
+                event_bus.publish(AppEvent::ExtensionAttribution(Box::new(ExtensionAttributionPayload {
+                    timestamp: chrono::Utc::now().timestamp_millis() as u64,
+                    request_id: req_id.to_string(),
+                    url: String::new(),
+                    method: String::new(),
+                    resource_type: None,
+                    initiator: None,
+                    attribution_status: "page-originated".to_string(),
+                    extension_id: None,
+                    extension_name: None,
+                    level: irtool_browser_forensics::AttributionLevel::Possible,
+                    target_type: None,
+                    target_title: None,
+                    initiator_type: None,
+                    tab_id: None,
+                    tab_url: None,
+                    frame_id: None,
+                    document_url: None,
+                    redirect_from: None,
+                    server_ip: None,
+                    call_stack: None,
+                    status_code: None,
+                    error_text,
+                    is_update: true,
+                })));
+            }
+        }
+        "Target.attachedToTarget" => {
+            let Some(sid_str) = event.params.get("sessionId").and_then(|v| v.as_str()) else {
+                return;
+            };
+            let Some(target_info) = event.params.get("targetInfo") else {
+                return;
+            };
+            let target_type = target_info.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(target_id) = target_info.get("targetId").and_then(|v| v.as_str()) else {
+                return;
+            };
+            let sid = SessionId(sid_str.to_string());
+            if !should_attach_target(target_type) {
+                let _ = client.detach_from_target(&sid).await;
+                return;
+            }
+            let info = TargetInfo {
+                target_id: target_id.to_string(),
+                target_type: target_type.to_string(),
+                url: target_info
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                title: target_info
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            };
+            if manager.get(&sid).is_none() && !manager.is_full() {
+                manager.insert(sid.clone(), info.clone());
+                if let Err(e) = client.enable_network(&sid).await {
+                    warn!("attachedToTarget: enable_network {} failed: {}", target_id, e);
+                } else {
+                    info!(
+                        "attachedToTarget: enabled network for {} ({})",
+                        target_id, info.target_type
+                    );
+                }
+            }
+        }
+        "Target.targetInfoChanged" => {
+            if let Some(target_info) = event.params.get("targetInfo") {
+                if let Some(target_id) = target_info.get("targetId").and_then(|v| v.as_str()) {
+                    let url = target_info
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let title = target_info
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    manager.update_target_info(target_id, url, title);
                 }
             }
         }
@@ -385,9 +588,12 @@ async fn run_capture_loop(initial_target: CdpTarget, event_bus: EventBus, mut st
 
         let mut manager = SessionManager::new();
 
-        // 启用 Target.setDiscoverTargets 让浏览器推送 targetCreated/Destroyed 事件
+        // 启用 Target.setDiscoverTargets + Target.setAutoAttach（自动同步附着 OOPIF/SW/Worker）
         if let Err(e) = enable_target_discovery(&client).await {
             warn!("enable_target_discovery failed: {}", e);
+        }
+        if let Err(e) = enable_auto_attach(&client).await {
+            warn!("enable_auto_attach failed (falling back to targetCreated): {}", e);
         }
 
         // 初始 selective_attach（含 background_page）
@@ -514,10 +720,15 @@ mod tests {
     }
 
     #[test]
+    fn should_attach_target_oopif_and_workers() {
+        assert!(should_attach_target("iframe"));
+        assert!(should_attach_target("worker"));
+        assert!(should_attach_target("shared_worker"));
+        assert!(should_attach_target("other"));
+    }
+
+    #[test]
     fn should_not_attach_target_other_types() {
-        assert!(!should_attach_target("iframe"));
-        assert!(!should_attach_target("worker"));
-        assert!(!should_attach_target("shared_worker"));
         assert!(!should_attach_target("browser"));
         assert!(!should_attach_target(""));
     }
@@ -556,7 +767,8 @@ mod tests {
     #[test]
     fn attribution_status_other_types() {
         assert_eq!(compute_attribution_status("browser", None), "browser-owned");
-        assert_eq!(compute_attribution_status("worker", None), "browser-owned");
+        assert_eq!(compute_attribution_status("worker", None), "page-originated");
+        assert_eq!(compute_attribution_status("iframe", None), "page-originated");
     }
 
     // ── build_payload 测试 ─────────────────────────────────────────

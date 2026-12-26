@@ -7,3 +7,4 @@ pub mod process;
 pub mod settings;
 pub mod sysmon;
 pub mod workspace;
+pub mod workspace_rules;

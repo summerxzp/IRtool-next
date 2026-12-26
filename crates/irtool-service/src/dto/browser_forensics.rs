@@ -17,7 +17,8 @@ pub struct NativeQueueMessage {
 /// 从扩展上报的网络请求归因事件
 ///
 /// JS 端（service_worker.js）使用 camelCase 上报：
-/// `requestId` / `attribution.extensionId` / `attribution.extensionName`
+/// `requestId` / `tabId` / `tabUrl` / `tabTitle` / `frameId` / `documentUrl` /
+/// `redirectFrom` / `serverIp` / `attribution.extensionId` / `attribution.extensionName`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttributedWebRequest {
@@ -25,14 +26,42 @@ pub struct AttributedWebRequest {
     pub request_id: String,
     pub url: String,
     pub method: String,
-    /// CDP Network.requestWillBeSent 的 type 字段（Document/XHR/Fetch/WebSocket/...）。
-    /// 旧事件（webRequest 时代）无该字段，用 Option + default 兼容。
+    /// 资源类型（webRequest: main_frame/sub_frame/image/xmlhttprequest/...；CDP: Document/XHR/Fetch/...）
     #[serde(default)]
     pub resource_type: Option<String>,
     pub initiator: Option<String>,
+    /// 发起请求的标签页 ID（webRequest `details.tabId`，-1 表示非标签页上下文如扩展/站点 SW）
+    #[serde(default)]
+    pub tab_id: Option<i64>,
+    /// 发起请求的标签页顶层 URL（通过 `chrome.tabs.get(tabId)` 解析）
+    #[serde(default)]
+    pub tab_url: Option<String>,
+    /// 发起请求的标签页标题
+    #[serde(default)]
+    pub tab_title: Option<String>,
+    /// 发起请求的 Frame ID（0 为顶层主框架，>0 为 iframe）
+    #[serde(default)]
+    pub frame_id: Option<i64>,
+    /// 发起请求的直接文档 URL（`documentUrl` / CDP `documentURL`）
+    #[serde(default)]
+    pub document_url: Option<String>,
+    /// 若由 301/302/307/308 重定向触发，记录上一跳 URL
+    #[serde(default)]
+    pub redirect_from: Option<String>,
+    /// 服务端解析出的真实 IP（`onResponseStarted.ip`，DoH 下关联系统 IP 告警的关键字段）
+    #[serde(default)]
+    pub server_ip: Option<String>,
+    /// HTTP 响应状态码（如 200 / 302 / 404）
+    #[serde(default)]
+    pub status_code: Option<u16>,
+    /// 网络层失败错误文本（如 `net::ERR_NAME_NOT_RESOLVED`）
+    #[serde(default)]
+    pub error_text: Option<String>,
+    /// 是否为针对已上报 `request_id` 的异步响应/错误增量回填
+    #[serde(default)]
+    pub is_update: bool,
     pub attribution: AttributionInfo,
     /// 请求来源 target 信息（page 或 service_worker）。
-    /// 旧事件无该字段，用 Option + default 兼容。
     #[serde(default)]
     pub source_target: Option<SourceTarget>,
 }
@@ -88,34 +117,61 @@ pub struct BrowserMaliciousConnectionPayload {
     pub alert_id: String,
 }
 
-/// Helper Extension 上报的归因网络请求事件（发布到 EventBus）
+/// Helper Extension / CDP 上报的归因网络请求事件（发布到 EventBus）
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct ExtensionAttributionPayload {
     pub timestamp: u64,
     pub request_id: String,
     pub url: String,
     pub method: String,
-    /// CDP 资源类型（Document/XHR/Fetch/WebSocket/...）。旧事件可能为 None。
+    /// 资源类型（webRequest 或 CDP type）
     #[serde(default)]
     pub resource_type: Option<String>,
     pub initiator: Option<String>,
     pub attribution_status: String,
     pub extension_id: Option<String>,
     pub extension_name: Option<String>,
-    /// P1.2: Helper Extension 自报归因置信度（matched → Confirmed）
+    /// 归因置信度（high-confidence/matched → Confirmed）
     pub level: AttributionLevel,
-    /// CDP 路径独有：发起请求的 target 类型（page/service_worker/background_page）。
-    /// webRequest 路径无此信息，为 None。
+    /// CDP 路径独有：发起请求的 target 类型（page/service_worker/background_page/iframe/worker）。
     #[serde(default)]
     pub target_type: Option<String>,
-    /// CDP 路径独有：target 标题（页面标题或扩展名）。
-    /// webRequest 路径无此信息，为 None。
+    /// 来源标签页或 target 标题
     #[serde(default)]
     pub target_title: Option<String>,
     /// CDP initiator 类型（parser/script/redirect/preload/preflight/other）。
-    /// webRequest 路径无此字段，为 None。
     #[serde(default)]
     pub initiator_type: Option<String>,
+    /// 来源标签页 ID（Helper Extension `details.tabId`）
+    #[serde(default)]
+    pub tab_id: Option<i64>,
+    /// 来源标签页 URL（Helper Extension `tab.url` 或 CDP page target URL）
+    #[serde(default)]
+    pub tab_url: Option<String>,
+    /// 来源 Frame ID（0 为顶层页，>0 为 iframe）
+    #[serde(default)]
+    pub frame_id: Option<i64>,
+    /// 直接发起文档 URL（iframe URL 或页面 URL）
+    #[serde(default)]
+    pub document_url: Option<String>,
+    /// 若经 30x 重定向到达，记录上一跳 URL
+    #[serde(default)]
+    pub redirect_from: Option<String>,
+    /// 服务端真实 IP（Helper Extension `onResponseStarted.ip` 或 NetLog 解析）
+    #[serde(default)]
+    pub server_ip: Option<String>,
+    /// CDP JS 调用栈摘要（前 3 帧 `fn @ url:line`）或 NetLog 标记（DoH / Prefetch）
+    #[serde(default)]
+    pub call_stack: Option<String>,
+    /// HTTP 响应状态码（200 / 302 / 404 等）
+    #[serde(default)]
+    pub status_code: Option<u16>,
+    /// 请求错误原因（如 `net::ERR_NAME_NOT_RESOLVED`）
+    #[serde(default)]
+    pub error_text: Option<String>,
+    /// 是否为针对既有 `request_id` 的状态码/远端 IP 增量回填事件
+    #[serde(default)]
+    pub is_update: bool,
 }
 
 /// 扫描请求参数

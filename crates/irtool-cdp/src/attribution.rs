@@ -52,11 +52,13 @@ fn url_to_hostname(url: &str) -> Option<String> {
 /// 例如 target="evil.com" 匹配 hostname="evil.com" 或 "sub.evil.com"，
 /// **不匹配** "notevil.com"（避免子串陷阱）
 fn hostname_matches_domain(hostname: &str, target: &str) -> bool {
-    if hostname == target {
+    let h = hostname.to_lowercase();
+    let t = target.to_lowercase();
+    if h == t {
         return true;
     }
-    let suffix = format!(".{}", target);
-    hostname.ends_with(&suffix)
+    let suffix = format!(".{}", t);
+    h.ends_with(&suffix)
 }
 
 /// 判断 CDP request 是否匹配恶意连接（domain + 时间窗）
@@ -80,7 +82,7 @@ pub fn match_cdp_to_malicious(
     if !hostname_matches_domain(&hostname, malicious_domain) {
         return false;
     }
-    let time_diff = (cdp_req.timestamp - malicious_timestamp_secs).abs();
+    let time_diff = (cdp_req.event_epoch_secs() - malicious_timestamp_secs).abs();
     time_diff <= time_window_secs
 }
 
@@ -165,6 +167,8 @@ mod tests {
             frame_id: "frame-1".to_string(),
             loader_id: "loader-1".to_string(),
             timestamp,
+            wall_time: Some(timestamp),
+            redirect_from_url: None,
         }
     }
 
@@ -386,5 +390,14 @@ mod tests {
     #[test]
     fn extract_extension_id_empty_string() {
         assert_eq!(extract_extension_id(""), None);
+    }
+
+    #[test]
+    fn match_cdp_uses_wall_time_not_monotonic_timestamp() {
+        // 真实 CDP 场景：timestamp 是单调时钟（如 123.45s），wallTime 是 Unix 纪元秒（如 1750000000.5）
+        let mut req = make_cdp_request("https://evil.com/beacon", "https://forum.test/post", 123.45);
+        req.wall_time = Some(1_750_000_000.5);
+        assert!(match_cdp_to_malicious(&req, "evil.com", 1_750_000_002.0, 5.0));
+        assert!(!match_cdp_to_malicious(&req, "evil.com", 1_750_000_020.0, 5.0));
     }
 }

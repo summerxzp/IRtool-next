@@ -34,8 +34,8 @@ pub struct SessionManager {
     limit: usize,
 }
 
-/// 默认会话上限
-pub const DEFAULT_SESSION_LIMIT: usize = 20;
+/// 默认会话上限（覆盖多标签页 + 跨站 OOPIF iframe + 扩展 SW）
+pub const DEFAULT_SESSION_LIMIT: usize = 64;
 
 impl SessionManager {
     pub fn new() -> Self {
@@ -83,9 +83,28 @@ impl SessionManager {
         self.sessions.get(session_id)
     }
 
-    /// 判断 target 类型是否应该 Attach（只 page/service_worker）
+    /// 查询会话对应的 TargetInfo（可变引用，用于 `Target.targetInfoChanged` 刷新 URL/Title）
+    pub fn get_mut(&mut self, session_id: &SessionId) -> Option<&mut TargetInfo> {
+        self.sessions.get_mut(session_id)
+    }
+
+    /// 按 target_id 更新已附着会话的 URL/Title
+    pub fn update_target_info(&mut self, target_id: &str, url: String, title: String) {
+        for info in self.sessions.values_mut() {
+            if info.target_id == target_id {
+                info.url = url;
+                info.title = title;
+                break;
+            }
+        }
+    }
+
+    /// 判断 target 类型是否应该 Attach（覆盖页面、扩展 SW/BG、跨站 OOPIF iframe、Worker、Offscreen）
     pub fn should_attach(target_type: &str) -> bool {
-        target_type == "page" || target_type == "service_worker"
+        matches!(
+            target_type,
+            "page" | "service_worker" | "background_page" | "iframe" | "worker" | "shared_worker" | "other"
+        )
     }
 
     /// 清空所有会话
@@ -113,16 +132,18 @@ mod tests {
     }
 
     #[test]
-    fn should_attach_page_and_service_worker() {
+    fn should_attach_page_sw_and_oopif_targets() {
         assert!(SessionManager::should_attach("page"));
         assert!(SessionManager::should_attach("service_worker"));
+        assert!(SessionManager::should_attach("background_page"));
+        assert!(SessionManager::should_attach("iframe"));
+        assert!(SessionManager::should_attach("worker"));
+        assert!(SessionManager::should_attach("shared_worker"));
+        assert!(SessionManager::should_attach("other"));
     }
 
     #[test]
-    fn should_not_attach_iframe_or_worker() {
-        assert!(!SessionManager::should_attach("iframe"));
-        assert!(!SessionManager::should_attach("worker"));
-        assert!(!SessionManager::should_attach("shared_worker"));
+    fn should_not_attach_browser_or_empty() {
         assert!(!SessionManager::should_attach("browser"));
         assert!(!SessionManager::should_attach(""));
     }

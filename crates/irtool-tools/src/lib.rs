@@ -151,7 +151,10 @@ fn verify_extracted_exes(tool_dir: &Path, manifest: &ToolManifest) -> Result<(),
         for file_name in &manifest.files {
             let exe_path = tool_dir.join(file_name);
             if !exe_path.exists() {
-                continue;
+                return Err(IrError::Internal(format!(
+                    "解压后未找到预期文件: {}（请检查压缩包内容）",
+                    file_name
+                )));
             }
             verify_authenticode(&exe_path, expected_signer)?;
         }
@@ -413,32 +416,101 @@ fn verify_sha256(path: &Path, expected: &str) -> Result<(), IrError> {
 }
 
 /// Extract specific files from a zip archive to a target directory.
+/// Matches entry filenames case-insensitively (e.g., official Sysmon.zip uses `sysmon64.exe`
+/// while manifest declares `Sysmon64.exe`) and fails if any expected file is missing.
 fn extract_zip(zip_path: &Path, dest_dir: &Path, wanted_files: &[String]) -> Result<(), IrError> {
     let file = std::fs::File::open(zip_path).map_err(|e| IrError::Internal(format!("打开 ZIP 失败: {}", e)))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| IrError::Internal(format!("解析 ZIP 失败: {}", e)))?;
 
-    let wanted_set: std::collections::HashSet<&str> = wanted_files.iter().map(|s| s.as_str()).collect();
+    let wanted_map: std::collections::HashMap<String, &str> = wanted_files
+        .iter()
+        .map(|s| (s.to_ascii_lowercase(), s.as_str()))
+        .collect();
+    let mut extracted: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| IrError::Internal(format!("读取 ZIP 条目失败: {}", e)))?;
 
-        let name = entry.name().to_string();
-        let file_name = Path::new(&name).file_name().and_then(|n| n.to_str()).unwrap_or("");
-
-        if !wanted_set.contains(file_name) {
+        if entry.is_dir() {
             continue;
         }
 
-        let out_path = dest_dir.join(file_name);
+        let name = entry
+            .name()
+            .map_err(|e| IrError::Internal(format!("读取 ZIP 条目名失败: {}", e)))?
+            .into_owned();
+        let file_name = Path::new(&name).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let lower = file_name.to_ascii_lowercase();
+
+        let Some(&canonical_name) = wanted_map.get(&lower) else {
+            continue;
+        };
+
+        let out_path = dest_dir.join(canonical_name);
         let mut out_file = std::fs::File::create(&out_path)
             .map_err(|e| IrError::Internal(format!("创建文件 {:?} 失败: {}", out_path, e)))?;
         std::io::copy(&mut entry, &mut out_file)
-            .map_err(|e| IrError::Internal(format!("解压 {:?} 失败: {}", file_name, e)))?;
+            .map_err(|e| IrError::Internal(format!("解压 {:?} 失败: {}", canonical_name, e)))?;
 
-        tracing::info!("已解压: {}", file_name);
+        extracted.insert(lower);
+        tracing::info!("已解压: {} (源条目: {})", canonical_name, file_name);
+    }
+
+    let missing: Vec<&str> = wanted_files
+        .iter()
+        .filter(|f| !extracted.contains(&f.to_ascii_lowercase()))
+        .map(|s| s.as_str())
+        .collect();
+    if !missing.is_empty() {
+        return Err(IrError::Internal(format!(
+            "ZIP 中未找到预期文件: {}",
+            missing.join(", ")
+        )));
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn extract_zip_matches_case_insensitively_and_rejects_missing() {
+        let tmp = std::env::temp_dir().join(format!("irtool_extract_zip_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let zip_path = tmp.join("Sysmon.zip");
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("sysmon64.exe", opts).unwrap();
+            zw.write_all(b"dummy-sysmon-binary").unwrap();
+            zw.start_file("Eula.txt", opts).unwrap();
+            zw.write_all(b"eula").unwrap();
+            zw.finish().unwrap();
+        }
+
+        // Case-insensitive match: manifest asks for Sysmon64.exe, zip contains sysmon64.exe
+        let dest = tmp.join("out_ok");
+        std::fs::create_dir_all(&dest).unwrap();
+        extract_zip(&zip_path, &dest, &["Sysmon64.exe".to_string()]).expect("case-insensitive extract should succeed");
+        assert_eq!(
+            std::fs::read(dest.join("Sysmon64.exe")).unwrap(),
+            b"dummy-sysmon-binary"
+        );
+
+        // Missing expected file must return Err instead of silent Ok
+        let dest_err = tmp.join("out_err");
+        std::fs::create_dir_all(&dest_err).unwrap();
+        let err = extract_zip(&zip_path, &dest_err, &["NonExistent.exe".to_string()]).unwrap_err();
+        assert!(err.to_string().contains("NonExistent.exe"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
