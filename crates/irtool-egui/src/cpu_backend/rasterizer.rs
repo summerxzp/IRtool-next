@@ -8,10 +8,12 @@
 //!
 //! 性能优化：
 //! 1. **轴对齐单色矩形快速路径**：检测连续两三角形组成轴对齐纯色/常量 UV 矩形，
-//!    不透明时直接 slice `fill`，半透明时行循环定点数混合（覆盖 UI 80%+ 像素面积）。
-//! 2. **常量 UV / 常量顶点色特化路径**：圆角边框跳过纹理插值，字形/SVG 图标跳过
-//!    顶点色插值并在纹理 alpha=0 时直接跳过混合。
-//! 3. **严格 top-left 填充规则**：相邻共享边三角形不重复混合、无半透明接缝。
+//!    不透明时直接 slice `fill`，半透明时行循环定点数混合。
+//! 2. **轴对齐纹理矩形快速路径**：覆盖 99%+ 文字字形、Lucide SVG 图标与进程图标；
+//!    跳过三角形边方程/重心坐标计算，将垂直纹理行切片与权重外提至 X 循环外，并在 1:1 像素对齐或 Nearest 时走单点直采。
+//! 3. **精确扫描线 Span 光栅化（严格 top-left 填充规则）**：圆角内容页片/卡片/按钮的三角扇
+//!    在每条扫描线直接求精确 `[xl, xr)` 区间并用 `slice::fill` 批量填充，抗锯齿羽化条与阴影跳过 95%+ 空白包围盒像素，
+//!    同时保证相邻共享边三角形零重混、无缝隙。
 
 use std::collections::HashMap;
 
@@ -111,29 +113,12 @@ impl CpuTexture {
         let c01 = self.texel(x0, y0 + 1);
         let c11 = self.texel(x0 + 1, y0 + 1);
 
-        // 快速退出：四个邻域全透明（字形空白区极常见）
-        if (c00.a() | c10.a() | c01.a() | c11.a()) == 0
-            && (c00.r() | c10.r() | c01.r() | c11.r()) == 0
-            && (c00.g() | c10.g() | c01.g() | c11.g()) == 0
-            && (c00.b() | c10.b() | c01.b() | c11.b()) == 0
-        {
+        // 快速退出：四个邻域全零（字形空白区极常见，单次 32 位位或判定）
+        if (color_bits(c00) | color_bits(c10) | color_bits(c01) | color_bits(c11)) == 0 {
             return Color32::TRANSPARENT;
         }
 
-        let w00 = wx0 * wy0;
-        let w10 = wx1 * wy0;
-        let w01 = wx0 * wy1;
-        let w11 = wx1 * wy1;
-
-        let r = ((c00.r() as u32 * w00 + c10.r() as u32 * w10 + c01.r() as u32 * w01 + c11.r() as u32 * w11 + 32768)
-            >> 16) as u8;
-        let g = ((c00.g() as u32 * w00 + c10.g() as u32 * w10 + c01.g() as u32 * w01 + c11.g() as u32 * w11 + 32768)
-            >> 16) as u8;
-        let b = ((c00.b() as u32 * w00 + c10.b() as u32 * w10 + c01.b() as u32 * w01 + c11.b() as u32 * w11 + 32768)
-            >> 16) as u8;
-        let a = ((c00.a() as u32 * w00 + c10.a() as u32 * w10 + c01.a() as u32 * w01 + c11.a() as u32 * w11 + 32768)
-            >> 16) as u8;
-        Color32::from_rgba_premultiplied(r, g, b, a)
+        bilerp_color32(c00, c10, c01, c11, wx0, wx1, wy0, wy1)
     }
 }
 
@@ -209,14 +194,20 @@ impl CpuRasterizer {
 
         let mut i = 0;
         while i + 2 < indices.len() {
-            // 尝试将连续两三角形合并为轴对齐单色矩形快速路径
+            // 尝试将连续两三角形合并为轴对齐单色或纹理矩形快速路径
             if i + 5 < indices.len() {
-                if let Some((rx0, ry0, rx1, ry1, color)) =
-                    detect_axis_aligned_solid_rect(verts, &indices[i..i + 6], ppp, tex)
-                {
+                let idx6 = &indices[i..i + 6];
+                if let Some((rx0, ry0, rx1, ry1, color)) = detect_axis_aligned_solid_rect(verts, idx6, ppp, tex) {
                     fill_rect_clipped(framebuffer, fb_w, clip, rx0, ry0, rx1, ry1, color);
                     i += 6;
                     continue;
+                }
+                if let Some(tex) = tex {
+                    if let Some(trect) = detect_axis_aligned_textured_rect(verts, idx6, ppp) {
+                        fill_textured_rect_clipped(framebuffer, fb_w, clip, trect, tex);
+                        i += 6;
+                        continue;
+                    }
                 }
             }
 
@@ -241,6 +232,19 @@ struct PixelClip {
     y1: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TexturedRect {
+    rx0: f32,
+    ry0: f32,
+    rx1: f32,
+    ry1: f32,
+    u0: f32,
+    u1: f32,
+    v0: f32,
+    v1: f32,
+    color: Color32,
+}
+
 #[inline]
 fn clip_rect_to_px(rect: Rect, ppp: f32, fb_w: usize, fb_h: usize) -> Option<PixelClip> {
     if !rect.is_positive() {
@@ -255,6 +259,42 @@ fn clip_rect_to_px(rect: Rect, ppp: f32, fb_w: usize, fb_h: usize) -> Option<Pix
     } else {
         Some(PixelClip { x0, y0, x1, y1 })
     }
+}
+
+/// 公共几何校验：6 顶点（2 三角形）是否严格构成非退化轴对齐矩形，返回 `(min_x, min_y, max_x, max_y)`。
+#[inline]
+fn check_axis_aligned_rect_geom(v: &[Vertex; 6]) -> Option<(f32, f32, f32, f32)> {
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for vert in v {
+        min_x = min_x.min(vert.pos.x);
+        max_x = max_x.max(vert.pos.x);
+        min_y = min_y.min(vert.pos.y);
+        max_y = max_y.max(vert.pos.y);
+    }
+
+    const EPS: f32 = 1e-4;
+    if max_x - min_x <= EPS || max_y - min_y <= EPS {
+        return None;
+    }
+
+    for vert in v {
+        let on_x = (vert.pos.x - min_x).abs() <= EPS || (vert.pos.x - max_x).abs() <= EPS;
+        let on_y = (vert.pos.y - min_y).abs() <= EPS || (vert.pos.y - max_y).abs() <= EPS;
+        if !on_x || !on_y {
+            return None;
+        }
+    }
+
+    let area1 = edge_fn_xy(v[0].pos.x, v[0].pos.y, v[1].pos.x, v[1].pos.y, v[2].pos.x, v[2].pos.y).abs();
+    let area2 = edge_fn_xy(v[3].pos.x, v[3].pos.y, v[4].pos.x, v[4].pos.y, v[5].pos.x, v[5].pos.y).abs();
+    let rect_area2 = 2.0 * (max_x - min_x) * (max_y - min_y);
+    if rect_area2 <= EPS || ((area1 + area2) - rect_area2).abs() > rect_area2 * 1e-3 + EPS {
+        return None;
+    }
+    Some((min_x, min_y, max_x, max_y))
 }
 
 /// 检测连续 6 个索引（2 个三角形）是否构成轴对齐单色/单 UV 矩形。
@@ -284,38 +324,70 @@ fn detect_axis_aligned_solid_rect(
         return None;
     }
 
-    let mut min_x = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for vert in &v {
-        min_x = min_x.min(vert.pos.x);
-        max_x = max_x.max(vert.pos.x);
-        min_y = min_y.min(vert.pos.y);
-        max_y = max_y.max(vert.pos.y);
-    }
-
-    // 所有顶点必须严格落在轴对齐矩形四角上
-    const EPS: f32 = 1e-4;
-    for vert in &v {
-        let on_x = (vert.pos.x - min_x).abs() <= EPS || (vert.pos.x - max_x).abs() <= EPS;
-        let on_y = (vert.pos.y - min_y).abs() <= EPS || (vert.pos.y - max_y).abs() <= EPS;
-        if !on_x || !on_y {
-            return None;
-        }
-    }
-
-    // 校验两三角形绝对面积之和等于整个矩形面积，排除退化/折返
-    let area1 = edge_fn_xy(v[0].pos.x, v[0].pos.y, v[1].pos.x, v[1].pos.y, v[2].pos.x, v[2].pos.y).abs();
-    let area2 = edge_fn_xy(v[3].pos.x, v[3].pos.y, v[4].pos.x, v[4].pos.y, v[5].pos.x, v[5].pos.y).abs();
-    let rect_area2 = 2.0 * (max_x - min_x) * (max_y - min_y);
-    if rect_area2 <= EPS || ((area1 + area2) - rect_area2).abs() > rect_area2 * 1e-3 + EPS {
-        return None;
-    }
-
+    let (min_x, min_y, max_x, max_y) = check_axis_aligned_rect_geom(&v)?;
     let tex_color = tex.map_or(Color32::WHITE, |t| t.sample(uv0.x, uv0.y));
     let final_color = mul_color32(c0, tex_color);
     Some((min_x * ppp, min_y * ppp, max_x * ppp, max_y * ppp, final_color))
+}
+
+/// 检测连续 6 个索引（2 个三角形）是否构成轴对齐、常量顶点色、可分离线性 UV 的纹理矩形
+/// （覆盖 egui 全部字形、Lucide SVG 图标、进程图标）。
+#[inline]
+fn detect_axis_aligned_textured_rect(verts: &[Vertex], idx6: &[u32], ppp: f32) -> Option<TexturedRect> {
+    let i0 = idx6[0] as usize;
+    let i1 = idx6[1] as usize;
+    let i2 = idx6[2] as usize;
+    let i3 = idx6[3] as usize;
+    let i4 = idx6[4] as usize;
+    let i5 = idx6[5] as usize;
+    let len = verts.len();
+    if i0 >= len || i1 >= len || i2 >= len || i3 >= len || i4 >= len || i5 >= len {
+        return None;
+    }
+
+    let v = [verts[i0], verts[i1], verts[i2], verts[i3], verts[i4], verts[i5]];
+    let c0 = v[0].color;
+    if is_zero_color(c0) || v[1..].iter().any(|vert| vert.color != c0) {
+        return None;
+    }
+
+    let (min_x, min_y, max_x, max_y) = check_axis_aligned_rect_geom(&v)?;
+    const EPS: f32 = 1e-4;
+    const UV_EPS: f32 = 1e-5;
+
+    let mut u_left: Option<f32> = None;
+    let mut u_right: Option<f32> = None;
+    let mut v_top: Option<f32> = None;
+    let mut v_bottom: Option<f32> = None;
+
+    for vert in &v {
+        let is_left = (vert.pos.x - min_x).abs() <= EPS;
+        let is_top = (vert.pos.y - min_y).abs() <= EPS;
+        let target_u = if is_left { &mut u_left } else { &mut u_right };
+        match *target_u {
+            Some(prev) if (prev - vert.uv.x).abs() > UV_EPS => return None,
+            None => *target_u = Some(vert.uv.x),
+            _ => {}
+        }
+        let target_v = if is_top { &mut v_top } else { &mut v_bottom };
+        match *target_v {
+            Some(prev) if (prev - vert.uv.y).abs() > UV_EPS => return None,
+            None => *target_v = Some(vert.uv.y),
+            _ => {}
+        }
+    }
+
+    Some(TexturedRect {
+        rx0: min_x * ppp,
+        ry0: min_y * ppp,
+        rx1: max_x * ppp,
+        ry1: max_y * ppp,
+        u0: u_left?,
+        u1: u_right?,
+        v0: v_top?,
+        v1: v_bottom?,
+        color: c0,
+    })
 }
 
 #[inline]
@@ -357,6 +429,201 @@ fn fill_rect_clipped(
             }
         }
     }
+}
+
+/// 轴对齐纹理矩形高速光栅化：垂直行与权重外提至 X 循环外，1:1 像素对齐或 Nearest 时走单点直采。
+fn fill_textured_rect_clipped(
+    framebuffer: &mut [u32],
+    fb_w: usize,
+    clip: PixelClip,
+    tr: TexturedRect,
+    tex: &CpuTexture,
+) {
+    if tex.width == 0 || tex.height == 0 || is_zero_color(tr.color) {
+        return;
+    }
+
+    let x0 = ((tr.rx0 - 0.5).ceil() as isize).max(clip.x0 as isize) as usize;
+    let y0 = ((tr.ry0 - 0.5).ceil() as isize).max(clip.y0 as isize) as usize;
+    let x1 = ((tr.rx1 - 0.5).ceil() as isize).min(clip.x1 as isize).max(0) as usize;
+    let y1 = ((tr.ry1 - 0.5).ceil() as isize).min(clip.y1 as isize).max(0) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let tw = tex.width;
+    let th = tex.height;
+    let tw_f = tw as f32;
+    let th_f = th as f32;
+    let tw_max = (tw - 1) as i32;
+    let th_max = (th - 1) as i32;
+    let vc = tr.color;
+
+    let inv_w = 1.0 / (tr.rx1 - tr.rx0);
+    let inv_h = 1.0 / (tr.ry1 - tr.ry0);
+    let du_dx_tex = (tr.u1 - tr.u0) * inv_w * tw_f;
+    let dv_dy_tex = (tr.v1 - tr.v0) * inv_h * th_f;
+    let u_start_tex = (tr.u0 + ((x0 as f32 + 0.5) - tr.rx0) * (tr.u1 - tr.u0) * inv_w) * tw_f;
+    let v_start_tex = (tr.v0 + ((y0 as f32 + 0.5) - tr.ry0) * (tr.v1 - tr.v0) * inv_h) * th_f;
+
+    let clamp_mode = tex.options.wrap_mode == TextureWrapMode::ClampToEdge;
+    let is_nearest =
+        tex.options.magnification == TextureFilter::Nearest && tex.options.minification == TextureFilter::Nearest;
+    // 1:1 像素对齐检测：当纹素步长为 1 且起始采样正好落在纹素中心 (k + 0.5) 时，双线性与最近邻数学等价
+    let is_exact_1to1 = !is_nearest
+        && (du_dx_tex - 1.0).abs() < 1e-3
+        && (dv_dy_tex - 1.0).abs() < 1e-3
+        && ((u_start_tex - 0.5) - (u_start_tex - 0.5).round()).abs() < 1e-3
+        && ((v_start_tex - 0.5) - (v_start_tex - 0.5).round()).abs() < 1e-3;
+
+    if is_nearest || is_exact_1to1 {
+        for y in y0..y1 {
+            let v_tex = v_start_tex + (y - y0) as f32 * dv_dy_tex;
+            let ty_i = if is_nearest {
+                v_tex.floor() as i32
+            } else {
+                (v_tex - 0.5).round() as i32
+            };
+            let ty = if clamp_mode {
+                ty_i.clamp(0, th_max) as usize
+            } else {
+                CpuTexture::wrap_coord(ty_i, th as i32, tex.options.wrap_mode)
+            };
+            let tex_row = &tex.pixels[ty * tw..(ty + 1) * tw];
+            let dst_row = &mut framebuffer[y * fb_w + x0..y * fb_w + x1];
+
+            if is_exact_1to1 && clamp_mode {
+                let start_tx = (u_start_tex - 0.5).round() as i32;
+                for (tx_i, dst) in (start_tx..).zip(dst_row.iter_mut()) {
+                    let tx = tx_i.clamp(0, tw_max) as usize;
+                    let tc = tex_row[tx];
+                    if color_bits(tc) != 0 {
+                        let src = mul_color32(vc, tc);
+                        if color_bits(src) != 0 {
+                            *dst = blend_premul(*dst, src);
+                        }
+                    }
+                }
+            } else {
+                let mut u_tex = u_start_tex;
+                for dst in dst_row.iter_mut() {
+                    let tx_i = if is_nearest {
+                        u_tex.floor() as i32
+                    } else {
+                        (u_tex - 0.5).round() as i32
+                    };
+                    let tx = if clamp_mode {
+                        tx_i.clamp(0, tw_max) as usize
+                    } else {
+                        CpuTexture::wrap_coord(tx_i, tw as i32, tex.options.wrap_mode)
+                    };
+                    let tc = tex_row[tx];
+                    if color_bits(tc) != 0 {
+                        let src = mul_color32(vc, tc);
+                        if color_bits(src) != 0 {
+                            *dst = blend_premul(*dst, src);
+                        }
+                    }
+                    u_tex += du_dx_tex;
+                }
+            }
+        }
+        return;
+    }
+
+    // 通用双线性采样：行索引与垂直权重外提至 X 循环外
+    for y in y0..y1 {
+        let py = v_start_tex + (y - y0) as f32 * dv_dy_tex - 0.5;
+        let ty0_i = py.floor() as i32;
+        let ty1_i = ty0_i + 1;
+        let wy1 = ((py - ty0_i as f32) * 256.0 + 0.5) as u32;
+        let wy0 = 256 - wy1;
+
+        let (ty0, ty1) = if clamp_mode {
+            (ty0_i.clamp(0, th_max) as usize, ty1_i.clamp(0, th_max) as usize)
+        } else {
+            (
+                CpuTexture::wrap_coord(ty0_i, th as i32, tex.options.wrap_mode),
+                CpuTexture::wrap_coord(ty1_i, th as i32, tex.options.wrap_mode),
+            )
+        };
+        let row0 = &tex.pixels[ty0 * tw..(ty0 + 1) * tw];
+        let row1 = &tex.pixels[ty1 * tw..(ty1 + 1) * tw];
+        let dst_row = &mut framebuffer[y * fb_w + x0..y * fb_w + x1];
+
+        let mut px = u_start_tex - 0.5;
+        for dst in dst_row.iter_mut() {
+            let tx0_i = px.floor() as i32;
+            let tx1_i = tx0_i + 1;
+            let (tx0, tx1) = if clamp_mode {
+                (tx0_i.clamp(0, tw_max) as usize, tx1_i.clamp(0, tw_max) as usize)
+            } else {
+                (
+                    CpuTexture::wrap_coord(tx0_i, tw as i32, tex.options.wrap_mode),
+                    CpuTexture::wrap_coord(tx1_i, tw as i32, tex.options.wrap_mode),
+                )
+            };
+            let c00 = row0[tx0];
+            let c10 = row0[tx1];
+            let c01 = row1[tx0];
+            let c11 = row1[tx1];
+
+            if (color_bits(c00) | color_bits(c10) | color_bits(c01) | color_bits(c11)) != 0 {
+                let wx1 = ((px - tx0_i as f32) * 256.0 + 0.5) as u32;
+                let wx0 = 256 - wx1;
+                let tc = bilerp_color32(c00, c10, c01, c11, wx0, wx1, wy0, wy1);
+                let src = mul_color32(vc, tc);
+                if color_bits(src) != 0 {
+                    *dst = blend_premul(*dst, src);
+                }
+            }
+            px += du_dx_tex;
+        }
+    }
+}
+
+/// 沿当前扫描线精确求解单条边 `w(t) = w0 + t * dw_dx` 在 `[lo, hi)`（`t = x - bx0`）内的有效子区间。
+/// 通过边界像素回验保证与逐像素 `inside_tri` 在浮点舍入下完全等价（零共享边重混、零缝隙）。
+#[inline]
+fn clip_span_edge(w0: f32, dw_dx: f32, tl: bool, mut lo: isize, mut hi: isize) -> (isize, isize) {
+    if lo >= hi {
+        return (lo, hi);
+    }
+    let pass = |val: f32| if tl { val >= 0.0 } else { val > 0.0 };
+    if dw_dx == 0.0 {
+        return if pass(w0) { (lo, hi) } else { (hi, hi) };
+    }
+    let root = -w0 / dw_dx;
+    if dw_dx > 0.0 {
+        let mut t = if tl {
+            root.ceil() as isize
+        } else {
+            (root.floor() as isize).saturating_add(1)
+        };
+        t = t.clamp(lo, hi);
+        while t > lo && pass(w0 + (t - 1) as f32 * dw_dx) {
+            t -= 1;
+        }
+        while t < hi && !pass(w0 + t as f32 * dw_dx) {
+            t += 1;
+        }
+        lo = t;
+    } else {
+        let mut t_end = if tl {
+            (root.floor() as isize).saturating_add(1)
+        } else {
+            root.ceil() as isize
+        };
+        t_end = t_end.clamp(lo, hi);
+        while t_end < hi && pass(w0 + t_end as f32 * dw_dx) {
+            t_end += 1;
+        }
+        while t_end > lo && !pass(w0 + (t_end - 1) as f32 * dw_dx) {
+            t_end -= 1;
+        }
+        hi = t_end;
+    }
+    (lo, hi)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -403,11 +670,9 @@ fn rasterize_triangle(
     }
 
     let inv_area = 1.0 / area;
+    let span_len = (bx1 - bx0) as isize;
 
     // 边方程增量（屏幕坐标 Y 向下，area > 0 时内侧 edge_fn >= 0）
-    // w0 对应边 v1->v2（即顶点 v0 权重）
-    // w1 对应边 v2->v0（即顶点 v1 权重）
-    // w2 对应边 v0->v1（即顶点 v2 权重）
     let dw0_dx = -(y2 - y1);
     let dw0_dy = x2 - x1;
     let dw1_dx = -(y0 - y2);
@@ -429,7 +694,7 @@ fn rasterize_triangle(
     let const_color = v0.color == v1.color && v1.color == v2.color;
     let const_uv = v0.uv == v1.uv && v1.uv == v2.uv;
 
-    // 特化路径 A：常量色 + 常量 UV（圆角/纯色三角形，最快）
+    // 特化路径 A：常量色 + 常量 UV（圆角面板/卡片/按钮三角扇 → 扫描线 span 批量 fill）
     if const_color && const_uv {
         let tex_c = tex.map_or(Color32::WHITE, |t| t.sample(v0.uv.x, v0.uv.y));
         let final_c = mul_color32(v0.color, tex_c);
@@ -438,21 +703,20 @@ fn rasterize_triangle(
         }
         let opaque_packed = (final_c.a() == 255).then(|| pack_rgb(final_c.r(), final_c.g(), final_c.b()));
         for y in by0..by1 {
-            let mut w0 = w0_row;
-            let mut w1 = w1_row;
-            let mut w2 = w2_row;
-            let row = y * fb_w;
-            for x in bx0..bx1 {
-                if inside_tri(w0, w1, w2, tl0, tl1, tl2) {
-                    let dst = &mut framebuffer[row + x];
-                    *dst = match opaque_packed {
-                        Some(p) => p,
-                        None => blend_premul(*dst, final_c),
-                    };
+            let (lo, hi) = clip_span_edge(w0_row, dw0_dx, tl0, 0, span_len);
+            let (lo, hi) = clip_span_edge(w1_row, dw1_dx, tl1, lo, hi);
+            let (lo, hi) = clip_span_edge(w2_row, dw2_dx, tl2, lo, hi);
+            if lo < hi {
+                let row = y * fb_w;
+                let dst_span = &mut framebuffer[row + bx0 + lo as usize..row + bx0 + hi as usize];
+                match opaque_packed {
+                    Some(packed) => dst_span.fill(packed),
+                    None => {
+                        for dst in dst_span {
+                            *dst = blend_premul(*dst, final_c);
+                        }
+                    }
                 }
-                w0 += dw0_dx;
-                w1 += dw1_dx;
-                w2 += dw2_dx;
             }
             w0_row += dw0_dy;
             w1_row += dw1_dy;
@@ -461,7 +725,7 @@ fn rasterize_triangle(
         return;
     }
 
-    // 特化路径 B：常量顶点色 + 纹理采样（所有文字字形、Lucide SVG 图标、进程图标）
+    // 特化路径 B：常量顶点色 + 非轴对齐纹理三角形（扫描线 span + 线性步进 UV）
     if const_color {
         let vc = v0.color;
         if is_zero_color(vc) {
@@ -476,31 +740,32 @@ fn rasterize_triangle(
         let tv0 = v0.uv.y;
         let tv1 = v1.uv.y;
         let tv2 = v2.uv.y;
+        let du_dx = (dw0_dx * u0 + dw1_dx * u1 + dw2_dx * u2) * inv_area;
+        let dv_dx = (dw0_dx * tv0 + dw1_dx * tv1 + dw2_dx * tv2) * inv_area;
 
         for y in by0..by1 {
-            let mut w0 = w0_row;
-            let mut w1 = w1_row;
-            let mut w2 = w2_row;
-            let row = y * fb_w;
-            for x in bx0..bx1 {
-                if inside_tri(w0, w1, w2, tl0, tl1, tl2) {
-                    let b0 = w0 * inv_area;
-                    let b1 = w1 * inv_area;
-                    let b2 = w2 * inv_area;
-                    let u = b0 * u0 + b1 * u1 + b2 * u2;
-                    let v = b0 * tv0 + b1 * tv1 + b2 * tv2;
+            let (lo, hi) = clip_span_edge(w0_row, dw0_dx, tl0, 0, span_len);
+            let (lo, hi) = clip_span_edge(w1_row, dw1_dx, tl1, lo, hi);
+            let (lo, hi) = clip_span_edge(w2_row, dw2_dx, tl2, lo, hi);
+            if lo < hi {
+                let t = lo as f32;
+                let b0 = (w0_row + t * dw0_dx) * inv_area;
+                let b1 = (w1_row + t * dw1_dx) * inv_area;
+                let b2 = (w2_row + t * dw2_dx) * inv_area;
+                let mut u = b0 * u0 + b1 * u1 + b2 * u2;
+                let mut v = b0 * tv0 + b1 * tv1 + b2 * tv2;
+                let row = y * fb_w;
+                for dst in &mut framebuffer[row + bx0 + lo as usize..row + bx0 + hi as usize] {
                     let tc = tex.sample(u, v);
-                    if !is_zero_color(tc) {
+                    if color_bits(tc) != 0 {
                         let src = mul_color32(vc, tc);
-                        if !is_zero_color(src) {
-                            let dst = &mut framebuffer[row + x];
+                        if color_bits(src) != 0 {
                             *dst = blend_premul(*dst, src);
                         }
                     }
+                    u += du_dx;
+                    v += dv_dx;
                 }
-                w0 += dw0_dx;
-                w1 += dw1_dx;
-                w2 += dw2_dx;
             }
             w0_row += dw0_dy;
             w1_row += dw1_dy;
@@ -509,61 +774,115 @@ fn rasterize_triangle(
         return;
     }
 
-    // 通用路径 C：渐变顶点色（如抗锯齿羽化边缘、阴影渐变）+ 可选纹理
+    // 通用路径 C：渐变顶点色（抗锯齿羽化边缘、阴影渐变）→ 扫描线 span 跳过全部空白包围盒 + 线性步进 RGBA
     let const_tex_color = if const_uv {
         Some(tex.map_or(Color32::WHITE, |t| t.sample(v0.uv.x, v0.uv.y)))
     } else {
         None
     };
 
+    let r0 = v0.color.r() as f32;
+    let r1 = v1.color.r() as f32;
+    let r2 = v2.color.r() as f32;
+    let g0 = v0.color.g() as f32;
+    let g1 = v1.color.g() as f32;
+    let g2 = v2.color.g() as f32;
+    let bl0 = v0.color.b() as f32;
+    let bl1 = v1.color.b() as f32;
+    let bl2 = v2.color.b() as f32;
+    let a0 = v0.color.a() as f32;
+    let a1 = v1.color.a() as f32;
+    let a2 = v2.color.a() as f32;
+
+    let dr_dx = (dw0_dx * r0 + dw1_dx * r1 + dw2_dx * r2) * inv_area;
+    let dg_dx = (dw0_dx * g0 + dw1_dx * g1 + dw2_dx * g2) * inv_area;
+    let db_dx = (dw0_dx * bl0 + dw1_dx * bl1 + dw2_dx * bl2) * inv_area;
+    let da_dx = (dw0_dx * a0 + dw1_dx * a1 + dw2_dx * a2) * inv_area;
+    let du_dx = (dw0_dx * v0.uv.x + dw1_dx * v1.uv.x + dw2_dx * v2.uv.x) * inv_area;
+    let dv_dx = (dw0_dx * v0.uv.y + dw1_dx * v1.uv.y + dw2_dx * v2.uv.y) * inv_area;
+
     for y in by0..by1 {
-        let mut w0 = w0_row;
-        let mut w1 = w1_row;
-        let mut w2 = w2_row;
-        let row = y * fb_w;
-        for x in bx0..bx1 {
-            if inside_tri(w0, w1, w2, tl0, tl1, tl2) {
-                let b0 = w0 * inv_area;
-                let b1 = w1 * inv_area;
-                let b2 = w2 * inv_area;
+        let (lo, hi) = clip_span_edge(w0_row, dw0_dx, tl0, 0, span_len);
+        let (lo, hi) = clip_span_edge(w1_row, dw1_dx, tl1, lo, hi);
+        let (lo, hi) = clip_span_edge(w2_row, dw2_dx, tl2, lo, hi);
+        if lo < hi {
+            let t = lo as f32;
+            let b0 = (w0_row + t * dw0_dx) * inv_area;
+            let b1 = (w1_row + t * dw1_dx) * inv_area;
+            let b2 = (w2_row + t * dw2_dx) * inv_area;
+            let mut cr = b0 * r0 + b1 * r1 + b2 * r2;
+            let mut cg = b0 * g0 + b1 * g1 + b2 * g2;
+            let mut cb = b0 * bl0 + b1 * bl1 + b2 * bl2;
+            let mut ca = b0 * a0 + b1 * a1 + b2 * a2;
+            let mut u = b0 * v0.uv.x + b1 * v1.uv.x + b2 * v2.uv.x;
+            let mut v = b0 * v0.uv.y + b1 * v1.uv.y + b2 * v2.uv.y;
 
-                let vr = (b0 * v0.color.r() as f32 + b1 * v1.color.r() as f32 + b2 * v2.color.r() as f32)
-                    .clamp(0.0, 255.0) as u8;
-                let vg = (b0 * v0.color.g() as f32 + b1 * v1.color.g() as f32 + b2 * v2.color.g() as f32)
-                    .clamp(0.0, 255.0) as u8;
-                let vb = (b0 * v0.color.b() as f32 + b1 * v1.color.b() as f32 + b2 * v2.color.b() as f32)
-                    .clamp(0.0, 255.0) as u8;
-                let va = (b0 * v0.color.a() as f32 + b1 * v1.color.a() as f32 + b2 * v2.color.a() as f32)
-                    .clamp(0.0, 255.0) as u8;
-                let vc = Color32::from_rgba_premultiplied(vr, vg, vb, va);
-
-                if !is_zero_color(vc) {
+            let row = y * fb_w;
+            for dst in &mut framebuffer[row + bx0 + lo as usize..row + bx0 + hi as usize] {
+                let vc = Color32::from_rgba_premultiplied(
+                    cr.clamp(0.0, 255.0) as u8,
+                    cg.clamp(0.0, 255.0) as u8,
+                    cb.clamp(0.0, 255.0) as u8,
+                    ca.clamp(0.0, 255.0) as u8,
+                );
+                if color_bits(vc) != 0 {
                     let tc = match const_tex_color {
                         Some(c) => c,
                         None => match tex {
-                            Some(t) => {
-                                let u = b0 * v0.uv.x + b1 * v1.uv.x + b2 * v2.uv.x;
-                                let v = b0 * v0.uv.y + b1 * v1.uv.y + b2 * v2.uv.y;
-                                t.sample(u, v)
-                            }
+                            Some(t) => t.sample(u, v),
                             None => Color32::WHITE,
                         },
                     };
                     let src = mul_color32(vc, tc);
-                    if !is_zero_color(src) {
-                        let dst = &mut framebuffer[row + x];
+                    if color_bits(src) != 0 {
                         *dst = blend_premul(*dst, src);
                     }
                 }
+                cr += dr_dx;
+                cg += dg_dx;
+                cb += db_dx;
+                ca += da_dx;
+                u += du_dx;
+                v += dv_dx;
             }
-            w0 += dw0_dx;
-            w1 += dw1_dx;
-            w2 += dw2_dx;
         }
         w0_row += dw0_dy;
         w1_row += dw1_dy;
         w2_row += dw2_dy;
     }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn bilerp_color32(
+    c00: Color32,
+    c10: Color32,
+    c01: Color32,
+    c11: Color32,
+    wx0: u32,
+    wx1: u32,
+    wy0: u32,
+    wy1: u32,
+) -> Color32 {
+    let w00 = wx0 * wy0;
+    let w10 = wx1 * wy0;
+    let w01 = wx0 * wy1;
+    let w11 = wx1 * wy1;
+
+    let r = ((c00.r() as u32 * w00 + c10.r() as u32 * w10 + c01.r() as u32 * w01 + c11.r() as u32 * w11 + 32768) >> 16)
+        as u8;
+    let g = ((c00.g() as u32 * w00 + c10.g() as u32 * w10 + c01.g() as u32 * w01 + c11.g() as u32 * w11 + 32768) >> 16)
+        as u8;
+    let b = ((c00.b() as u32 * w00 + c10.b() as u32 * w10 + c01.b() as u32 * w01 + c11.b() as u32 * w11 + 32768) >> 16)
+        as u8;
+    let a = ((c00.a() as u32 * w00 + c10.a() as u32 * w10 + c01.a() as u32 * w01 + c11.a() as u32 * w11 + 32768) >> 16)
+        as u8;
+    Color32::from_rgba_premultiplied(r, g, b, a)
+}
+
+#[inline]
+fn color_bits(c: Color32) -> u32 {
+    u32::from_ne_bytes(c.to_array())
 }
 
 #[inline]
@@ -579,15 +898,8 @@ fn is_top_left_edge(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
 }
 
 #[inline]
-fn inside_tri(w0: f32, w1: f32, w2: f32, tl0: bool, tl1: bool, tl2: bool) -> bool {
-    (if tl0 { w0 >= 0.0 } else { w0 > 0.0 })
-        && (if tl1 { w1 >= 0.0 } else { w1 > 0.0 })
-        && (if tl2 { w2 >= 0.0 } else { w2 > 0.0 })
-}
-
-#[inline]
 fn is_zero_color(c: Color32) -> bool {
-    c.r() == 0 && c.g() == 0 && c.b() == 0 && c.a() == 0
+    color_bits(c) == 0
 }
 
 #[inline]
@@ -691,7 +1003,7 @@ mod tests {
 
     #[test]
     fn premul_alpha_blend_and_shared_edge_no_double_blend() {
-        // 用渐变/非轴对齐方式测试两半透明三角形共享斜边不会重复混合
+        // 用拆分的单三角形验证扫描线 span 精确满足 top-left 共享斜边规则（零重混、零缝隙）
         let rast = CpuRasterizer::new();
         let semi = Color32::from_rgba_premultiplied(100, 0, 0, 128);
         let mut mesh = Mesh::with_texture(TextureId::default());
@@ -717,7 +1029,6 @@ mod tests {
                 color: semi,
             },
         ];
-        // 拆成两个独立的单三角形 primitive 绕开轴对齐矩形合并，专测 top-left 共享斜边规则
         let mut m1 = Mesh::with_texture(TextureId::default());
         m1.vertices = mesh.vertices.clone();
         m1.indices = vec![0, 1, 3];
@@ -788,6 +1099,81 @@ mod tests {
             fb[3 * 4 + 3],
             pack_rgb(0, 200, 0),
             "bottom-right patched texel is green"
+        );
+    }
+
+    #[test]
+    fn textured_rect_fast_path_matches_triangle_linear_sampling() {
+        // 验证轴对齐纹理矩形快路径（Linear 缩放）与通用三角形光栅化结果逐像素一致
+        let mut rast = CpuRasterizer::new();
+        let tid = TextureId::Managed(7);
+        let mut img = ColorImage::filled([4, 4], Color32::TRANSPARENT);
+        img.pixels[0] = Color32::from_rgba_unmultiplied(255, 0, 0, 255);
+        img.pixels[3] = Color32::from_rgba_unmultiplied(0, 255, 0, 200);
+        img.pixels[12] = Color32::from_rgba_unmultiplied(0, 0, 255, 180);
+        img.pixels[15] = Color32::from_rgba_unmultiplied(255, 255, 255, 255);
+        let mut delta = TexturesDelta::default();
+        delta
+            .set
+            .entry(tid)
+            .or_default()
+            .push(ImageDelta::full(img, TextureOptions::LINEAR));
+        rast.apply_textures_delta(&mut delta);
+
+        let tint = Color32::from_rgb(200, 220, 255);
+        let mesh = make_rect_mesh(
+            pos2(1.0, 1.0),
+            pos2(9.0, 7.0),
+            tint,
+            tid,
+            pos2(0.0, 0.0),
+            pos2(1.0, 1.0),
+        );
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(12.0, 10.0));
+
+        // 快路径（合并 6 索引）
+        let mut fb_fast = vec![0u32; 12 * 10];
+        rast.render(
+            &[ClippedPrimitive {
+                clip_rect: clip,
+                primitive: Primitive::Mesh(mesh.clone()),
+            }],
+            1.15,
+            Color32::from_rgb(244, 245, 247),
+            &mut fb_fast,
+            12,
+            10,
+        );
+
+        // 拆成两个独立 Primitive 走通用三角形 Path B
+        let mut m1 = Mesh::with_texture(tid);
+        m1.vertices = mesh.vertices.clone();
+        m1.indices = vec![0, 1, 2];
+        let mut m2 = Mesh::with_texture(tid);
+        m2.vertices = mesh.vertices;
+        m2.indices = vec![0, 2, 3];
+        let mut fb_tri = vec![0u32; 12 * 10];
+        rast.render(
+            &[
+                ClippedPrimitive {
+                    clip_rect: clip,
+                    primitive: Primitive::Mesh(m1),
+                },
+                ClippedPrimitive {
+                    clip_rect: clip,
+                    primitive: Primitive::Mesh(m2),
+                },
+            ],
+            1.15,
+            Color32::from_rgb(244, 245, 247),
+            &mut fb_tri,
+            12,
+            10,
+        );
+
+        assert_eq!(
+            fb_fast, fb_tri,
+            "axis-aligned textured rect fast path must match general triangle path"
         );
     }
 

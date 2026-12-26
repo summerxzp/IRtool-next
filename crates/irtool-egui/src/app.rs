@@ -889,11 +889,6 @@ impl IrtoolApp {
             self.event_bridge.attach_context(ctx.clone());
         }
 
-        // 0. 全屏底层填充：防止 Panel 之间因 DPI 缩放/对齐产生缝隙，露出 eframe 默认深色背景。
-        let screen = ctx.viewport_rect();
-        ctx.layer_painter(egui::LayerId::background())
-            .rect_filled(screen, 0.0, theme::bg_primary());
-
         // 1. Drain events from EventBus
         for event in self.event_bridge.drain() {
             self.handle_event(event, &ctx);
@@ -1380,6 +1375,11 @@ impl IrtoolApp {
 impl eframe::App for IrtoolApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_ui(ui);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // 用壳体底色清屏，替代额外的 LayerId::background 全屏过绘，避免面板缝隙露出默认黑底
+        dtheme::palette().bg_base.to_normalized_gamma_f32()
     }
 
     fn on_exit(&mut self) {

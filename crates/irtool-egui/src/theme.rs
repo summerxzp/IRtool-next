@@ -90,7 +90,8 @@ pub fn fmt_uptime(started_at_millis: Option<i64>) -> String {
 // | TABLE_HEADER_BG    | #f0f0f0     | bg_elev2         | --bg-elev-2            |
 // | TABLE_ROW_SELECTED | accent@12%  | selected.bg      | --accent 12% color-mix |
 
-/// 面板底色（旧 BG_PRIMARY → --bg-elev-1）。
+/// 面板底色（旧 BG_PRIMARY → --bg-elev-1；映射表完备性保留）。
+#[allow(dead_code)]
 pub fn bg_primary() -> Color32 {
     rt::palette().bg_elev1
 }

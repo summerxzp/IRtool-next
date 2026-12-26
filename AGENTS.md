@@ -4,7 +4,7 @@
 
 ## 项目是什么
 
-IRtool：Windows 应急响应工具（Rust workspace，15 crates）。网络监控、Sysmon 事件、持久化检测、进程监控、浏览器取证、后台监控、应急工作台。已按 [docs/synced/egui-ui-rework-plan.md](docs/synced/egui-ui-rework-plan.md) 统一为纯 egui 原生前端（零 WebView2 / Node 依赖，三级渲染降级 `wgpu → WARP → CPU softbuffer`）。
+IRtool：Windows 应急响应工具（Rust workspace，15 crates）。网络监控、Sysmon 事件、持久化检测、进程监控、浏览器取证、后台监控、应急工作台。已按 [docs/synced/egui-ui-rework-plan.md](docs/synced/egui-ui-rework-plan.md) 统一为纯 egui 原生前端（零 WebView2 / Node 依赖，三级渲染降级 `wgpu 硬件 DX12/Vulkan → wgpu OpenGL(WGL 3.3+) → 优化纯 CPU softbuffer`）。
 
 **改架构前必读**：[CONTEXT.md](CONTEXT.md)（crate 关系/EventBus 数据流/构建发布）。
 **找任何文档**：[docs/synced/INDEX.md](docs/synced/INDEX.md)。
