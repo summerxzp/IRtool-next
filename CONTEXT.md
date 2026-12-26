@@ -137,8 +137,8 @@ irtool-egui ──► irtool-service ──► 业务 crates (net-monitor, autor
 ### Sysmon 中文路径：8.3 短路径 + TEMP 回退
 Sysmon64.exe 的 `-i`/`-c` 参数不支持中文路径。先用 `GetShortPathNameW` 转 8.3 短路径；若短路径仍含非 ASCII（如 8.3 被禁用），则复制 sysmon.xml 到 `%TEMP%\irtool-sysmon.xml` 再安装。
 
-### 日志拆分
-三个独立滚动日志：`irtool-app.log`（全局）、`irtool-monitor.log`（监测引擎）、`irtool-tools.log`（工具管理）。每日轮转，保留 7 天。Release 构建无控制台输出。
+### 日志文件
+两份独立按日轮转日志：`irtool-app.YYYY-MM-DD.log`（主程序全局日志，保留 7 天）与 `nmh.YYYY-MM-DD.log`（浏览器 Native Messaging Host 宿主进程日志，保留 3 天）。Release 构建无控制台输出。
 
 ### Commit 规范
 

@@ -18,9 +18,8 @@ use std::path::PathBuf;
 /// ├── data/
 /// │   └── monitor.db
 /// ├── logs/
-/// │   ├── app.log
-/// │   ├── monitor.log
-/// │   └── tools.log
+/// │   ├── irtool-app.YYYY-MM-DD.log
+/// │   └── nmh.YYYY-MM-DD.log
 /// └── tools/
 ///     ├── manifest.json
 ///     ├── autoruns/

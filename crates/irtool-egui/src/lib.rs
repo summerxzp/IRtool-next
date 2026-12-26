@@ -499,7 +499,7 @@ fn init_logger(log_dir: std::path::PathBuf) -> tracing_appender::non_blocking::W
 
     let app_appender = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
-        .filename_prefix("irtool-egui-app")
+        .filename_prefix("irtool-app")
         .filename_suffix("log")
         .max_log_files(7)
         .build(&log_dir)
