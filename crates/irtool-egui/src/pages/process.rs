@@ -757,9 +757,9 @@ impl ProcessPageState {
             if self.parent_of.get(&child_pid) == Some(&parent_pid) {
                 let col = self.flat_tree[parent_idx].depth;
                 self.flat_tree[parent_idx].active_stub_down = true;
-                if col < 64 {
-                    for r in (parent_idx + 1)..child_idx {
-                        self.flat_tree[r].active_vert_mask |= 1u64 << col;
+                if col < 64 && parent_idx < child_idx {
+                    for node in &mut self.flat_tree[(parent_idx + 1)..child_idx] {
+                        node.active_vert_mask |= 1u64 << col;
                     }
                 }
             }

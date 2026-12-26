@@ -50,9 +50,16 @@ impl ExtensionConnectionState {
 
     /// 记录 Named Pipe 客户端断开连接
     pub fn on_pipe_disconnected(&self) {
-        let _ = self
-            .active_pipe_clients
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
+        let mut cur = self.active_pipe_clients.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self
+                .active_pipe_clients
+                .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// 当前活跃的 Named Pipe 客户端连接数
