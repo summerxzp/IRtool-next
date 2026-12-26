@@ -152,9 +152,9 @@ fn network_cols() -> Vec<TableColumn> {
         TableColumn {
             id: "state",
             title_key: "workspace.columns.state",
-            width: 108.0,
-            min_width: 80.0,
-            max_width: 180.0,
+            width: 128.0,
+            min_width: 112.0,
+            max_width: 200.0,
         },
         TableColumn {
             id: "pid",
@@ -298,7 +298,7 @@ impl Default for WorkspacePageState {
             network_dirty: true,
             event_dirty: true,
             autorun_shell: TableShell::new("ws-autoruns", autoruns_cols()),
-            network_shell: TableShell::new("ws-network", network_cols()),
+            network_shell: TableShell::new_with_schema("ws-network", 2, network_cols()),
             event_shell: TableShell::new("ws-events", events_cols()),
             selected_autorun_id: None,
             selected_network_key: None,

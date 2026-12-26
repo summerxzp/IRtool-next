@@ -342,8 +342,8 @@ fn columns_def() -> Vec<TableColumn> {
         TableColumn {
             id: "state",
             title_key: "network.columns.state",
-            width: 96.0,
-            min_width: 60.0,
+            width: 128.0,
+            min_width: 112.0,
             max_width: 200.0,
         },
         TableColumn {
@@ -445,7 +445,7 @@ pub struct NetworkPageState {
 
 impl Default for NetworkPageState {
     fn default() -> Self {
-        let mut shell = TableShell::new_with_schema("network", 2, columns_def());
+        let mut shell = TableShell::new_with_schema("network", 3, columns_def());
         // 默认按最近出现降序：新/活跃记录恒在顶部
         shell.sort = Some(("last_seen", false));
         Self {

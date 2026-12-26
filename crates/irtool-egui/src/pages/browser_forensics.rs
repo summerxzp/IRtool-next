@@ -371,9 +371,9 @@ fn live_conns_cols() -> Vec<TableColumn> {
         TableColumn {
             id: "state",
             title_key: "browser-forensics.live.conn-col-state",
-            width: 112.0,
-            min_width: 84.0,
-            max_width: 160.0,
+            width: 128.0,
+            min_width: 112.0,
+            max_width: 200.0,
         },
         TableColumn {
             id: "domain",
@@ -728,7 +728,7 @@ impl Default for BrowserForensicsPageState {
             download_dirty: true,
             tab_dirty: true,
             ext_events_shell: TableShell::new("bf-live-requests", ext_events_cols()),
-            live_conns_shell: TableShell::new("bf-live-conns", live_conns_cols()),
+            live_conns_shell: TableShell::new_with_schema("bf-live-conns", 2, live_conns_cols()),
             ext_shell: TableShell::new("bf-extensions", extensions_cols()),
             history_shell: TableShell::new("bf-history", history_cols()),
             download_shell: TableShell::new("bf-downloads", downloads_cols()),
