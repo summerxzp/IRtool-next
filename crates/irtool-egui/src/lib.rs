@@ -38,7 +38,8 @@ const MIN_WINDOW_HEIGHT: f32 = 600.0;
 /// 渲染后端偏好（可通过 CLI `--renderer=auto|wgpu|gl|warp|cpu` 或环境变量 `IRTOOL_RENDERER` 指定）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RendererPreference {
-    /// 自动探测三级降级：wgpu 硬件(DX12/Vulkan) -> wgpu 硬件 OpenGL(WGL 3.3+，适配 VMware 3D) -> 优化纯 CPU softbuffer(GDI)
+    /// 自动探测：wgpu 硬件(DX12/Vulkan) -> 优化纯 CPU softbuffer(GDI)
+    /// （注：wgpu 的 Windows WGL/OpenGL 后端在 VMware SVGA3D/Mesa 上会黑屏，不纳入 Auto 自动选用）
     Auto,
     /// 仅尝试默认 wgpu（无强制降级；用于排障）
     Wgpu,
@@ -83,9 +84,9 @@ impl RendererPreference {
 enum WgpuProbe {
     /// 存在可用硬件 DX12 / Vulkan 适配器
     HardwarePrimary,
-    /// 存在可用硬件 OpenGL 3.3+ (WGL) 适配器（如开启 3D 加速的 VMware SVGA 3D）
+    /// 仅当用户通过 `WGPU_BACKEND=gl` 显式指定且存在硬件 GL 适配器时返回
     HardwareGl,
-    /// 无可用硬件 GPU（仅有 WARP/软件驱动或无 wgpu 适配器），走优化后的纯 CPU softbuffer 后端
+    /// 无可用硬件 DX12/Vulkan GPU（如 VMware/Hyper-V/RDP/Windows Server），走优化后的纯 CPU softbuffer 后端
     NoHardwareGpu,
 }
 
@@ -182,7 +183,7 @@ fn probe_wgpu_adapters(rt: &tokio::runtime::Runtime) -> WgpuProbe {
         return WgpuProbe::NoHardwareGpu;
     }
 
-    // 2. 优先探测 PRIMARY（Windows 下为 DX12 / Vulkan），有硬件 GPU 时无需触碰 WGL/OpenGL
+    // 2. 探测 PRIMARY（Windows 下为 DX12 / Vulkan）硬件 GPU
     let primary_adapters = enumerate_and_log_adapters(rt, wgpu::Backends::PRIMARY);
     if primary_adapters
         .iter()
@@ -191,21 +192,11 @@ fn probe_wgpu_adapters(rt: &tokio::runtime::Runtime) -> WgpuProbe {
         return WgpuProbe::HardwarePrimary;
     }
 
-    // 3. 无 DX12/Vulkan 硬件 GPU（如 VMware SVGA 3D）：探测硬件 OpenGL 3.3+（wgpu-hal WGL 自动过滤 <3.3）
-    info!("no hardware DX12/Vulkan adapter; probing OpenGL (WGL 3.3+) hardware adapter");
-    let gl_adapters = enumerate_and_log_adapters(rt, wgpu::Backends::GL);
-    if gl_adapters
-        .iter()
-        .any(|a| !is_software_adapter_info(&a.get_info()) && can_create_wgpu_device(rt, a))
-    {
-        info!("hardware OpenGL (WGL) adapter available; launching eframe wgpu-gl");
-        return WgpuProbe::HardwareGl;
-    }
-
-    // 4. 纯无硬件 GPU 环境（未开 3D 加速的虚拟机 / Hyper-V / RDP / Windows Server）：
-    //    直接启用优化后的纯 CPU softbuffer(GDI) 后端，避免 D3D12 WARP 拖动/缩放重绘卡顿。
-    //    如需强制 WARP，仍可通过 --renderer=warp 或 IRTOOL_RENDERER=warp 指定。
-    warn!("no hardware GPU adapter (DX12/Vulkan/OpenGL 3.3+); using optimized pure-CPU GDI backend");
+    // 3. 无硬件 DX12/Vulkan GPU（VMware SVGA 3D / VirtualBox / Hyper-V / RDP / Windows Server）：
+    //    不自动回退 wgpu WGL/OpenGL（wgpu-hal wgl 在 SVGA3D/Mesa 上跨 DC blit 会黑屏）
+    //    也不自动走 D3D12 WARP（拖动/缩放全窗软渲卡顿），直接启用优化纯 CPU softbuffer(GDI) 后端。
+    //    排障需要时仍可通过 --renderer=gl 或 --renderer=warp 显式指定。
+    warn!("no hardware DX12/Vulkan GPU adapter; using optimized pure-CPU GDI backend");
     WgpuProbe::NoHardwareGpu
 }
 

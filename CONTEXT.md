@@ -110,7 +110,7 @@
 Manifest 声明 `asInvoker`（`crates/irtool-egui/app-manifest.xml`），启动时由 `uac.rs` 检测非提权态自动调用 `ShellExecuteW("runas")` 请求管理员权限重启（带 `--elevated-retry` 防环；支持 `--no-elevate` / `IRTOOL_NO_ELEVATE=1` 跳过）。用户拒绝 UAC 时静默回退非管理员模式继续运行，各模块按权限降级（如 `autorunsc64.exe` 非管理员亦可正常扫描）。
 
 ### 运行时依赖：纯原生 Rust / egui（零 WebView2 依赖）
-React/Tauri 前端已于 P8 退役，唯一前端为纯原生 `irtool-egui`。内置三级渲染降级（`wgpu 硬件 DX12/Vulkan → wgpu 硬件 OpenGL(WGL 3.3+) → 优化纯 CPU softbuffer(GDI)`，D3D12 WARP 保留为 `--renderer=warp` 可选），支持 Win10/11、Windows Server、RDP 远程桌面与无 GPU 虚拟机，便携版零外部运行时依赖。
+React/Tauri 前端已于 P8 退役，唯一前端为纯原生 `irtool-egui`。内置渲染自动降级（`wgpu 硬件 DX12/Vulkan → 优化纯 CPU softbuffer(GDI)`，D3D12 WARP / WGL 保留为 `--renderer=warp|gl` 排障选项），支持 Win10/11、Windows Server、RDP 远程桌面与无 GPU 虚拟机，便携版零外部运行时依赖。
 
 ### 前后端分层规范
 业务逻辑与 UI 严格解耦，`irtool-service` 是唯一的业务边界层。
