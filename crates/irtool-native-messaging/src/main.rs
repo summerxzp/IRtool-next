@@ -13,11 +13,12 @@ fn main() {
     let app_dirs = AppDirs::detect();
     let log_dir = app_dirs.logs_dir();
 
-    // 队列和 config 仍在 %TEMP%\irtool（NMH 与 service 的约定路径）
+    // 队列和 config 目录（仅非 Windows 文件队列模式使用；Windows 下走 Named Pipe 不额外创建空队列目录）
     let irtool_temp = std::env::temp_dir().join("irtool");
     let queue_dir = irtool_temp.join("attr-queue");
     let config_dir = irtool_temp.clone();
 
+    #[cfg(not(windows))]
     let _ = std::fs::create_dir_all(&queue_dir);
     let _ = std::fs::create_dir_all(&log_dir);
 

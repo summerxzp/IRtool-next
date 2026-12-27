@@ -891,7 +891,8 @@
       "unknown-update-url": "未知来源",
       "preferences-tampered": "篡改",
       "recently-installed": "近期安装",
-      "source-domain-match": "源码命中域名"
+      "source-domain-match": "脚本源码命中",
+      "update-url-domain-match": "更新地址命中"
     },
     "detail": {
       "select-extension": "请选择一个扩展查看详情",
@@ -1013,7 +1014,18 @@
       "pivot-ext": "查看扩展详情",
       "copy-source": "复制来源标签页/发起者",
       "offline-no-hit": "离线快照（历史/标签页/下载/扩展源码）暂未命中该域名；若为 DoH 子请求、动态注入或无痕流量，请连接扩展、开启 CDP 或导入 NetLog 实时捕获定位",
-      "ext-overflow": "+%{count} 个宽泛权限扩展"
+      "offline-summary": "离线归因 · %{summary}",
+      "offline-summary-none": "离线快照未命中",
+      "ext-overflow": "+%{count} 个已启用宽泛权限扩展",
+      "ext-disabled-overflow": "+%{count} 个已禁用强相关扩展",
+      "ext-disabled-tag": "已禁用",
+      "ext-disabled-label": "已禁用相关扩展",
+      "ext-collapse": "收起",
+      "ext-match-update-url": "更新地址命中（禁用状态仍可触发更新检查）",
+      "ext-match-script": "可执行脚本源码命中",
+      "ext-match-exact-host": "定向域名权限匹配",
+      "ext-match-config-ref": "配置/规则/HTML 文本提及（弱线索）",
+      "ext-match-broad-host": "全网宽泛权限覆盖"
     },
     "install-helper": {
       "button": "安装 Helper Extension",
@@ -1049,10 +1061,10 @@
       "cleanup-desc": "IRtool 关闭后，扩展在指定时间内无法重连则自动卸载（避免给用户设备留痕）。设为 0 禁用。",
       "cleanup-unit": "分钟",
       "cleanup-disabled": "（已禁用）",
-      "manual-cleanup-title": "手动清理扩展",
-      "manual-cleanup-desc": "立即卸载浏览器中的 Helper Extension（不可逆）。适用于应急响应结束后的主动清理。",
-      "manual-cleanup-btn": "立即卸载扩展",
-      "manual-cleanup-success": "已向浏览器扩展下发立即卸载信号",
+      "manual-cleanup-title": "手动清理扩展与宿主",
+      "manual-cleanup-desc": "立即卸载浏览器中的 Helper Extension，并同步清理 Chrome/Edge 的 NMH 注册表项、清单 JSON 与临时配置（不影响已采集的监测日志与数据库）。",
+      "manual-cleanup-btn": "一键清理扩展与 NMH",
+      "manual-cleanup-success": "已清理浏览器助手（扩展卸载信号 / NMH 注册项 / 临时配置）",
       "manual-cleanup-fail": "卸载失败"
     },
     "connection": {
@@ -1383,7 +1395,14 @@
       "msg1": "当前处于后台监控模式，数据采集仍在运行。",
       "msg2": "关闭窗口将中断监控。请选择：",
       "background": "后台运行",
-      "quit": "彻底退出"
+      "quit": "彻底退出",
+      "cleanup-helper-checkbox": "彻底退出时同步清理浏览器助手（仅卸载扩展与 NMH，不影响已采集日志与数据库）",
+      "helper-title": "清理浏览器助手",
+      "helper-msg1": "检测到已注册浏览器 Native Messaging Host 或已连接 Helper 扩展。",
+      "helper-msg2": "应急排查结束建议「清理并退出」（卸载扩展并清除 NMH 注册项与临时配置，不影响监测日志与数据库）；若稍后继续排查可选「保留并退出」，扩展将在空闲超时后自动卸载。",
+      "cleanup-and-quit": "清理并退出",
+      "keep-and-quit": "保留并退出",
+      "cleaning": "正在清理..."
     },
     "common": {
       "testing": "测试中…",

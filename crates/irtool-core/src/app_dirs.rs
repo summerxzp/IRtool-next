@@ -11,6 +11,10 @@ use std::path::PathBuf;
 /// <exe_dir>/
 /// ├── IRtool.exe
 /// ├── portable.flag          ← triggers portable mode
+/// ├── bin/
+/// │   └── irtool-native-messaging-host.exe
+/// ├── resources/
+/// │   └── helper-extension/
 /// ├── config/
 /// │   ├── monitor.toml
 /// │   ├── settings.json
@@ -33,23 +37,43 @@ pub struct AppDirs {
 
 impl AppDirs {
     /// Detect and create AppDirs based on portable.flag presence.
+    ///
+    /// Also checks the parent directory when the executable resides in a `bin/`
+    /// subdirectory (e.g. `<portable_root>/bin/irtool-native-messaging-host.exe`)
+    /// so helper binaries share the same portable root and `logs/` directory.
     pub fn detect() -> Self {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_else(|| std::path::PathBuf::from("."));
 
-        let portable_flag = exe_dir.join("portable.flag");
-        let root = if portable_flag.exists() {
-            exe_dir
-        } else {
-            // Installed mode: use AppData
-            dirs::data_dir().map(|d| d.join("IRtool")).unwrap_or(exe_dir)
-        };
-
+        let root = Self::resolve_root(&exe_dir);
         let dirs = Self { root };
         dirs.ensure_all();
         dirs
+    }
+
+    /// Resolve application root directory from an executable's parent directory.
+    fn resolve_root(exe_dir: &std::path::Path) -> PathBuf {
+        if exe_dir.join("portable.flag").exists() {
+            return exe_dir.to_path_buf();
+        }
+        // Helper binaries deployed under `<portable_root>/bin/`
+        if exe_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+        {
+            if let Some(parent) = exe_dir.parent() {
+                if parent.join("portable.flag").exists() {
+                    return parent.to_path_buf();
+                }
+            }
+        }
+        // Installed mode: use AppData
+        dirs::data_dir()
+            .map(|d| d.join("IRtool"))
+            .unwrap_or_else(|| exe_dir.to_path_buf())
     }
 
     /// Ensure all subdirectories exist.
@@ -114,5 +138,35 @@ impl AppDirs {
     /// Whether running in portable mode.
     pub fn is_portable(&self) -> bool {
         self.root.join("portable.flag").exists()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_root_direct_portable_flag() {
+        let base = std::env::temp_dir().join(format!("irtool_appdirs_direct_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("portable.flag"), b"").unwrap();
+
+        assert_eq!(AppDirs::resolve_root(&base), base);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_root_from_bin_subdir_finds_parent_portable_flag() {
+        let base = std::env::temp_dir().join(format!("irtool_appdirs_bin_{}", std::process::id()));
+        let bin_dir = base.join("bin");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(base.join("portable.flag"), b"").unwrap();
+
+        assert_eq!(AppDirs::resolve_root(&bin_dir), base);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -891,7 +891,8 @@
       "unknown-update-url": "Unknown Source",
       "preferences-tampered": "Tampered",
       "recently-installed": "Recent Install",
-      "source-domain-match": "Source Domain Match"
+      "source-domain-match": "Script Source Match",
+      "update-url-domain-match": "Update URL Match"
     },
     "detail": {
       "select-extension": "Select an extension to view details",
@@ -1013,7 +1014,18 @@
       "pivot-ext": "View Extension Detail",
       "copy-source": "Copy Source Tab/Initiator",
       "offline-no-hit": "No offline hits in History/Tabs/Downloads/Extension source; for DoH sub-requests, dynamic script probes, or InPrivate traffic, connect Helper Extension, start CDP, or import NetLog",
-      "ext-overflow": "+%{count} broad-permission extensions"
+      "offline-summary": "Offline · %{summary}",
+      "offline-summary-none": "No offline snapshot hits",
+      "ext-overflow": "+%{count} enabled broad-permission extensions",
+      "ext-disabled-overflow": "+%{count} disabled related extensions",
+      "ext-disabled-tag": "Disabled",
+      "ext-disabled-label": "Disabled related",
+      "ext-collapse": "Collapse",
+      "ext-match-update-url": "Update URL match (browser updater may still request when disabled)",
+      "ext-match-script": "Executable script source match",
+      "ext-match-exact-host": "Specific host permission match",
+      "ext-match-config-ref": "Config / ruleset / HTML reference (weak signal)",
+      "ext-match-broad-host": "Broad host permission (<all_urls>)"
     },
     "install-helper": {
       "button": "Install Helper Extension",
@@ -1049,10 +1061,10 @@
       "cleanup-desc": "After IRtool closes, the extension auto-uninstalls if it cannot reconnect within the specified time (to avoid leaving traces on user's device). Set to 0 to disable.",
       "cleanup-unit": "minutes",
       "cleanup-disabled": "(disabled)",
-      "manual-cleanup-title": "Manual cleanup extension",
-      "manual-cleanup-desc": "Immediately uninstall the Helper Extension from the browser (irreversible). Use for proactive cleanup after emergency response is complete.",
-      "manual-cleanup-btn": "Uninstall extension now",
-      "manual-cleanup-success": "Sent immediate uninstall signal to Helper Extension",
+      "manual-cleanup-title": "Manual Cleanup Extension & Host",
+      "manual-cleanup-desc": "Immediately uninstall Helper Extension and remove Chrome/Edge NMH registry keys, manifest JSON, and temporary config (does not touch monitoring logs or database).",
+      "manual-cleanup-btn": "Clean Extension & NMH",
+      "manual-cleanup-success": "Cleaned browser helper (extension uninstall signal / NMH registration / temp config)",
       "manual-cleanup-fail": "Uninstall failed"
     },
     "connection": {
@@ -1383,7 +1395,14 @@
       "msg1": "Background monitoring mode is active and data collection is still running.",
       "msg2": "Closing the window will interrupt monitoring. Please choose:",
       "background": "Keep Running",
-      "quit": "Quit Completely"
+      "quit": "Quit Completely",
+      "cleanup-helper-checkbox": "Also clean up browser helper on full quit (uninstalls extension & NMH only; monitoring logs and DB are preserved)",
+      "helper-title": "Clean Up Browser Helper",
+      "helper-msg1": "Detected a registered browser Native Messaging Host or connected Helper Extension.",
+      "helper-msg2": "Choose \"Clean & Quit\" to uninstall the extension and remove NMH registration & temp config (monitoring logs and DB are untouched), or \"Keep & Quit\" to continue investigating later (extension auto-uninstalls after idle timeout).",
+      "cleanup-and-quit": "Clean & Quit",
+      "keep-and-quit": "Keep & Quit",
+      "cleaning": "Cleaning up..."
     },
     "common": {
       "testing": "Testing…",

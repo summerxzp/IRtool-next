@@ -54,8 +54,10 @@ $BROWSER_REG_PATHS = @{
 }
 
 function Get-DefaultHostPath {
-    # 尝试从项目构建输出查找
+    # 尝试从项目构建输出或便携包 bin/ 目录查找
     $candidates = @(
+        # 便携包规范布局（bin/）
+        Join-Path (Get-Location) "bin\irtool-native-messaging-host.exe"
         # Cargo 默认构建输出（debug）
         Join-Path (Get-Location) "target\debug\irtool-native-messaging-host.exe"
         # Cargo release 构建输出

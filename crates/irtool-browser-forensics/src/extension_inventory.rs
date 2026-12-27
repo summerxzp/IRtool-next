@@ -28,6 +28,12 @@ pub struct ExtensionInfo {
     pub version: String,
     pub description: Option<String>,
     pub enabled: bool,
+    /// Chromium Preferences 中的原始 state（1=启用, 0=禁用, 2=外部卸载占位, None=无登记）
+    #[serde(default)]
+    pub pref_state: Option<u32>,
+    /// 禁用原因标签（如 user_action / malware / corrupted / blocked_by_policy）
+    #[serde(default)]
+    pub disable_reasons: Vec<String>,
     pub install_time: Option<String>,
     pub install_source: Option<String>,
     pub update_url: Option<String>,
@@ -63,11 +69,84 @@ struct Manifest {
 #[derive(Debug, Default)]
 struct ExtensionPrefEntry {
     state: Option<u32>,
+    disable_reasons: Vec<String>,
     install_time: Option<String>,
     install_source: Option<String>,
     update_url: Option<String>,
     was_installed_by_default: Option<bool>,
     path: Option<String>,
+}
+
+/// 判断禁用原因是否属于安全/恶意/篡改/策略阻断类（事后排查中属于高价值取证线索）
+pub fn is_security_disable_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "malware"
+            | "corrupted"
+            | "greylist"
+            | "not_verified"
+            | "sideload_wipeout"
+            | "blocked_by_policy"
+            | "remote_install"
+    )
+}
+
+/// 将 Chromium `disable_reasons`（支持旧版位掩码整数与新版数组两种格式）映射为可读标签列表
+fn parse_disable_reasons(val: &serde_json::Value) -> Vec<String> {
+    const KNOWN_BITS: &[(u64, &str)] = &[
+        (1 << 0, "user_action"),
+        (1 << 1, "permissions_increase"),
+        (1 << 2, "reload"),
+        (1 << 3, "unsupported_requirement"),
+        (1 << 4, "sideload_wipeout"),
+        (1 << 6, "not_verified"),
+        (1 << 7, "greylist"),
+        (1 << 8, "corrupted"),
+        (1 << 9, "remote_install"),
+        (1 << 11, "external_extension"),
+        (1 << 12, "update_required_by_policy"),
+        (1 << 13, "custodian_approval_required"),
+        (1 << 14, "blocked_by_policy"),
+        (1 << 19, "malware"),
+    ];
+
+    let mut out = Vec::new();
+    match val {
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                if let Some(code) = item.as_u64() {
+                    if code == 0 {
+                        continue;
+                    }
+                    let label = KNOWN_BITS
+                        .iter()
+                        .find(|(bit, _)| *bit == code)
+                        .map(|(_, name)| (*name).to_string())
+                        .unwrap_or_else(|| format!("reason_{}", code));
+                    if !out.contains(&label) {
+                        out.push(label);
+                    }
+                }
+            }
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(mut mask) = n.as_u64() {
+                if mask != 0 {
+                    for &(bit, name) in KNOWN_BITS {
+                        if mask & bit != 0 {
+                            out.push(name.to_string());
+                            mask &= !bit;
+                        }
+                    }
+                    if mask != 0 {
+                        out.push(format!("reason_mask_{}", mask));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 /// 将 Chromium `extensions.settings.<id>.location` 整数枚举映射为可读安装来源
@@ -211,8 +290,14 @@ pub fn scan_extensions(profile: &BrowserProfile) -> ExtensionInventory {
         // 解析 permissions（可能是字符串或对象，过滤只保留字符串）
         let permissions = parse_permissions(&manifest.permissions);
 
-        // 从 Preferences & Secure Preferences 合并提取补充信息
+        // 从 Preferences & Secure Preferences 合并提取补充信息（Secure Preferences 优先）
         let (pref_entry, tampered) = extract_pref_info(&prefs, &secure_prefs, &ext_id, profile.browser);
+
+        // state == 2 表示 Chromium EXTERNAL_EXTENSION_UNINSTALLED（已卸载占位），跳过不计入当前扩展清单
+        if pref_entry.as_ref().is_some_and(|p| p.state == Some(2)) {
+            debug!("skipping uninstalled extension tombstone (state=2): {}", ext_id);
+            continue;
+        }
 
         let install_time = pref_entry
             .as_ref()
@@ -221,7 +306,12 @@ pub fn scan_extensions(profile: &BrowserProfile) -> ExtensionInventory {
             .and_then(webkit_timestamp::from_webkit_micros)
             .map(|dt| dt.to_rfc3339());
 
-        let enabled = pref_entry.as_ref().is_some_and(|p| p.state == Some(1));
+        let pref_state = pref_entry.as_ref().and_then(|p| p.state);
+        let disable_reasons = pref_entry
+            .as_ref()
+            .map(|p| p.disable_reasons.clone())
+            .unwrap_or_default();
+        let enabled = pref_state == Some(1);
 
         let mut ext_info = ExtensionInfo {
             id: ext_id.clone(),
@@ -229,6 +319,8 @@ pub fn scan_extensions(profile: &BrowserProfile) -> ExtensionInventory {
             version: manifest.version.take().unwrap_or_default(),
             description: manifest.description.take(),
             enabled,
+            pref_state,
+            disable_reasons,
             install_time,
             install_source: pref_entry.as_ref().and_then(|p| p.install_source.clone()),
             update_url: pref_entry
@@ -384,19 +476,11 @@ fn parse_permissions(raw: &Option<Vec<serde_json::Value>>) -> Vec<String> {
 
 /// 从单个 JSON 对象解析 `extensions.settings.<id>` 字段
 fn parse_pref_value(v: &serde_json::Value) -> ExtensionPrefEntry {
+    let disable_reasons = v.get("disable_reasons").map(parse_disable_reasons).unwrap_or_default();
+
     let state = v.get("state").and_then(|s| s.as_u64()).map(|s| s as u32).or_else(|| {
-        v.get("disable_reasons").map(|dr| {
-            let has_disable = match dr {
-                serde_json::Value::Array(arr) => !arr.is_empty(),
-                serde_json::Value::Number(n) => n.as_u64() != Some(0),
-                _ => false,
-            };
-            if has_disable {
-                0
-            } else {
-                1
-            }
-        })
+        v.get("disable_reasons")
+            .map(|_| if !disable_reasons.is_empty() { 0 } else { 1 })
     });
 
     let install_time = v
@@ -433,6 +517,7 @@ fn parse_pref_value(v: &serde_json::Value) -> ExtensionPrefEntry {
 
     ExtensionPrefEntry {
         state,
+        disable_reasons,
         install_time,
         install_source,
         update_url,
@@ -443,8 +528,9 @@ fn parse_pref_value(v: &serde_json::Value) -> ExtensionPrefEntry {
 
 /// 从 Preferences 和 Secure Preferences 合并提取扩展信息
 ///
-/// 合并两个来源（Secure Preferences 补充 Preferences 缺失字段，如 Edge/新版 Chrome 将
-/// `state`/`location`/`first_install_time`/`path` 存于 Secure Preferences）。
+/// Windows 新版 Chrome/Edge 将受保护的扩展权威状态存放在 `Secure Preferences` 中，
+/// 旧版或残余字段可能滞留在 `Preferences` 中，因此合并时以 `Secure Preferences` 优先，
+/// `Preferences` 仅作为缺省回退。
 ///
 /// 返回 (扩展条目信息, 是否被篡改)
 fn extract_pref_info(
@@ -469,12 +555,17 @@ fn extract_pref_info(
 
     let merged = match (p1, p2) {
         (Some(a), Some(b)) => Some(ExtensionPrefEntry {
-            state: a.state.or(b.state),
-            install_time: a.install_time.or(b.install_time),
-            install_source: a.install_source.or(b.install_source),
-            update_url: a.update_url.or(b.update_url),
-            was_installed_by_default: a.was_installed_by_default.or(b.was_installed_by_default),
-            path: a.path.or(b.path),
+            state: b.state.or(a.state),
+            disable_reasons: if !b.disable_reasons.is_empty() {
+                b.disable_reasons
+            } else {
+                a.disable_reasons
+            },
+            install_time: b.install_time.or(a.install_time),
+            install_source: b.install_source.or(a.install_source),
+            update_url: b.update_url.or(a.update_url),
+            was_installed_by_default: b.was_installed_by_default.or(a.was_installed_by_default),
+            path: b.path.or(a.path),
         }),
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
@@ -830,5 +921,81 @@ mod tests {
             .matched_patterns
             .iter()
             .any(|p| p == "source:sw.js"));
+    }
+
+    #[test]
+    fn secure_preferences_state_overrides_legacy_preferences() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = setup_test_profile(temp.path());
+
+        // Preferences 残留旧 state=1，Secure Preferences 已更新为 state=0（禁用）+ disable_reasons=[1]
+        create_test_preferences(
+            temp.path(),
+            r#"{"extensions":{"settings":{"extoverride":{"state":1}}}}"#,
+        );
+        create_test_secure_preferences(
+            temp.path(),
+            r#"{"extensions":{"settings":{"extoverride":{"state":0,"disable_reasons":[1,524288]}}}}"#,
+        );
+
+        let ext_dir = temp.path().join("Extensions");
+        fs::create_dir_all(&ext_dir).unwrap();
+        create_test_extension(
+            &ext_dir,
+            "extoverride",
+            "1.0",
+            r#"{"name":"OverrideTest","version":"1.0"}"#,
+        );
+
+        let inventory = scan_extensions(&profile);
+        assert_eq!(inventory.extensions.len(), 1);
+        let ext = &inventory.extensions[0];
+        assert!(
+            !ext.enabled,
+            "Secure Preferences state=0 must override Preferences state=1"
+        );
+        assert_eq!(ext.pref_state, Some(0));
+        assert!(ext.disable_reasons.contains(&"user_action".to_string()));
+        assert!(ext.disable_reasons.contains(&"malware".to_string()));
+    }
+
+    #[test]
+    fn uninstalled_tombstone_state_2_is_skipped() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = setup_test_profile(temp.path());
+
+        create_test_preferences(temp.path(), "{}");
+        create_test_secure_preferences(
+            temp.path(),
+            r#"{"extensions":{"settings":{"uninstalledext":{"state":2}}}}"#,
+        );
+
+        let ext_dir = temp.path().join("Extensions");
+        fs::create_dir_all(&ext_dir).unwrap();
+        create_test_extension(
+            &ext_dir,
+            "uninstalledext",
+            "1.0",
+            r#"{"name":"Remnant","version":"1.0"}"#,
+        );
+
+        let inventory = scan_extensions(&profile);
+        assert!(
+            inventory.extensions.is_empty(),
+            "state=2 (EXTERNAL_EXTENSION_UNINSTALLED) tombstone should be skipped"
+        );
+    }
+
+    #[test]
+    fn disable_reasons_parses_bitmask_and_array() {
+        let mask_reasons = parse_disable_reasons(&serde_json::json!(1 | 256));
+        assert!(mask_reasons.contains(&"user_action".to_string()));
+        assert!(mask_reasons.contains(&"corrupted".to_string()));
+
+        let arr_reasons = parse_disable_reasons(&serde_json::json!([1, 16384]));
+        assert!(arr_reasons.contains(&"user_action".to_string()));
+        assert!(arr_reasons.contains(&"blocked_by_policy".to_string()));
+        assert!(is_security_disable_reason("blocked_by_policy"));
+        assert!(!is_security_disable_reason("user_action"));
     }
 }

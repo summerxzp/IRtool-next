@@ -26,12 +26,39 @@ pub struct ExtensionReconnectOutcome {
     pub status: ExtensionConnectionStatus,
 }
 
+/// 浏览器助手撤场清理结果（仅作用于扩展、NMH 注册项与浏览器取证临时配置，绝不触碰监测日志/数据库）
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct HelperCleanupOutcome {
+    /// 是否向在线扩展下发了卸载信号
+    pub uninstall_signal_sent: bool,
+    /// 等待窗口内是否已确认扩展断开（卸载完成）
+    pub extension_disconnected: bool,
+    /// 已清理 NMH 注册项的浏览器名称列表（如 Chrome、Edge）
+    pub nmh_removed_browsers: Vec<String>,
+    /// 已清理的临时文件或空目录数量
+    pub temp_entries_removed: usize,
+}
+
 pub struct BrowserForensicsService<'a> {
     pub ctx: &'a AppContext,
 }
 
 /// Windows Named Pipe 名称（与 `irtool-native-messaging` 客户端保持一致）
 pub const IRTOOL_PIPE_NAME: &str = r"\\.\pipe\irtool-attribution-v1";
+
+/// 配置变更广播通道：任何 `config.json` 写入（尤其是 `selfUninstall` / `reconnectSignal`）
+/// 立即唤醒所有已连接的 Named Pipe 下行任务，毫秒级投递，无需等待 500ms 轮询周期。
+fn config_watch_tx() -> &'static tokio::sync::watch::Sender<u64> {
+    static TX: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, _rx) = tokio::sync::watch::channel(0u64);
+        tx
+    })
+}
+
+fn notify_config_changed() {
+    config_watch_tx().send_modify(|gen| *gen = gen.wrapping_add(1));
+}
 
 /// 构建供下行通道推送给 Helper Extension 的 config JSON 字符串
 fn build_downlink_config_json(include_one_shot_signals: bool) -> String {
@@ -173,10 +200,12 @@ fn spawn_named_pipe_server(
                 let (reader, mut writer) = tokio::io::split(connected);
                 let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
 
-                // 下行任务：建连立刻推初始 config（使扩展 Self-Cleanup 试连立即可确认主进程在线），随后监听变更
+                // 下行任务：建连立刻推初始 config（使扩展 Self-Cleanup 试连立即可确认主进程在线），
+                // 随后同时监听 watch 即时通知（毫秒级送达 selfUninstall/reconnectSignal）与 mtime 兜底轮询。
                 tokio::spawn(async move {
                     let config_path = native_config_path();
                     let mut last_mtime = std::fs::metadata(&config_path).ok().and_then(|m| m.modified().ok());
+                    let mut config_rx = config_watch_tx().subscribe();
                     let init_json = build_downlink_config_json(false);
                     if writer.write_all(format!("{}\n", init_json).as_bytes()).await.is_err()
                         || writer.flush().await.is_err()
@@ -188,6 +217,18 @@ fn spawn_named_pipe_server(
                     loop {
                         tokio::select! {
                             _ = &mut done_rx => break,
+                            res = config_rx.changed() => {
+                                if res.is_err() {
+                                    break;
+                                }
+                                last_mtime = std::fs::metadata(&config_path).ok().and_then(|m| m.modified().ok());
+                                let json = build_downlink_config_json(true);
+                                if writer.write_all(format!("{}\n", json).as_bytes()).await.is_err()
+                                    || writer.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                            }
                             _ = ticker.tick() => {
                                 let mtime = std::fs::metadata(&config_path).ok().and_then(|m| m.modified().ok());
                                 if mtime.is_some() && mtime != last_mtime {
@@ -719,19 +760,107 @@ impl<'a> BrowserForensicsService<'a> {
         })
     }
 
+    /// 检测是否存在已注册的 NMH 或在线的 Helper 扩展（用于退出条件确认）。
+    pub async fn has_browser_helper_artifacts(&self) -> bool {
+        if self.extension_status().connected {
+            return true;
+        }
+        tokio::task::spawn_blocking(irtool_browser_forensics::install_helper::has_any_native_messaging_registration)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// 一键清理浏览器助手（仅卸载 Helper 扩展、删除 Chrome/Edge NMH 注册项与浏览器取证临时配置）。
+    ///
+    /// 安全保证：绝不触碰 `<app_dirs.root()>` 下的监测数据库（`data/monitor.db`）、
+    /// 配置文件（`config/`）、日志文件（`logs/`）以及 `MonitorEngine` 采集状态。
+    pub async fn cleanup_browser_helper(&self) -> HelperCleanupOutcome {
+        let mut outcome = HelperCleanupOutcome::default();
+
+        // 1. 若扩展在线，先经 Named Pipe 即时推送 selfUninstall 信号并短等其断开（≤800ms）
+        if self.extension_status().connected {
+            send_self_uninstall_signal();
+            outcome.uninstall_signal_sent = true;
+
+            for _ in 0..20 {
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                if !self.extension_status().connected {
+                    outcome.extension_disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        // 2. 删除 Chrome / Edge 的 NMH 注册表项与 JSON 清单 + 浏览器取证临时配置文件与空目录
+        let (nmh_removed, temp_removed) = tokio::task::spawn_blocking(|| {
+            let mut removed_browsers = Vec::new();
+            for browser in [BrowserKind::Chrome, BrowserKind::Edge] {
+                match irtool_browser_forensics::install_helper::uninstall_native_messaging_host(browser) {
+                    Ok(true) => removed_browsers.push(browser.display_name().to_string()),
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(browser = %browser.display_name(), error = %e, "uninstall NMH error");
+                    }
+                }
+            }
+
+            let mut temp_count = 0usize;
+            let config_path = native_config_path();
+            if config_path.is_file() && std::fs::remove_file(&config_path).is_ok() {
+                temp_count += 1;
+            }
+            let queue_file = native_queue_path();
+            if queue_file.is_file() && std::fs::remove_file(&queue_file).is_ok() {
+                temp_count += 1;
+            }
+            let queue_dir = native_queue_dir();
+            if queue_dir.is_dir() && std::fs::remove_dir(&queue_dir).is_ok() {
+                temp_count += 1;
+            }
+            let irtool_temp = std::env::temp_dir().join("irtool");
+            if irtool_temp.is_dir() && std::fs::remove_dir(&irtool_temp).is_ok() {
+                temp_count += 1;
+            }
+            let sqlite_temp = std::env::temp_dir().join("irtool-browser-forensics");
+            if sqlite_temp.is_dir() && std::fs::remove_dir(&sqlite_temp).is_ok() {
+                temp_count += 1;
+            }
+
+            (removed_browsers, temp_count)
+        })
+        .await
+        .unwrap_or_default();
+
+        outcome.nmh_removed_browsers = nmh_removed;
+        outcome.temp_entries_removed = temp_removed;
+        tracing::info!(
+            uninstall_signal_sent = outcome.uninstall_signal_sent,
+            extension_disconnected = outcome.extension_disconnected,
+            nmh_removed = ?outcome.nmh_removed_browsers,
+            temp_entries_removed = outcome.temp_entries_removed,
+            "browser helper cleanup completed"
+        );
+        outcome
+    }
+
     /// 定位有效的 `helper-extension/` 目录路径（校验 `manifest.json` 存在，供用户加载已解压扩展）
     pub fn helper_extension_path(&self) -> String {
-        let candidates = [
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("helper-extension")))
-                .unwrap_or_default(),
-            self.ctx.app_dirs.root().join("helper-extension"),
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let mut candidates = Vec::with_capacity(5);
+        if let Some(ref dir) = exe_dir {
+            candidates.push(dir.join("resources").join("helper-extension"));
+            candidates.push(dir.join("helper-extension"));
+        }
+        candidates.push(self.ctx.app_dirs.root().join("resources").join("helper-extension"));
+        candidates.push(self.ctx.app_dirs.root().join("helper-extension"));
+        candidates.push(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("..")
                 .join("..")
                 .join("helper-extension"),
-        ];
+        );
         for c in candidates {
             if !c.as_os_str().is_empty() && c.join("manifest.json").is_file() {
                 let s = c.canonicalize().unwrap_or(c).to_string_lossy().to_string();
@@ -741,6 +870,7 @@ impl<'a> BrowserForensicsService<'a> {
         self.ctx
             .app_dirs
             .root()
+            .join("resources")
             .join("helper-extension")
             .to_string_lossy()
             .to_string()
@@ -985,6 +1115,7 @@ pub fn send_config(filter_domains: &[String]) -> Result<(), String> {
     let json_str = serde_json::to_string_pretty(&config).map_err(|e| format!("serialize config failed: {}", e))?;
 
     std::fs::write(&config_path, &json_str).map_err(|e| format!("failed to write config {:?}: {}", config_path, e))?;
+    notify_config_changed();
 
     tracing::info!("config written to {:?} ({} domains)", config_path, filter_domains.len());
     Ok(())
@@ -1052,6 +1183,7 @@ pub fn send_watch_config(watch_domains: &[String], watch_only_mode: bool) -> Res
 
     let json_str = serde_json::to_string_pretty(&config).map_err(|e| format!("serialize config failed: {}", e))?;
     std::fs::write(&config_path, &json_str).map_err(|e| format!("failed to write config {:?}: {}", config_path, e))?;
+    notify_config_changed();
     Ok(())
 }
 
@@ -1129,7 +1261,10 @@ pub fn send_reconnect_signal() {
             "{}".to_string()
         }),
     ) {
-        Ok(_) => tracing::info!("reconnect signal written to {:?} (ts={})", config_path, now_ms),
+        Ok(_) => {
+            notify_config_changed();
+            tracing::info!("reconnect signal written to {:?} (ts={})", config_path, now_ms);
+        }
         Err(e) => tracing::error!("failed to write reconnect signal {:?}: {}", config_path, e),
     }
 }
@@ -1175,7 +1310,10 @@ pub fn send_self_uninstall_signal() {
             "{}".to_string()
         }),
     ) {
-        Ok(_) => tracing::info!("self-uninstall signal written to {:?} (ts={})", config_path, now_ms),
+        Ok(_) => {
+            notify_config_changed();
+            tracing::info!("self-uninstall signal written to {:?} (ts={})", config_path, now_ms);
+        }
         Err(e) => tracing::error!("failed to write self-uninstall signal {:?}: {}", config_path, e),
     }
 }
@@ -1214,11 +1352,14 @@ pub fn set_self_cleanup_timeout(timeout_min: u32) {
             "{}".to_string()
         }),
     ) {
-        Ok(_) => tracing::info!(
-            "self-cleanup timeout written to {:?} ({} min)",
-            config_path,
-            timeout_min
-        ),
+        Ok(_) => {
+            notify_config_changed();
+            tracing::info!(
+                "self-cleanup timeout written to {:?} ({} min)",
+                config_path,
+                timeout_min
+            );
+        }
         Err(e) => tracing::error!("failed to write self-cleanup timeout {:?}: {}", config_path, e),
     }
 }
@@ -1436,5 +1577,25 @@ mod tests {
             "heartbeat via Named Pipe should mark extension connected"
         );
         let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn config_watch_notifies_waiters_immediately() {
+        let mut rx1 = config_watch_tx().subscribe();
+        let mut rx2 = config_watch_tx().subscribe();
+        let before = *rx1.borrow();
+
+        notify_config_changed();
+
+        tokio::time::timeout(std::time::Duration::from_millis(100), rx1.changed())
+            .await
+            .expect("rx1 should wake immediately")
+            .expect("watch channel open");
+        tokio::time::timeout(std::time::Duration::from_millis(100), rx2.changed())
+            .await
+            .expect("rx2 should wake immediately")
+            .expect("watch channel open");
+        assert_ne!(*rx1.borrow(), before);
+        assert_eq!(*rx1.borrow(), *rx2.borrow());
     }
 }

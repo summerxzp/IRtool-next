@@ -5,7 +5,7 @@
 
 use crate::core::{browser_kind_from_process_name, extract_profile_directory, BrowserKind};
 use crate::extension_inventory::scan_extensions_cached;
-use crate::permission_matcher::match_domain_to_extensions;
+use crate::permission_matcher::match_domain_to_extensions_for_profile;
 use crate::profile::enumerate_profiles;
 use crate::MatchedExtension;
 use serde::{Deserialize, Serialize};
@@ -76,7 +76,7 @@ pub fn attribute_extension(
 
     for profile in &target_profiles {
         let inventory = scan_extensions_cached(browser, profile);
-        let result = match_domain_to_extensions(domain, &inventory.extensions);
+        let result = match_domain_to_extensions_for_profile(domain, &profile.name, &inventory.extensions);
         all_candidates.extend(result.matching_extensions);
     }
 
@@ -148,6 +148,10 @@ mod tests {
                 id: "extid".to_string(),
                 name: "Test".to_string(),
                 version: "1.0".to_string(),
+                enabled: true,
+                profile: "Default".to_string(),
+                disable_reasons: vec![],
+                match_kind: crate::ExtensionMatchKind::ExactHost,
                 risk_flags: vec![],
                 matched_patterns: vec!["*://*.example.com/*".to_string()],
                 has_sensitive_permissions: false,

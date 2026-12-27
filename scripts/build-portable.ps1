@@ -29,19 +29,21 @@ if (-not (Test-Path $exePath)) {
 }
 Copy-Item $exePath "$outputDir\IRtool.exe"
 
-# Copy Native Messaging Host binary (asInvoker, required by Helper Extension)
+# Copy Native Messaging Host binary into bin/ (asInvoker, required by Helper Extension)
 $nmhPath = "$projectRoot\target\release\irtool-native-messaging-host.exe"
 if (-not (Test-Path $nmhPath)) {
     throw "NMH EXE not found at $nmhPath"
 }
-Copy-Item $nmhPath "$outputDir\irtool-native-messaging-host.exe"
+New-Item -ItemType Directory -Path "$outputDir\bin" -Force | Out-Null
+Copy-Item $nmhPath "$outputDir\bin\irtool-native-messaging-host.exe"
 
-# Copy Helper Extension directory (for browser forensics unpacked loading)
+# Copy Helper Extension directory into resources/ (for browser forensics unpacked loading)
 $extSrcDir = "$projectRoot\helper-extension"
 if (-not (Test-Path $extSrcDir)) {
     throw "helper-extension directory not found at $extSrcDir"
 }
-Copy-Item -Recurse -Force $extSrcDir "$outputDir\helper-extension"
+New-Item -ItemType Directory -Path "$outputDir\resources" -Force | Out-Null
+Copy-Item -Recurse -Force $extSrcDir "$outputDir\resources\helper-extension"
 
 # Create portable.flag
 New-Item -ItemType File -Path "$outputDir\portable.flag" -Force | Out-Null

@@ -26,9 +26,11 @@ cargo clean
 
 `build-portable.ps1` 自动执行以下步骤：
 
-1. **Rust 构建**：`cargo build --release -p irtool-egui`
+1. **Rust 构建**：`cargo build --release -p irtool-egui -p irtool-native-messaging`
 2. **打包目录准备**：创建 `dist/IRTool-v{version}-portable/` 目录
-   - 复制 `target/release/irtool-egui.exe` 为 `IRtool.exe`
+   - 复制 `target/release/irtool-egui.exe` 为根目录 `IRtool.exe`（唯一用户入口可执行文件）
+   - 复制 `target/release/irtool-native-messaging-host.exe` 到 `bin/irtool-native-messaging-host.exe`
+   - 复制 `helper-extension/` 到 `resources/helper-extension/`
    - 创建 `portable.flag`（便携模式标识）
    - 创建空目录：`config/`、`data/`、`logs/`、`tools/`
 3. **ZIP 压缩**：生成 `dist/IRTool-v{version}-portable.zip`
@@ -74,9 +76,11 @@ cargo run -p irtool-egui -- --no-elevate --renderer=cpu
 
 | 文件/目录 | 说明 |
 |-----------|------|
-| `IRtool.exe` | 主程序（纯 Rust / egui 原生单文件） |
+| `IRtool.exe` | 主程序（纯 Rust / egui 原生单文件，根目录唯一可执行入口） |
 | `portable.flag` | 便携模式标识（存在时使用相对路径） |
+| `bin/` | 内置辅助二进制目录（`irtool-native-messaging-host.exe`，供浏览器扩展通信） |
+| `resources/` | 内置随包静态资源（`helper-extension/` 浏览器取证助手扩展） |
 | `config/` | 配置文件目录（`ui-state.json`、`workspace-rules.json`、`malicious-ips.txt` 等） |
 | `data/` | 数据文件目录（SQLite 数据库等） |
-| `logs/` | 日志目录（按天滚动） |
-| `tools/` | 外部工具目录（`autorunsc64.exe`、`sigcheck64.exe`、`Sysmon64.exe` 等） |
+| `logs/` | 日志目录（按天滚动：`irtool-app.*.log`、`nmh.*.log`） |
+| `tools/` | 外部按需下载工具目录（`autorunsc64.exe`、`sigcheck64.exe`、`Sysmon64.exe` 等） |

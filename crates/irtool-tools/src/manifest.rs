@@ -91,8 +91,12 @@ impl ToolManifests {
     }
 
     /// Check which tools are installed / missing.
+    ///
+    /// Required tools (`optional == false`) are always ordered before optional tools
+    /// (`optional == true`), with deterministic alphabetical ordering within each group.
     pub fn check(&self, tools_dir: &Path) -> Vec<super::ToolStatus> {
-        self.tools
+        let mut statuses: Vec<super::ToolStatus> = self
+            .tools
             .iter()
             .map(|(id, manifest)| {
                 let tool_dir = tools_dir.join(id);
@@ -116,7 +120,9 @@ impl ToolManifests {
                     optional: manifest.optional,
                 }
             })
-            .collect()
+            .collect();
+        statuses.sort_by(|a, b| a.optional.cmp(&b.optional).then_with(|| a.id.cmp(&b.id)));
+        statuses
     }
 }
 
@@ -127,8 +133,13 @@ mod tests {
     #[test]
     fn check_returns_deterministic_order() {
         let dir = std::env::temp_dir().join("irtool_manifest_order_test");
-        let first: Vec<String> = ToolManifests::load().check(&dir).into_iter().map(|t| t.id).collect();
-        assert_eq!(first, vec!["autoruns", "sigcheck", "sysmon"]);
+        let statuses = ToolManifests::load().check(&dir);
+        let first: Vec<String> = statuses.iter().map(|t| t.id.clone()).collect();
+        // 必选工具在前（autoruns, sysmon），可选工具在后（sigcheck）
+        assert_eq!(first, vec!["autoruns", "sysmon", "sigcheck"]);
+        assert!(!statuses[0].optional);
+        assert!(!statuses[1].optional);
+        assert!(statuses[2].optional);
         for _ in 0..10 {
             let next: Vec<String> = ToolManifests::load().check(&dir).into_iter().map(|t| t.id).collect();
             assert_eq!(next, first);

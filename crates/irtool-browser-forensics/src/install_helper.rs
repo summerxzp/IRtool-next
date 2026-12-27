@@ -26,7 +26,7 @@ const NM_HOST_NAME: &str = "com.irtool.attribution";
 /// 1. 用户无需手动输入扩展 ID（实现细节不暴露给用户）
 /// 2. NMH JSON 的 allowed_origins 可硬编码，无需运行时传入 ID
 /// 3. 跨浏览器（Chrome/Edge/Brave）ID 一致
-const HELPER_EXTENSION_ID: &str = "mbgpppibaejglkaklcbceckkicbhkalp";
+pub const HELPER_EXTENSION_ID: &str = "mbgpppibaejglkaklcbceckkicbhkalp";
 
 /// 获取 Native Messaging Host JSON 配置文件的写入路径
 fn nm_host_json_path(browser: BrowserKind) -> PathBuf {
@@ -57,21 +57,33 @@ fn nm_host_reg_path(browser: BrowserKind) -> String {
 /// 获取 Native Messaging Host 可执行文件路径
 ///
 /// 必须使用独立二进制 `irtool-native-messaging-host.exe`，而非主 exe。
-/// 原因：主 exe 的 app-manifest.xml 声明了 `requireAdministrator`，
-/// Chrome 是非提升进程，无法启动要求 admin 的 NMH 进程。
-/// 独立二进制默认 asInvoker，可被 Chrome 正常启动。
+/// 原因：主 exe 运行期会触发 UAC 提权且采用 GUI 子系统，而 Chrome 是非提升进程，
+/// 需要轻量 `asInvoker` stdio 辅助进程并独立管理生命周期。
 ///
-/// dev 模式：`target/debug/irtool-native-messaging-host.exe`
-/// release 模式：主 exe 同目录下的 `irtool-native-messaging-host.exe`
+/// 查找顺序：
+/// 1. 便携/发布布局：`<exe_dir>/bin/irtool-native-messaging-host.exe`
+/// 2. dev 模式 / 旧布局兼容：`<exe_dir>/irtool-native-messaging-host.exe`
+fn resolve_nmh_exe_in(dir: &std::path::Path) -> PathBuf {
+    let bin_name = if cfg!(windows) {
+        "irtool-native-messaging-host.exe"
+    } else {
+        "irtool-native-messaging-host"
+    };
+    let in_bin = dir.join("bin").join(bin_name);
+    if in_bin.is_file() {
+        return in_bin;
+    }
+    let in_root = dir.join(bin_name);
+    if in_root.is_file() {
+        return in_root;
+    }
+    in_bin
+}
+
 fn nmh_exe_path() -> io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().ok_or_else(|| io::Error::other("no parent dir"))?;
-    let nmh_exe = if cfg!(windows) {
-        dir.join("irtool-native-messaging-host.exe")
-    } else {
-        dir.join("irtool-native-messaging-host")
-    };
-    Ok(nmh_exe)
+    Ok(resolve_nmh_exe_in(dir))
 }
 
 /// 安装 Native Messaging Host
@@ -264,6 +276,95 @@ pub fn is_native_messaging_host_installed(browser: BrowserKind) -> bool {
     true
 }
 
+/// 检测指定浏览器是否存在 Native Messaging Host 注册痕迹（JSON 清单或注册表项，任一存在即返回 true）。
+/// 用于退出提示与撤场清理，覆盖“旧目录已移动但注册项残留”的场景。
+pub fn has_native_messaging_registration(browser: BrowserKind) -> bool {
+    let json_path = nm_host_json_path(browser).join(format!("{}.json", NM_HOST_NAME));
+    if json_path.is_file() {
+        return true;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let reg_key = format!(r"{}\{}", nm_host_reg_path(browser), NM_HOST_NAME);
+        let exists = std::process::Command::new("reg")
+            .args(["query", &reg_key, "/ve"])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if exists {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// 检测 Chrome 或 Edge 是否存在任意 Native Messaging Host 注册痕迹。
+pub fn has_any_native_messaging_registration() -> bool {
+    has_native_messaging_registration(BrowserKind::Chrome) || has_native_messaging_registration(BrowserKind::Edge)
+}
+
+/// 卸载指定浏览器的 Native Messaging Host（删除清单 JSON 与 HKCU 注册表项）。
+///
+/// 返回 `Ok(true)` 表示清理了至少一项注册残留，`Ok(false)` 表示原本未注册。
+pub fn uninstall_native_messaging_host(browser: BrowserKind) -> Result<bool, String> {
+    let mut removed = false;
+
+    let json_path = nm_host_json_path(browser).join(format!("{}.json", NM_HOST_NAME));
+    if json_path.is_file() {
+        std::fs::remove_file(&json_path).map_err(|e| {
+            let msg = format!("failed to remove NMH json {}: {}", json_path.display(), e);
+            tracing::error!(error = %msg, "uninstall NMH failed");
+            msg
+        })?;
+        tracing::info!(
+            browser = %browser.display_name(),
+            json_path = %json_path.display(),
+            "removed NMH JSON config"
+        );
+        removed = true;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let reg_key = format!(r"{}\{}", nm_host_reg_path(browser), NM_HOST_NAME);
+        let key_exists = std::process::Command::new("reg")
+            .args(["query", &reg_key])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+
+        if key_exists {
+            let output = std::process::Command::new("reg")
+                .args(["delete", &reg_key, "/f"])
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .output()
+                .map_err(|e| format!("failed to run reg delete: {}", e))?;
+            if !output.status.success() {
+                let (stderr, _, _) = encoding_rs::GBK.decode(&output.stderr);
+                let msg = format!("reg delete failed: {}", stderr.trim());
+                tracing::error!(error = %msg, reg_key = %reg_key, "uninstall NMH failed");
+                return Err(msg);
+            }
+            tracing::info!(
+                browser = %browser.display_name(),
+                reg_key = %reg_key,
+                "removed NMH registry key"
+            );
+            removed = true;
+        }
+    }
+
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +424,30 @@ mod tests {
         let bad_id = "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
         let result = install_native_messaging_host(BrowserKind::Chrome, Some(bad_id));
         assert!(result.is_err(), "extension id containing 'q' should be rejected");
+    }
+
+    #[test]
+    fn resolve_nmh_exe_prefers_bin_and_falls_back_to_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_name = if cfg!(windows) {
+            "irtool-native-messaging-host.exe"
+        } else {
+            "irtool-native-messaging-host"
+        };
+
+        // 两者均不存在时默认指向 bin/
+        assert_eq!(resolve_nmh_exe_in(dir.path()), dir.path().join("bin").join(bin_name));
+
+        // 仅根目录存在（dev / 旧布局）时回退根目录
+        let root_exe = dir.path().join(bin_name);
+        std::fs::write(&root_exe, b"").unwrap();
+        assert_eq!(resolve_nmh_exe_in(dir.path()), root_exe);
+
+        // bin/ 下存在时优先选择 bin/
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin_exe = bin_dir.join(bin_name);
+        std::fs::write(&bin_exe, b"").unwrap();
+        assert_eq!(resolve_nmh_exe_in(dir.path()), bin_exe);
     }
 }

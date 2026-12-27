@@ -16,15 +16,15 @@ use eframe::egui;
 use irtool_browser_forensics::{
     browser_kind_from_process_name, domain_matches_url, AttributionLevel, BrowserKind, BrowserProfile, DangerType,
     DomainAttribution, DownloadAttribution, DownloadInfo, EvidenceObject, ExtensionInfo, ExtensionInventory,
-    HistoryAttribution, HistoryEntry as RawHistoryEntry, HistoryList, NetLogAnalysisResult, RecoveredTab,
-    SessionRecoveryResult, TimeTier,
+    ExtensionMatchKind, HistoryAttribution, HistoryEntry as RawHistoryEntry, HistoryList, NetLogAnalysisResult,
+    RecoveredTab, SessionRecoveryResult, TimeTier,
 };
 use irtool_service::context::AppContext;
 use irtool_service::dto::browser_forensics::{BrowserMaliciousConnectionPayload, ExtensionAttributionPayload};
 use irtool_service::dto::network::{NetworkEnrichmentPayload, NetworkSnapshotPayload};
 use irtool_service::services::browser_forensics::{
-    get_native_watch_config, get_self_cleanup_timeout, send_self_uninstall_signal, send_watch_config,
-    set_self_cleanup_timeout, BrowserForensicsService, CdpCaptureStatus, ExtensionReconnectOutcome,
+    get_native_watch_config, get_self_cleanup_timeout, send_watch_config, set_self_cleanup_timeout,
+    BrowserForensicsService, CdpCaptureStatus, ExtensionReconnectOutcome,
 };
 use irtool_service::services::extension_connection::ExtensionConnectionStatus;
 use irtool_service::types::{ConnState, NetConn, PcapEvent, PcapEventKind, Proto, SysmonEvent, SysmonEventType};
@@ -571,6 +571,8 @@ pub struct BrowserForensicsPageState {
     pub ctx_pid_input: String,
     pub context_evidence: Option<EvidenceObject>,
     pub domain_attributions: Vec<DomainAttribution>,
+    show_disabled_matched_exts: bool,
+    show_broad_matched_exts: bool,
     pub extension_events: VecDeque<ExtensionAttributionPayload>,
     extension_event_seqs: VecDeque<u64>,
     next_event_seq: u64,
@@ -683,6 +685,8 @@ impl Default for BrowserForensicsPageState {
             ctx_pid_input: String::new(),
             context_evidence: None,
             domain_attributions: Vec::new(),
+            show_disabled_matched_exts: false,
+            show_broad_matched_exts: false,
             extension_events: VecDeque::new(),
             extension_event_seqs: VecDeque::new(),
             next_event_seq: 1,
@@ -3071,17 +3075,196 @@ impl BrowserForensicsPageState {
             let proc_name = self.ctx_process_input.trim().to_string();
             let pid = self.ctx_pid_input.trim().parse::<u32>().unwrap_or(0);
             let browser = self.selected_browser;
+            self.show_disabled_matched_exts = false;
+            self.show_broad_matched_exts = false;
             self.trigger_context_attribution(ctx, rt, domain, None, proc_name, pid, None, browser);
         }
         if clear_query {
             self.context_evidence = None;
             self.domain_attributions.clear();
+            self.show_disabled_matched_exts = false;
+            self.show_broad_matched_exts = false;
         }
 
-        // 上下文归因证据摘要卡片（展示标签页、可疑/源码命中扩展、导航跳转链、历史与下载命中明细）
+        // 上下文归因证据摘要卡片（展示标签页、分层匹配扩展、导航跳转链、历史与下载命中明细）
         let mut jump_to_ext: Option<(String, String)> = None;
         let mut watch_evidence_domain: Option<String> = None;
+        let mut toggle_disabled_exts = false;
+        let mut toggle_broad_exts = false;
         if let Some(ref ev) = self.context_evidence {
+            // 预聚合各离线证据维度（跨 Profile 合并去重，避免顶部置信度/评分与下方明细割裂）
+            let mut matched_tabs: Vec<(&str, &str, &str)> = Vec::new();
+            for da in &self.domain_attributions {
+                for tb in &da.related_tabs {
+                    matched_tabs.push((&da.profile, &tb.title, &tb.url));
+                }
+            }
+
+            let mut matched_hist: Vec<(&str, &str, &str)> = Vec::new();
+            for da in &self.domain_attributions {
+                for h in &da.related_history {
+                    matched_hist.push((&da.profile, &h.visit_time, &h.url));
+                }
+            }
+
+            let mut seen_dl = HashSet::new();
+            let mut matched_dls: Vec<(&str, &str, &str)> = Vec::new();
+            for d in &ev.downloads {
+                if seen_dl.insert(d.download_url.clone()) {
+                    matched_dls.push(("", &d.filename, &d.download_url));
+                }
+            }
+            for da in &self.domain_attributions {
+                for d in &da.related_downloads {
+                    if seen_dl.insert(d.download_url.clone()) {
+                        matched_dls.push((&da.profile, &d.filename, &d.download_url));
+                    }
+                }
+            }
+
+            struct MergedMatchedExt {
+                id: String,
+                name: String,
+                version: String,
+                enabled: bool,
+                profiles: Vec<String>,
+                disable_reasons: Vec<String>,
+                match_kind: ExtensionMatchKind,
+                risk_flags: Vec<String>,
+                matched_patterns: Vec<String>,
+            }
+
+            let mut ext_order: Vec<String> = Vec::new();
+            let mut ext_map: HashMap<String, MergedMatchedExt> = HashMap::new();
+            for da in &self.domain_attributions {
+                for m in &da.matching_extensions {
+                    let prof = if m.profile.is_empty() {
+                        da.profile.as_str()
+                    } else {
+                        m.profile.as_str()
+                    };
+                    if let Some(existing) = ext_map.get_mut(&m.id) {
+                        // 跨 Profile 合并：任一 Profile 启用即视作活跃；保留最强匹配层级与所有 Profile 线索
+                        existing.enabled = existing.enabled || m.enabled;
+                        if m.match_kind < existing.match_kind {
+                            existing.match_kind = m.match_kind;
+                        }
+                        if !prof.is_empty() && !existing.profiles.iter().any(|p| p == prof) {
+                            existing.profiles.push(prof.to_string());
+                        }
+                        for r in &m.disable_reasons {
+                            if !existing.disable_reasons.contains(r) {
+                                existing.disable_reasons.push(r.clone());
+                            }
+                        }
+                        for f in &m.risk_flags {
+                            if !existing.risk_flags.contains(f) {
+                                existing.risk_flags.push(f.clone());
+                            }
+                        }
+                        for p in &m.matched_patterns {
+                            if !existing.matched_patterns.contains(p) {
+                                existing.matched_patterns.push(p.clone());
+                            }
+                        }
+                    } else {
+                        ext_order.push(m.id.clone());
+                        ext_map.insert(
+                            m.id.clone(),
+                            MergedMatchedExt {
+                                id: m.id.clone(),
+                                name: m.name.clone(),
+                                version: m.version.clone(),
+                                enabled: m.enabled,
+                                profiles: if prof.is_empty() {
+                                    vec![]
+                                } else {
+                                    vec![prof.to_string()]
+                                },
+                                disable_reasons: m.disable_reasons.clone(),
+                                match_kind: m.match_kind,
+                                risk_flags: m.risk_flags.clone(),
+                                matched_patterns: m.matched_patterns.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+
+            let is_suspicious = |e: &MergedMatchedExt| -> bool {
+                e.risk_flags.iter().any(|f| {
+                    matches!(
+                        f.as_str(),
+                        "update_url_domain_match"
+                            | "side_loaded"
+                            | "preferences_tampered"
+                            | "unknown_update_url"
+                            | "high_privilege_combo"
+                    )
+                })
+            };
+
+            let mut merged_exts: Vec<MergedMatchedExt> =
+                ext_order.into_iter().filter_map(|id| ext_map.remove(&id)).collect();
+            merged_exts.sort_by(|a, b| {
+                let tier = |e: &MergedMatchedExt| -> u8 {
+                    match (e.enabled, e.match_kind) {
+                        (
+                            true,
+                            ExtensionMatchKind::UpdateUrl
+                            | ExtensionMatchKind::ScriptSource
+                            | ExtensionMatchKind::ExactHost,
+                        ) => 0,
+                        (false, ExtensionMatchKind::UpdateUrl) => 1,
+                        (true, ExtensionMatchKind::ConfigOrRuleRef) => 2,
+                        (false, _) => 3,
+                        (true, ExtensionMatchKind::BroadHost) => 4,
+                    }
+                };
+                tier(a)
+                    .cmp(&tier(b))
+                    .then_with(|| a.match_kind.cmp(&b.match_kind))
+                    .then_with(|| is_suspicious(b).cmp(&is_suspicious(a)))
+                    .then_with(|| b.risk_flags.len().cmp(&a.risk_flags.len()))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+
+            let mut primary_exts: Vec<&MergedMatchedExt> = Vec::new();
+            let mut disabled_strong_exts: Vec<&MergedMatchedExt> = Vec::new();
+            let mut broad_enabled_exts: Vec<&MergedMatchedExt> = Vec::new();
+            for e in &merged_exts {
+                if !e.enabled {
+                    if e.match_kind == ExtensionMatchKind::UpdateUrl {
+                        primary_exts.push(e);
+                    } else {
+                        disabled_strong_exts.push(e);
+                    }
+                } else if e.match_kind == ExtensionMatchKind::BroadHost {
+                    broad_enabled_exts.push(e);
+                } else {
+                    primary_exts.push(e);
+                }
+            }
+
+            let strong_active_ext_count = primary_exts
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.match_kind,
+                        ExtensionMatchKind::UpdateUrl
+                            | ExtensionMatchKind::ScriptSource
+                            | ExtensionMatchKind::ExactHost
+                    )
+                })
+                .count();
+
+            let any_offline_hit = !ev.navigation_chain.is_empty()
+                || !matched_dls.is_empty()
+                || !matched_tabs.is_empty()
+                || !matched_hist.is_empty()
+                || strong_active_ext_count > 0
+                || !disabled_strong_exts.is_empty();
+
             egui::Frame::new()
                 .fill(pal.bg_base)
                 .inner_margin(egui::Margin::symmetric(12, 8))
@@ -3096,31 +3279,96 @@ impl BrowserForensicsPageState {
                                     .strong()
                                     .color(pal.fg_primary),
                             );
-                            let (conf_lbl, conf_role) = attribution_level_badge(ev.overall_confidence, pal);
-                            widgets::badge(ui, conf_lbl.as_ref(), conf_role.fg, conf_role.bg, conf_role.border);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{}: {}",
-                                    t!("browser-forensics.context.overall-score"),
-                                    ev.overall_score
-                                ))
-                                .font(fonts::caption())
-                                .color(pal.fg_secondary),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{}: {} (PID {})",
-                                    t!("browser-forensics.context.process-name"),
-                                    ev.process,
-                                    ev.pid
-                                ))
-                                .font(fonts::caption())
-                                .color(pal.fg_tertiary),
-                            );
-                            if !ev.downloads.is_empty() {
+
+                            if ev.overall_score > 0 {
+                                let (conf_lbl, conf_role) = attribution_level_badge(ev.overall_confidence, pal);
+                                widgets::badge(ui, conf_lbl.as_ref(), conf_role.fg, conf_role.bg, conf_role.border);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}: {}",
+                                        t!("browser-forensics.context.overall-score"),
+                                        ev.overall_score
+                                    ))
+                                    .font(fonts::caption())
+                                    .color(pal.fg_secondary),
+                                );
+                            } else {
+                                let offline_level = if !matched_tabs.is_empty()
+                                    || primary_exts.iter().any(|e| {
+                                        e.match_kind == ExtensionMatchKind::UpdateUrl
+                                            || (e.enabled
+                                                && matches!(
+                                                    e.match_kind,
+                                                    ExtensionMatchKind::ScriptSource | ExtensionMatchKind::ExactHost
+                                                )
+                                                && is_suspicious(e))
+                                    }) {
+                                    AttributionLevel::Probable
+                                } else {
+                                    AttributionLevel::Possible
+                                };
+                                let (conf_lbl, conf_role) = attribution_level_badge(offline_level, pal);
+                                widgets::badge(ui, conf_lbl.as_ref(), conf_role.fg, conf_role.bg, conf_role.border);
+
+                                let mut summary_parts: Vec<String> = Vec::new();
+                                if !matched_tabs.is_empty() {
+                                    summary_parts.push(format!(
+                                        "{} {}",
+                                        t!("browser-forensics.tabs"),
+                                        matched_tabs.len()
+                                    ));
+                                }
+                                if !matched_hist.is_empty() {
+                                    summary_parts.push(format!(
+                                        "{} {}",
+                                        t!("browser-forensics.history"),
+                                        matched_hist.len()
+                                    ));
+                                }
+                                if strong_active_ext_count > 0 {
+                                    summary_parts.push(format!(
+                                        "{} {}",
+                                        t!("browser-forensics.context.matching-extensions"),
+                                        strong_active_ext_count
+                                    ));
+                                }
+                                let summary_text = if summary_parts.is_empty() {
+                                    t!("browser-forensics.events.offline-summary-none").to_string()
+                                } else {
+                                    t!(
+                                        "browser-forensics.events.offline-summary",
+                                        summary = summary_parts.join(" · ")
+                                    )
+                                    .to_string()
+                                };
+                                ui.label(
+                                    egui::RichText::new(summary_text)
+                                        .font(fonts::caption())
+                                        .color(pal.fg_secondary),
+                                );
+                            }
+
+                            if !ev.process.is_empty() {
+                                let proc_text = if ev.pid > 0 {
+                                    format!(
+                                        "{}: {} (PID {})",
+                                        t!("browser-forensics.context.process-name"),
+                                        ev.process,
+                                        ev.pid
+                                    )
+                                } else {
+                                    format!("{}: {}", t!("browser-forensics.context.process-name"), ev.process)
+                                };
+                                ui.label(
+                                    egui::RichText::new(proc_text)
+                                        .font(fonts::caption())
+                                        .color(pal.fg_tertiary),
+                                );
+                            }
+                            if !matched_dls.is_empty() {
                                 widgets::badge(
                                     ui,
-                                    &format!("{} {}", t!("browser-forensics.downloads"), ev.downloads.len()),
+                                    &format!("{} {}", t!("browser-forensics.downloads"), matched_dls.len()),
                                     pal.warning.fg,
                                     pal.warning.bg,
                                     pal.warning.border,
@@ -3156,17 +3404,9 @@ impl BrowserForensicsPageState {
                         });
 
                         let copy_hint = t!("common.click-copy");
-                        let mut any_offline_hit = !ev.navigation_chain.is_empty() || !ev.downloads.is_empty();
 
                         // 1) 当前打开标签页命中
-                        let mut matched_tabs: Vec<(&str, &str, &str)> = Vec::new();
-                        for da in &self.domain_attributions {
-                            for tb in &da.related_tabs {
-                                matched_tabs.push((&da.profile, &tb.title, &tb.url));
-                            }
-                        }
                         if !matched_tabs.is_empty() {
-                            any_offline_hit = true;
                             ui.add_space(6.0);
                             for (prof, title, url) in matched_tabs.iter().take(4) {
                                 ui.horizontal(|ui| {
@@ -3203,25 +3443,105 @@ impl BrowserForensicsPageState {
                             }
                         }
 
-                        // 2) 匹配扩展（按 源码命中 > 侧载/风险标注 > 宽泛权限 排序并去重）
-                        let mut seen_ext = HashSet::new();
-                        let mut matched_exts = Vec::new();
-                        for da in &self.domain_attributions {
-                            for m in &da.matching_extensions {
-                                if seen_ext.insert(m.id.clone()) {
-                                    let has_src = m.matched_patterns.iter().any(|p| p.starts_with("source:"));
-                                    matched_exts.push((has_src, m));
+                        // 2) 分层匹配扩展（主展示：已启用强命中 / 已禁用 update_url / 已启用配置提及；
+                        //    已禁用强相关扩展与已启用宽泛权限扩展独立折叠并可点击展开）
+                        let render_ext_chip =
+                            |ui: &mut egui::Ui,
+                             e: &MergedMatchedExt,
+                             salt: &str,
+                             jump_out: &mut Option<(String, String)>| {
+                                let pat_summary = e
+                                    .matched_patterns
+                                    .iter()
+                                    .find(|p| p.starts_with("update_url:"))
+                                    .or_else(|| e.matched_patterns.iter().find(|p| p.starts_with("source:")))
+                                    .or_else(|| {
+                                        e.matched_patterns.iter().find(|p| {
+                                            !matches!(
+                                                p.as_str(),
+                                                "<all_urls>" | "*://*/*" | "http://*/*" | "https://*/*"
+                                            ) && !p.starts_with("ref:")
+                                        })
+                                    })
+                                    .or_else(|| e.matched_patterns.iter().find(|p| p.starts_with("ref:")))
+                                    .or_else(|| e.matched_patterns.first())
+                                    .map(|s| s.as_str())
+                                    .unwrap_or("");
+                                let disabled_suffix = if e.enabled {
+                                    String::new()
+                                } else {
+                                    format!(" [{}]", t!("browser-forensics.events.ext-disabled-tag"))
+                                };
+                                let chip_lbl = if pat_summary.is_empty() {
+                                    format!("{}{}", e.name, disabled_suffix)
+                                } else {
+                                    format!("{}{} ({})", e.name, disabled_suffix, pat_summary)
+                                };
+                                let role = match e.match_kind {
+                                    ExtensionMatchKind::UpdateUrl => {
+                                        if e.enabled {
+                                            pal.danger
+                                        } else {
+                                            pal.warning
+                                        }
+                                    }
+                                    ExtensionMatchKind::ScriptSource | ExtensionMatchKind::ExactHost => {
+                                        if !e.enabled {
+                                            pal.neutral
+                                        } else if is_suspicious(e) {
+                                            pal.danger
+                                        } else {
+                                            pal.warning
+                                        }
+                                    }
+                                    ExtensionMatchKind::ConfigOrRuleRef | ExtensionMatchKind::BroadHost => pal.neutral,
+                                };
+                                let kind_desc = match e.match_kind {
+                                    ExtensionMatchKind::UpdateUrl => {
+                                        t!("browser-forensics.events.ext-match-update-url")
+                                    }
+                                    ExtensionMatchKind::ScriptSource => t!("browser-forensics.events.ext-match-script"),
+                                    ExtensionMatchKind::ExactHost => {
+                                        t!("browser-forensics.events.ext-match-exact-host")
+                                    }
+                                    ExtensionMatchKind::ConfigOrRuleRef => {
+                                        t!("browser-forensics.events.ext-match-config-ref")
+                                    }
+                                    ExtensionMatchKind::BroadHost => {
+                                        t!("browser-forensics.events.ext-match-broad-host")
+                                    }
+                                };
+                                let status_text = if e.enabled {
+                                    t!("browser-forensics.enabled").to_string()
+                                } else if e.disable_reasons.is_empty() {
+                                    t!("browser-forensics.disabled").to_string()
+                                } else {
+                                    format!(
+                                        "{} ({})",
+                                        t!("browser-forensics.disabled"),
+                                        e.disable_reasons.join(", ")
+                                    )
+                                };
+                                let mut tip = format!("{} v{}\n{} · {}", e.name, e.version, status_text, kind_desc);
+                                if !e.profiles.is_empty() {
+                                    tip.push_str(&format!("\nProfile: {}", e.profiles.join(", ")));
                                 }
-                            }
-                        }
-                        matched_exts.sort_by(|a, b| {
-                            b.0.cmp(&a.0)
-                                .then_with(|| b.1.risk_flags.len().cmp(&a.1.risk_flags.len()))
-                        });
-                        if !matched_exts.is_empty() {
-                            if matched_exts.iter().any(|(src, _)| *src) {
-                                any_offline_hit = true;
-                            }
+                                tip.push_str(&format!("\n{}", t!("browser-forensics.events.pivot-ext")));
+
+                                let b_resp = widgets::badge(ui, &chip_lbl, role.fg, role.bg, role.border);
+                                let c_resp = ui
+                                    .interact(b_resp.rect, ui.id().with((salt, e.id.as_str())), egui::Sense::click())
+                                    .on_hover_text(tip)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if c_resp.clicked() {
+                                    *jump_out = Some((e.id.clone(), e.name.clone()));
+                                }
+                            };
+
+                        if !primary_exts.is_empty()
+                            || !disabled_strong_exts.is_empty()
+                            || !broad_enabled_exts.is_empty()
+                        {
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
@@ -3234,53 +3554,77 @@ impl BrowserForensicsPageState {
                                     .color(pal.fg_secondary),
                                 );
                                 let cap = 6usize;
-                                for &(has_src, m) in matched_exts.iter().take(cap) {
-                                    let pat_summary = m
-                                        .matched_patterns
-                                        .iter()
-                                        .find(|p| p.starts_with("source:"))
-                                        .or_else(|| m.matched_patterns.first())
-                                        .map(|s| s.as_str())
-                                        .unwrap_or("");
-                                    let chip_lbl = if pat_summary.is_empty() {
-                                        m.name.clone()
-                                    } else {
-                                        format!("{} ({})", m.name, pat_summary)
-                                    };
-                                    let role = if has_src {
-                                        pal.danger
-                                    } else if !m.risk_flags.is_empty() {
-                                        pal.warning
-                                    } else {
-                                        pal.neutral
-                                    };
-                                    let b_resp = widgets::badge(ui, &chip_lbl, role.fg, role.bg, role.border);
-                                    let c_resp = ui
-                                        .interact(
-                                            b_resp.rect,
-                                            ui.id().with(("bf_ev_ext", m.id.as_str())),
-                                            egui::Sense::click(),
+                                for e in primary_exts.iter().take(cap) {
+                                    render_ext_chip(ui, e, "bf_ev_ext_primary", &mut jump_to_ext);
+                                }
+                                let overflow_primary = primary_exts.len().saturating_sub(cap);
+                                let total_broad = broad_enabled_exts.len() + overflow_primary;
+
+                                if !disabled_strong_exts.is_empty() {
+                                    let lbl = if self.show_disabled_matched_exts {
+                                        format!(
+                                            "{} ({})",
+                                            t!("browser-forensics.events.ext-collapse"),
+                                            disabled_strong_exts.len()
                                         )
-                                        .on_hover_text(t!("browser-forensics.events.pivot-ext").as_ref())
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    if c_resp.clicked() {
-                                        jump_to_ext = Some((m.id.clone(), m.name.clone()));
+                                    } else {
+                                        t!(
+                                            "browser-forensics.events.ext-disabled-overflow",
+                                            count = disabled_strong_exts.len()
+                                        )
+                                        .to_string()
+                                    };
+                                    if widgets::ghost_action_button(ui, &lbl, pal.fg_secondary, pal).clicked() {
+                                        toggle_disabled_exts = true;
                                     }
                                 }
-                                if matched_exts.len() > cap {
+
+                                if total_broad > 0 {
+                                    let lbl = if self.show_broad_matched_exts {
+                                        format!("{} ({})", t!("browser-forensics.events.ext-collapse"), total_broad)
+                                    } else {
+                                        t!("browser-forensics.events.ext-overflow", count = total_broad).to_string()
+                                    };
+                                    if widgets::ghost_action_button(ui, &lbl, pal.fg_tertiary, pal).clicked() {
+                                        toggle_broad_exts = true;
+                                    }
+                                }
+                            });
+
+                            // 展开已禁用强相关扩展（事后排查保留，弱化中性展示）
+                            if self.show_disabled_matched_exts && !disabled_strong_exts.is_empty() {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                                     ui.label(
-                                        egui::RichText::new(
-                                            t!(
-                                                "browser-forensics.events.ext-overflow",
-                                                count = matched_exts.len() - cap
-                                            )
-                                            .as_ref(),
-                                        )
+                                        egui::RichText::new(format!(
+                                            "{}:",
+                                            t!("browser-forensics.events.ext-disabled-label")
+                                        ))
                                         .font(fonts::caption())
                                         .color(pal.fg_tertiary),
                                     );
-                                }
-                            });
+                                    for e in &disabled_strong_exts {
+                                        render_ext_chip(ui, e, "bf_ev_ext_disabled", &mut jump_to_ext);
+                                    }
+                                });
+                            }
+
+                            // 展开其余已启用宽泛权限/溢出扩展
+                            if self.show_broad_matched_exts
+                                && (!broad_enabled_exts.is_empty() || primary_exts.len() > 6)
+                            {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                    for e in primary_exts.iter().skip(6) {
+                                        render_ext_chip(ui, e, "bf_ev_ext_overflow", &mut jump_to_ext);
+                                    }
+                                    for e in &broad_enabled_exts {
+                                        render_ext_chip(ui, e, "bf_ev_ext_broad", &mut jump_to_ext);
+                                    }
+                                });
+                            }
                         }
 
                         // 3) 导航跳转链明细
@@ -3314,14 +3658,7 @@ impl BrowserForensicsPageState {
                         }
 
                         // 4) 关联浏览历史明细
-                        let mut matched_hist = Vec::new();
-                        for da in &self.domain_attributions {
-                            for h in &da.related_history {
-                                matched_hist.push((&da.profile, &h.visit_time, &h.url));
-                            }
-                        }
                         if !matched_hist.is_empty() {
-                            any_offline_hit = true;
                             ui.add_space(6.0);
                             for (prof, vt, url) in matched_hist.iter().take(3) {
                                 ui.horizontal(|ui| {
@@ -3356,6 +3693,43 @@ impl BrowserForensicsPageState {
                             }
                         }
 
+                        // 5) 关联下载明细
+                        if !matched_dls.is_empty() {
+                            ui.add_space(6.0);
+                            for (prof, filename, url) in matched_dls.iter().take(3) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let dl_badge = if prof.is_empty() {
+                                        t!("browser-forensics.downloads").to_string()
+                                    } else {
+                                        format!("{} · {}", t!("browser-forensics.downloads"), prof)
+                                    };
+                                    widgets::badge(ui, &dl_badge, pal.warning.fg, pal.warning.bg, pal.warning.border);
+                                    if !filename.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(*filename)
+                                                .font(fonts::caption())
+                                                .color(pal.fg_secondary),
+                                        );
+                                    }
+                                    let r = ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(*url)
+                                                .font(fonts::mono_caption())
+                                                .color(pal.fg_primary),
+                                        )
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                    );
+                                    if r.clicked() {
+                                        ui.ctx().copy_text((*url).to_string());
+                                    }
+                                    r.on_hover_text(copy_hint.as_ref())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                });
+                            }
+                        }
+
                         if !any_offline_hit {
                             ui.add_space(6.0);
                             ui.add(
@@ -3369,6 +3743,13 @@ impl BrowserForensicsPageState {
                         }
                     });
                 });
+        }
+
+        if toggle_disabled_exts {
+            self.show_disabled_matched_exts = !self.show_disabled_matched_exts;
+        }
+        if toggle_broad_exts {
+            self.show_broad_matched_exts = !self.show_broad_matched_exts;
         }
 
         if let Some(dom) = watch_evidence_domain {
@@ -6134,11 +6515,27 @@ impl BrowserForensicsPageState {
             }
         }
         if do_manual_uninstall {
-            send_self_uninstall_signal();
-            self.push_notice(
-                NoticeKind::Success,
-                t!("browser-forensics.install-helper.manual-cleanup-success").to_string(),
-            );
+            let ctx_c = ctx.clone();
+            let tx = self.msg_tx.clone();
+            let current_browser = self.install_browser;
+            rt.spawn(async move {
+                let svc = BrowserForensicsService { ctx: &ctx_c };
+                let outcome = svc.cleanup_browser_helper().await;
+                let _ = tx.send(BrowserForensicsMsg::NmhStatus {
+                    browser: current_browser,
+                    registered: false,
+                });
+                let detail = if !outcome.nmh_removed_browsers.is_empty() {
+                    format!(
+                        "{} ({})",
+                        t!("browser-forensics.install-helper.manual-cleanup-success"),
+                        outcome.nmh_removed_browsers.join(", ")
+                    )
+                } else {
+                    t!("browser-forensics.install-helper.manual-cleanup-success").to_string()
+                };
+                let _ = tx.send(BrowserForensicsMsg::Feedback(detail));
+            });
         }
 
         if !open && self.install_dialog_open {
@@ -6498,6 +6895,7 @@ fn risk_flag_label(flag: &str) -> String {
         "preferences_tampered" => t!("browser-forensics.risk.preferences-tampered").to_string(),
         "recently_installed" => t!("browser-forensics.risk.recently-installed").to_string(),
         "source_domain_match" => t!("browser-forensics.risk.source-domain-match").to_string(),
+        "update_url_domain_match" => t!("browser-forensics.risk.update-url-domain-match").to_string(),
         other => other.to_string(),
     }
 }

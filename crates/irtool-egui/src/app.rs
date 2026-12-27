@@ -4,6 +4,7 @@ use eframe::egui;
 use irtool_service::context::AppContext;
 use irtool_service::event_bus::AppEvent;
 use irtool_service::services::autoruns::AutorunsService;
+use irtool_service::services::browser_forensics::BrowserForensicsService;
 use irtool_service::services::monitor::MonitorService;
 use irtool_service::services::tools::ToolsService;
 use irtool_service::types::AutorunItem;
@@ -29,6 +30,12 @@ use crate::pages::{
 };
 use crate::theme;
 
+/// 退出前异步检查结果：分别判断后台监控模式与浏览器助手残留，确保绝不误清理后台监控数据。
+struct ExitCheckResult {
+    is_background_mode: bool,
+    has_browser_helper: bool,
+}
+
 /// The main egui application struct.
 pub struct IrtoolApp {
     // Infrastructure
@@ -48,7 +55,7 @@ pub struct IrtoolApp {
     // Startup dialogs
     tools_check_open: bool,
     tools_status: Vec<ToolStatus>,
-    /// 外部工具管理弹窗各工具的勾选状态（默认全部勾选为 true）。
+    /// 外部工具管理弹窗各工具的勾选状态（必选默认勾选，可选默认不勾选）。
     tools_selected: std::collections::BTreeMap<String, bool>,
     tools_downloading: bool,
     tools_download_progress: std::collections::HashMap<String, u8>,
@@ -83,11 +90,19 @@ pub struct IrtoolApp {
     // Exit / background mode
     exit_check_pending: bool,
     is_background_mode: bool,
-    exit_check_tx: std::sync::mpsc::Sender<bool>,
-    exit_check_rx: std::sync::mpsc::Receiver<bool>,
+    /// 退出检查时是否检测到已注册 NMH 或在线的浏览器 Helper 扩展。
+    has_browser_helper_on_exit: bool,
+    /// 后台监控弹窗中「彻底退出时同步清理浏览器助手」复选框（默认 false，且点击「后台运行」时绝不生效）。
+    exit_cleanup_helper_checked: bool,
+    /// 正在异步执行浏览器助手撤场清理（防止重复点击）。
+    exit_cleanup_in_progress: bool,
+    exit_check_tx: std::sync::mpsc::Sender<ExitCheckResult>,
+    exit_check_rx: std::sync::mpsc::Receiver<ExitCheckResult>,
+    exit_cleanup_done_tx: std::sync::mpsc::Sender<()>,
+    exit_cleanup_done_rx: std::sync::mpsc::Receiver<()>,
     /// 为 true 时允许窗口关闭（跳过 CancelClose 拦截）。
     force_exit: bool,
-    /// 后台监控运行中关闭窗口的确认对话框是否打开。
+    /// 退出确认对话框是否打开（后台监控运行中，或检测到浏览器助手/NMH）。
     exit_confirm_open: bool,
 
     // System tray
@@ -131,7 +146,8 @@ impl IrtoolApp {
         let (database_refresh_tx, database_refresh_rx) = std::sync::mpsc::channel::<DbRefresh>();
         let (workspace_refresh_tx, workspace_refresh_rx) = std::sync::mpsc::channel::<WorkspaceRefresh>();
         let (settings_refresh_tx, settings_refresh_rx) = std::sync::mpsc::channel::<SettingsRefresh>();
-        let (exit_check_tx, exit_check_rx) = std::sync::mpsc::channel::<bool>();
+        let (exit_check_tx, exit_check_rx) = std::sync::mpsc::channel::<ExitCheckResult>();
+        let (exit_cleanup_done_tx, exit_cleanup_done_rx) = std::sync::mpsc::channel::<()>();
 
         let mut autoruns = AutorunsPageState::default();
         autoruns.refresh_tx = Some(autoruns_refresh_tx.clone());
@@ -222,8 +238,13 @@ impl IrtoolApp {
             settings_refresh_rx,
             exit_check_pending: false,
             is_background_mode: false,
+            has_browser_helper_on_exit: false,
+            exit_cleanup_helper_checked: false,
+            exit_cleanup_in_progress: false,
             exit_check_tx,
             exit_check_rx,
+            exit_cleanup_done_tx,
+            exit_cleanup_done_rx,
             force_exit: false,
             exit_confirm_open: false,
             tray_icon,
@@ -434,7 +455,7 @@ impl IrtoolApp {
                         let selected = if tool.installed {
                             true
                         } else {
-                            self.tools_selected.get(&tool.id).copied().unwrap_or(true)
+                            self.tools_selected.get(&tool.id).copied().unwrap_or(!tool.optional)
                         };
                         let cb_enabled = !tool.installed && !self.tools_downloading;
 
@@ -630,7 +651,7 @@ impl IrtoolApp {
                 let has_selected_missing = self
                     .tools_status
                     .iter()
-                    .any(|t| !t.installed && self.tools_selected.get(&t.id).copied().unwrap_or(true));
+                    .any(|t| !t.installed && self.tools_selected.get(&t.id).copied().unwrap_or(!t.optional));
                 if self.tools_download_done && !self.tools_downloading && self.tools_download_error.is_none() {
                     if dwidgets::flat_button(
                         ui,
@@ -697,7 +718,13 @@ impl IrtoolApp {
         );
 
         if let Some(id) = toggle_tool_id {
-            let entry = self.tools_selected.entry(id).or_insert(true);
+            let default_selected = self
+                .tools_status
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| !t.optional)
+                .unwrap_or(true);
+            let entry = self.tools_selected.entry(id).or_insert(default_selected);
             *entry = !*entry;
         }
 
@@ -722,7 +749,7 @@ impl IrtoolApp {
             let to_download: Vec<String> = self
                 .tools_status
                 .iter()
-                .filter(|t| !t.installed && self.tools_selected.get(&t.id).copied().unwrap_or(true))
+                .filter(|t| !t.installed && self.tools_selected.get(&t.id).copied().unwrap_or(!t.optional))
                 .map(|t| t.id.clone())
                 .collect();
             if !to_download.is_empty() {
@@ -805,18 +832,25 @@ impl IrtoolApp {
         self.event_bridge.set_min_repaint_interval_ms(ms);
     }
 
-    /// 请求退出：异步检查后台监控模式，根据结果决定隐藏到托盘或直接退出。
-    pub fn request_exit(&mut self) {
-        if self.exit_check_pending {
+    /// 请求退出：异步检查后台监控模式与浏览器助手状态，按条件决定直接退出或弹统一确认框。
+    pub fn request_exit(&mut self, egui_ctx: &egui::Context) {
+        if self.exit_check_pending || self.exit_cleanup_in_progress {
             return;
         }
         self.exit_check_pending = true;
         let ctx_clone = self.ctx.clone();
         let tx = self.exit_check_tx.clone();
+        let ui_ctx = egui_ctx.clone();
         self.rt.spawn(async move {
             let svc = MonitorService { ctx: &ctx_clone };
             let is_bg = svc.is_background().await.unwrap_or(false);
-            let _ = tx.send(is_bg);
+            let bf_svc = BrowserForensicsService { ctx: &ctx_clone };
+            let has_helper = bf_svc.has_browser_helper_artifacts().await;
+            let _ = tx.send(ExitCheckResult {
+                is_background_mode: is_bg,
+                has_browser_helper: has_helper,
+            });
+            ui_ctx.request_repaint();
         });
     }
 }
@@ -837,10 +871,10 @@ impl IrtoolApp {
         // eframe 0.36: App::update(ctx) -> App::ui(&mut Ui)，Context 从 Ui 取。
         let ctx = ui.ctx().clone();
 
-        // 拦截窗口关闭请求：检查后台模式后决定隐藏到托盘或退出
+        // 拦截窗口关闭请求：检查后台模式与浏览器助手后决定隐藏到托盘、确认清理或直接退出
         if ctx.input(|i| i.viewport().close_requested()) && !self.force_exit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.request_exit();
+            self.request_exit(&ctx);
         }
 
         // 检查托盘"退出"菜单设置的原子标志
@@ -924,32 +958,42 @@ impl IrtoolApp {
             self.settings.apply_refresh(r);
         }
 
-        // 1h. Drain tools check results — 缺失则弹窗
+        // 1h. Drain tools check results — 仅必选工具缺失时启动自动弹窗
         while let Ok(statuses) = self.tools_refresh_rx.try_recv() {
             let was_downloading = self.tools_downloading;
             for tool in &statuses {
-                self.tools_selected.entry(tool.id.clone()).or_insert(true);
+                self.tools_selected.entry(tool.id.clone()).or_insert(!tool.optional);
             }
             self.tools_status = statuses.clone();
             if was_downloading {
                 // 下载完成后的重新检测，不自动关闭弹窗，让用户看到结果
-            } else if statuses.iter().any(|t| !t.installed) {
+            } else if statuses.iter().any(|t| !t.installed && !t.optional) {
                 self.tools_check_open = true;
             }
         }
 
-        // 1i. Drain exit background-mode check results
-        while let Ok(is_bg) = self.exit_check_rx.try_recv() {
+        // 1i. Drain exit background-mode & browser-helper check results
+        while let Ok(res) = self.exit_check_rx.try_recv() {
             self.exit_check_pending = false;
-            self.is_background_mode = is_bg;
-            if is_bg {
-                // 后台监控运行中 → 弹确认框，不直接隐藏
+            self.is_background_mode = res.is_background_mode;
+            self.has_browser_helper_on_exit = res.has_browser_helper;
+            self.exit_cleanup_helper_checked = false;
+            if res.is_background_mode || res.has_browser_helper {
+                // 后台监控运行中，或检测到浏览器助手/NMH → 弹统一确认框
                 self.exit_confirm_open = true;
             } else {
-                // 无后台监控 → 直接退出
+                // 两者皆无 → 静默直接退出
                 self.force_exit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+        }
+
+        // 1j. Drain async browser-helper cleanup completion before final quit
+        while self.exit_cleanup_done_rx.try_recv().is_ok() {
+            self.exit_cleanup_in_progress = false;
+            self.exit_confirm_open = false;
+            self.force_exit = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         // 1b. 8 向边缘 resize（decorations=false 后系统边框消失，统一归口 layout.rs）
@@ -1247,22 +1291,47 @@ impl IrtoolApp {
         self.render_tools_check(&ctx);
 
         // 6b. Exit confirmation dialog (Design v2 统一三段式模态弹窗)
+        //     - 后台监控运行中：主操作「后台运行」绝不触发任何清理，保护持续采集与日志；
+        //       若同时检测到浏览器助手，提供默认不勾选的可选框，仅在用户点「彻底退出」时生效。
+        //     - 非后台监控但检测到浏览器助手/NMH：提供「清理并退出」/「保留并退出」二选一。
         if self.exit_confirm_open {
             let pal = dtheme::palette();
-            let title = rust_i18n::t!("shell.exit-confirm.title");
-            let msg1 = rust_i18n::t!("shell.exit-confirm.msg1");
-            let msg2 = rust_i18n::t!("shell.exit-confirm.msg2");
+            let is_bg = self.is_background_mode;
+            let has_helper = self.has_browser_helper_on_exit;
+            let busy = self.exit_cleanup_in_progress;
+
+            let title = if is_bg {
+                rust_i18n::t!("shell.exit-confirm.title")
+            } else {
+                rust_i18n::t!("shell.exit-confirm.helper-title")
+            };
+            let msg1 = if is_bg {
+                rust_i18n::t!("shell.exit-confirm.msg1")
+            } else {
+                rust_i18n::t!("shell.exit-confirm.helper-msg1")
+            };
+            let msg2 = if is_bg {
+                rust_i18n::t!("shell.exit-confirm.msg2")
+            } else {
+                rust_i18n::t!("shell.exit-confirm.helper-msg2")
+            };
+            let modal_icon = if is_bg { Icon::Bell } else { Icon::Shield };
+            let modal_icon_color = if is_bg { pal.warning.fg } else { pal.info.fg };
+
             let mut open = self.exit_confirm_open;
-            let mut action = 0u8; // 1 = background, 2 = quit, 3 = cancel
+            let mut action = 0u8; // 1 = background, 2 = quit (keep helper), 3 = cancel, 4 = cleanup & quit
+            let mut toggle_cleanup_cb = false;
+            let cleanup_checked = self.exit_cleanup_helper_checked;
+
             dwidgets::show_modal(
                 &ctx,
                 &pal,
                 ModalConfig {
                     id: "irtool_modal_exit_confirm",
                     title: title.as_ref(),
-                    icon: Some(Icon::Bell),
-                    icon_color: Some(pal.warning.fg),
-                    width: 420.0,
+                    icon: Some(modal_icon),
+                    icon_color: Some(modal_icon_color),
+                    width: 460.0,
                     footer_hint: None,
                 },
                 &mut open,
@@ -1283,35 +1352,97 @@ impl IrtoolApp {
                         )
                         .wrap(),
                     );
+                    if is_bg && has_helper {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let cb_lbl = rust_i18n::t!("shell.exit-confirm.cleanup-helper-checkbox");
+                            if dwidgets::checkbox_box(ui, cleanup_checked, !busy, cb_lbl.as_ref(), &pal).clicked()
+                                && !busy
+                            {
+                                toggle_cleanup_cb = true;
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(cb_lbl.as_ref())
+                                        .font(fonts::caption())
+                                        .color(pal.fg_secondary),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    }
+                    if busy {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new(rust_i18n::t!("shell.exit-confirm.cleaning").as_ref())
+                                    .font(fonts::caption())
+                                    .color(pal.fg_secondary),
+                            );
+                        });
+                    }
                 },
                 |ui| {
-                    if dwidgets::flat_button(
-                        ui,
-                        None,
-                        rust_i18n::t!("shell.exit-confirm.background").as_ref(),
-                        pal.accent,
-                        pal.accent_hover(),
-                        pal.on_accent,
-                        None,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        action = 1;
-                    }
-                    if dwidgets::flat_button(
-                        ui,
-                        None,
-                        rust_i18n::t!("shell.exit-confirm.quit").as_ref(),
-                        pal.danger.fg,
-                        pal.danger_hover(),
-                        pal.on_accent,
-                        None,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        action = 2;
+                    if is_bg {
+                        if dwidgets::flat_button(
+                            ui,
+                            None,
+                            rust_i18n::t!("shell.exit-confirm.background").as_ref(),
+                            pal.accent,
+                            pal.accent_hover(),
+                            pal.on_accent,
+                            None,
+                            !busy,
+                        )
+                        .clicked()
+                        {
+                            action = 1;
+                        }
+                        if dwidgets::flat_button(
+                            ui,
+                            None,
+                            rust_i18n::t!("shell.exit-confirm.quit").as_ref(),
+                            pal.danger.fg,
+                            pal.danger_hover(),
+                            pal.on_accent,
+                            None,
+                            !busy,
+                        )
+                        .clicked()
+                        {
+                            action = if has_helper && cleanup_checked { 4 } else { 2 };
+                        }
+                    } else {
+                        if dwidgets::flat_button(
+                            ui,
+                            None,
+                            rust_i18n::t!("shell.exit-confirm.cleanup-and-quit").as_ref(),
+                            pal.accent,
+                            pal.accent_hover(),
+                            pal.on_accent,
+                            None,
+                            !busy,
+                        )
+                        .clicked()
+                        {
+                            action = 4;
+                        }
+                        if dwidgets::flat_button(
+                            ui,
+                            None,
+                            rust_i18n::t!("shell.exit-confirm.keep-and-quit").as_ref(),
+                            pal.bg_elev1,
+                            pal.hover,
+                            pal.fg_primary,
+                            Some(pal.border_ctrl),
+                            !busy,
+                        )
+                        .clicked()
+                        {
+                            action = 2;
+                        }
                     }
                     if dwidgets::flat_button(
                         ui,
@@ -1321,7 +1452,7 @@ impl IrtoolApp {
                         pal.hover,
                         pal.fg_primary,
                         Some(pal.border_ctrl),
-                        true,
+                        !busy,
                     )
                     .clicked()
                     {
@@ -1329,9 +1460,15 @@ impl IrtoolApp {
                     }
                 },
             );
-            self.exit_confirm_open = open;
+
+            if toggle_cleanup_cb {
+                self.exit_cleanup_helper_checked = !self.exit_cleanup_helper_checked;
+            }
+            // 清理进行中禁止点遮罩关闭弹窗，等待清理结束自动退出
+            self.exit_confirm_open = if busy { true } else { open };
             match action {
                 1 => {
+                    // 隐藏到托盘继续后台监控：绝不清理任何浏览器助手或监测数据
                     self.exit_confirm_open = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
@@ -1342,6 +1479,18 @@ impl IrtoolApp {
                 }
                 3 => {
                     self.exit_confirm_open = false;
+                }
+                4 => {
+                    self.exit_cleanup_in_progress = true;
+                    let ctx_clone = self.ctx.clone();
+                    let tx = self.exit_cleanup_done_tx.clone();
+                    let ui_ctx = ctx.clone();
+                    self.rt.spawn(async move {
+                        let svc = BrowserForensicsService { ctx: &ctx_clone };
+                        let _ = svc.cleanup_browser_helper().await;
+                        let _ = tx.send(());
+                        ui_ctx.request_repaint();
+                    });
                 }
                 _ => {}
             }

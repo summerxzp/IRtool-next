@@ -14,7 +14,7 @@ use crate::evidence::{
 };
 use crate::extension_inventory::scan_extensions_cached;
 use crate::history::{attribute_history, NavChainNode, RecentActivity};
-use crate::permission_matcher::{match_domain_to_extensions, MatchedExtension};
+use crate::permission_matcher::{match_domain_to_extensions_for_profile, MatchedExtension};
 use crate::profile::enumerate_profiles;
 use crate::session_recovery::recover_tabs;
 use crate::sqlite::open_browser_db;
@@ -271,7 +271,7 @@ fn build_context_parts(
 
     // Extension 匹配
     let inventory = scan_extensions_cached(profile.browser, profile);
-    let perm_result = match_domain_to_extensions(domain, &inventory.extensions);
+    let perm_result = match_domain_to_extensions_for_profile(domain, &profile.name, &inventory.extensions);
 
     ContextParts {
         recent_browser_activity: history.recent_browser_activity,
@@ -326,9 +326,9 @@ fn build_domain_attribution(
     browser: BrowserKind,
     profile: &crate::profile::BrowserProfile,
 ) -> DomainAttribution {
-    // 1. Extension 匹配：哪些扩展有权限访问目标域名
+    // 1. Extension 匹配：哪些扩展与目标域名相关
     let inventory = scan_extensions_cached(browser, profile);
-    let perm_result = match_domain_to_extensions(target, &inventory.extensions);
+    let perm_result = match_domain_to_extensions_for_profile(target, &profile.name, &inventory.extensions);
 
     // 2. History 筛选：访问过目标域名的记录
     let related_history = query_history_by_domain(profile, target);

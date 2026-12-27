@@ -292,6 +292,8 @@ mod tests {
             version: "1.0".to_string(),
             description: None,
             enabled: true,
+            pref_state: Some(1),
+            disable_reasons: vec![],
             install_time: None,
             install_source: None,
             update_url: None,
